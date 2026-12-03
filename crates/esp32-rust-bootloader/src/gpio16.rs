@@ -29,25 +29,6 @@ pub const GPIO_ENABLE_W1TS_REG: u32 = 0x3FF4_4024;
 /// GPIO 16 simple output signal selection constant (bypass GPIO matrix).
 pub const GPIO16_SIMPLE_OUT_SIG: u32 = 0x0000_0100;
 
-/// Static table of GPIO 16 invariant words preserved in `.rodata` for
-/// verification.
-#[used]
-pub static GPIO16_INVARIANT_WORDS: [u32; 7] = [
-    IO_MUX_GPIO16_REG,
-    GPIO16_PULLUP_CFG,
-    RTC_CNTL_HOLD_FORCE_REG,
-    RTC_IO_DIG_PAD_HOLD_REG,
-    GPIO_OUT_W1TS_REG,
-    GPIO_FUNC16_OUT_SEL_CFG_REG,
-    GPIO_ENABLE_W1TS_REG,
-];
-
-/// Returns a pointer to the static invariant words table.
-#[must_use]
-pub fn invariant_words_ptr() -> *const u32 {
-    GPIO16_INVARIANT_WORDS.as_ptr()
-}
-
 /// Verified 4-byte-aligned ESP32 MMIO registers accessed during early GPIO 16
 /// (PSRAM CS#) initialization.
 #[repr(u32)]
@@ -133,13 +114,6 @@ pub const fn gpio16_is_psram_cs(pkg_ver: u32) -> bool {
 /// hold bits are preserved. `RTC_CNTL_HOLD_FORCE_REG` only covers RTC pads
 /// and is intentionally left untouched.
 pub fn release_psram_cs_hold<M: GpioMmio>(mmio: &mut M) {
-    #[cfg(target_arch = "xtensa")]
-    {
-        // JUSTIFICATION: Volatile read forces retention of invariant words
-        // table in .rodata for verify_invariants scanning under aggressive LTO.
-        // SAFETY: Pointer is obtained from static array of length 7.
-        let _ = unsafe { core::ptr::read_volatile(invariant_words_ptr()) };
-    }
     let rtc_pad = mmio.read_u32(Gpio16Reg::RtcIoDigPadHold);
     mmio.write_u32(
         Gpio16Reg::RtcIoDigPadHold,
@@ -205,6 +179,11 @@ impl GpioMmio for XtensaGpioMmio {
 /// Initializes GPIO 16 on physical Xtensa hardware. Self-guarding: reads the
 /// eFuse package version first and leaves GPIO16 untouched on packages where
 /// it is not PSRAM CS# (see [`init_gpio16_psram_cs`]).
+///
+/// `#[inline(never)]` keeps this a distinct, named function in the ELF so the
+/// xtask GPIO16 check can locate the `0x2B00` store to `IO_MUX_GPIO16_REG`
+/// by symbol.
+#[inline(never)]
 pub fn init_gpio16_xtensa() {
     let mut mmio = XtensaGpioMmio;
     let _ = init_gpio16_psram_cs(&mut mmio);
@@ -281,9 +260,6 @@ mod tests {
         assert!(!mock.log[..mock.log_len]
             .iter()
             .any(|&(addr, _)| addr == RTC_CNTL_HOLD_FORCE_REG));
-
-        assert_eq!(GPIO16_INVARIANT_WORDS[1], 0x2B00);
-        assert!(!invariant_words_ptr().is_null());
     }
 
     #[test]

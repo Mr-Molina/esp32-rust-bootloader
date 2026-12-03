@@ -31,8 +31,8 @@ pub use mmu_jump::{
 #[cfg(target_arch = "xtensa")]
 pub use mmu_jump::{jump_to_entry, XtensaDportMask, XtensaRamSink};
 pub use otadata::{
-    crc32_esp_ota, select_and_update_otadata, BootCandidate, OtaImgState, OtaSelectEntry,
-    OtaSelectError, MAX_BOOT_CANDIDATES,
+    crc32_esp_ota, mark_selected_image_failed, select_and_update_otadata, select_otadata,
+    BootCandidate, OtaImgState, OtaSelectEntry, OtaSelectError, OtaSelection, MAX_BOOT_CANDIDATES,
 };
 pub use partitions::{
     encode_md5_entry, md5_digest, parse_partition_table, Md5Hasher, PartitionError,
@@ -46,4 +46,7 @@ pub use rom_boundary::{
 pub use rom_boundary::{RomCache, RomFlash};
 #[cfg(target_arch = "xtensa")]
 pub use wdt::XtensaWdtMmio;
-pub use wdt::{configure_watchdogs_and_isolation, record_boot_stage, trigger_sw_reset, WdtMmio};
+pub use wdt::{
+    configure_watchdogs_and_isolation, record_boot_stage, rtc_wdt_feed, trigger_sw_reset, WdtMmio,
+    BOOT_BREADCRUMB_REG,
+};

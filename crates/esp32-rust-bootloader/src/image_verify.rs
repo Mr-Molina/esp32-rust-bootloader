@@ -46,6 +46,27 @@ pub const SOC_APP_DRAM_LOW: u32 = 0x3FFB_0000;
 /// Upper bound of allowlisted application DRAM0 (exclusive).
 pub const SOC_APP_DRAM_HIGH: u32 = BOOTLOADER_DRAM_START;
 
+/// Start of the PRO CPU Mask ROM `.data` region inside the application
+/// DRAM0 window (inclusive).
+///
+/// ESP-IDF apps never link static segments here: the app's `dram0_0_seg`
+/// ends below it, and ESP-IDF's heap layout (`soc_memory_layout.c`,
+/// "PRO CPU ROM data") reserves `0x3FFE_0000..0x3FFE_0440` for the ROM.
+/// Loading a segment there would clobber ROM state the bootloader still
+/// depends on.
+pub const ROM_PRO_CPU_DATA_START: u32 = 0x3FFE_0000;
+
+/// End of the PRO CPU Mask ROM `.data` region (exclusive).
+pub const ROM_PRO_CPU_DATA_END: u32 = 0x3FFE_0440;
+
+/// Start of the APP CPU Mask ROM `.data` region inside the application
+/// DRAM0 window (inclusive). Excluded for the same reason as
+/// [`ROM_PRO_CPU_DATA_START`].
+pub const ROM_APP_CPU_DATA_START: u32 = 0x3FFE_4000;
+
+/// End of the APP CPU Mask ROM `.data` region (exclusive).
+pub const ROM_APP_CPU_DATA_END: u32 = 0x3FFE_4350;
+
 /// Lower bound of allowlisted application IRAM0 (inclusive).
 pub const SOC_APP_IRAM_LOW: u32 = BOOTLOADER_IRAM_END;
 
@@ -639,15 +660,19 @@ const fn span_overlaps(start: u32, end: u32, low: u32, high: u32) -> bool {
 }
 
 /// Returns `true` if `[addr, addr + len)` lies strictly inside allowlisted
-/// ESP32 application DRAM0 or IRAM0, outside bootloader SRAM and MMIO.
+/// ESP32 application DRAM0 or IRAM0, outside bootloader SRAM, MMIO and the
+/// Mask ROM CPU `.data` regions ([`ROM_PRO_CPU_DATA_START`],
+/// [`ROM_APP_CPU_DATA_START`]).
 #[inline]
 #[must_use]
 pub const fn is_valid_app_ram_span(addr: u32, len: u32) -> bool {
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    span_within(addr, end, SOC_APP_DRAM_LOW, SOC_APP_DRAM_HIGH)
-        || span_within(addr, end, SOC_APP_IRAM_LOW, SOC_APP_IRAM_HIGH)
+    let in_app_dram = span_within(addr, end, SOC_APP_DRAM_LOW, SOC_APP_DRAM_HIGH)
+        && !span_overlaps(addr, end, ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END)
+        && !span_overlaps(addr, end, ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END);
+    in_app_dram || span_within(addr, end, SOC_APP_IRAM_LOW, SOC_APP_IRAM_HIGH)
 }
 
 /// Returns `true` if `[addr, addr + len)` lies inside one RTC memory window
@@ -1558,6 +1583,58 @@ mod tests {
                 "segment count {count}"
             );
         }
+    }
+
+    #[test]
+    fn test_app_dram_excludes_rom_cpu_data_regions() {
+        assert_eq!(
+            (ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END),
+            (0x3FFE_0000, 0x3FFE_0440)
+        );
+        assert_eq!(
+            (ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END),
+            (0x3FFE_4000, 0x3FFE_4350)
+        );
+        for (start, end) in [
+            (ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END),
+            (ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END),
+        ] {
+            // Adjacent below (ends exactly at region start): accepted.
+            assert!(is_valid_app_ram_span(start - 0x40, 0x40), "{start:#x}");
+            assert_eq!(
+                classify_and_check_overlap(start - 0x40, 0x40),
+                Ok(SegmentKind::RamLoad)
+            );
+            // Straddling the region start: rejected.
+            assert!(!is_valid_app_ram_span(start - 0x40, 0x44), "{start:#x}");
+            assert_eq!(
+                classify_and_check_overlap(start - 0x40, 0x44),
+                Err(ImageVerifyError::OutOfBounds)
+            );
+            // Fully inside, first and last word: rejected.
+            assert!(!is_valid_app_ram_span(start, 4), "{start:#x}");
+            assert!(!is_valid_app_ram_span(end - 4, 4), "{end:#x}");
+            // Covering the whole region from below to above: rejected.
+            assert!(!is_valid_app_ram_span(start - 4, end - start + 8));
+            // Zero-length segment at a region address: rejected.
+            assert!(!is_valid_app_ram_span(start, 0), "{start:#x}");
+            // Straddling the region end: rejected.
+            assert_eq!(
+                classify_and_check_overlap(end - 4, 8),
+                Err(ImageVerifyError::OutOfBounds)
+            );
+            // Adjacent above (starts exactly at region end): accepted.
+            assert!(is_valid_app_ram_span(end, 0x40), "{end:#x}");
+            assert_eq!(
+                classify_and_check_overlap(end, 0x40),
+                Ok(SegmentKind::RamLoad)
+            );
+        }
+        // Space between the two regions stays usable.
+        assert!(is_valid_app_ram_span(
+            ROM_PRO_CPU_DATA_END,
+            ROM_APP_CPU_DATA_START - ROM_PRO_CPU_DATA_END
+        ));
     }
 
     #[test]
