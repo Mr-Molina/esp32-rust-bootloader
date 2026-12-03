@@ -1,0 +1,31 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/esp32-rust-bootloader",
+    "crates/xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0 OR MIT"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+static_mut_refs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "warn"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+debug = 2
+overflow-checks = false
+debug-assertions = false
+incremental = false
+
+[profile.dev]
+opt-level = "s"

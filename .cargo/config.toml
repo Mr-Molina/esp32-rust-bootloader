@@ -1,0 +1,14 @@
+# Xtensa bootloader build settings. No absolute paths: the linker is
+# `xtensa-esp32-elf-gcc` from PATH (the target spec's default), which
+# `espup`'s `export-esp.sh` provides. Do not set `[build] target` here; host
+# tests (`cargo test --workspace`) must keep building for the host.
+[target.xtensa-esp32-none-elf]
+rustflags = [
+    "-C", "link-arg=-nostartfiles",
+    "-C", "link-arg=-Tlinkall.x",
+]
+
+[alias]
+# `cargo xtask <subcommand>` builds the host tooling crate for the current
+# host (Linux CI and Windows developer machines alike).
+xtask = "run --package xtask --"
