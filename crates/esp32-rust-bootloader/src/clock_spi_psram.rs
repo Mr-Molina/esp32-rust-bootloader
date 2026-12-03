@@ -785,12 +785,11 @@ mod tests {
 
     impl ClockMmio for MockClockMmio {
         fn read_u32(&self, addr: u32) -> u32 {
-            for i in 0..self.regs_len {
-                if self.regs[i].0 == addr {
-                    return self.regs[i].1;
-                }
-            }
-            0
+            self.regs
+                .iter()
+                .take(self.regs_len)
+                .find(|(reg, _)| *reg == addr)
+                .map_or(0, |(_, val)| *val)
         }
 
         fn write_u32(&mut self, addr: u32, val: u32) {

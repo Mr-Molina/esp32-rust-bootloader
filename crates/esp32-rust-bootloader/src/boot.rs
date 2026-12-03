@@ -836,12 +836,11 @@ mod tests {
         }
 
         fn find_sector(&self, sector: u32) -> Option<&[u8; FLASH_SECTOR_SIZE]> {
-            for i in 0..self.count {
-                if self.sectors[i].sector == sector {
-                    return Some(&self.sectors[i].data);
-                }
-            }
-            None
+            self.sectors
+                .iter()
+                .take(self.count)
+                .find(|s| s.sector == sector)
+                .map(|s| &s.data)
         }
 
         fn write_raw(&mut self, offset: u32, data: &[u8]) {
