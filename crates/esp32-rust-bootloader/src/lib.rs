@@ -31,8 +31,8 @@ pub use mmu_jump::{
 #[cfg(target_arch = "xtensa")]
 pub use mmu_jump::{jump_to_entry, XtensaDportMask, XtensaRamSink};
 pub use otadata::{
-    crc32_esp_ota, mark_selected_image_failed, select_and_update_otadata, select_otadata,
-    BootCandidate, OtaImgState, OtaSelectEntry, OtaSelectError, OtaSelection, MAX_BOOT_CANDIDATES,
+    crc32_esp_ota, select_and_update_otadata, select_otadata, BootCandidate, OtaImgState,
+    OtaSelectEntry, OtaSelectError, OtaSelection, MAX_BOOT_CANDIDATES,
 };
 pub use partitions::{
     encode_md5_entry, md5_digest, parse_partition_table, Md5Hasher, PartitionError,

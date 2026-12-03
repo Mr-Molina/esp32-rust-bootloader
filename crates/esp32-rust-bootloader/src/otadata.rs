@@ -7,9 +7,10 @@
 //!
 //! The active record is the valid, bootable copy with the numerically
 //! largest `ota_seq` (ESP-IDF `max(ota_seq)`, sector 0 on a tie). Otadata
-//! write failures are non-fatal ([`OtaSelection::write_error`]), and
-//! [`mark_selected_image_failed`] records a selected image that later failed
-//! verification or loading.
+//! write failures are non-fatal ([`OtaSelection::write_error`]). Like
+//! ESP-IDF, the bootloader never invalidates a slot after a verify/load
+//! failure (a transient flash error would otherwise brick a valid image);
+//! rollback happens only through `PendingVerify` -> `Aborted`.
 
 use crate::partitions::{
     PartitionLayout, PartitionSpan, FLASH_SIZE_BYTES, MIN_PARTITION_OFFSET, OTADATA_MIN_SIZE,
@@ -709,46 +710,6 @@ pub fn select_and_update_otadata<F: FlashIo>(
     select_otadata(flash, layout).map(|sel| sel.candidates)
 }
 
-/// Marks the otadata record that selected `failed` as `Invalid` after that
-/// image failed verification or loading.
-///
-/// Returns `Ok(true)` if the record was rewritten, and `Ok(false)` without
-/// touching flash when `failed` is not the OTA slot chosen by otadata (a
-/// fallback candidate or factory), when nothing was selected, or when
-/// `selection` already recorded a write failure (rewriting a sector while the
-/// other copy may be unpersisted could leave no intact record on power loss).
-/// Only the selected record's sector is erased and rewritten; the other copy
-/// is untouched. Errors are diagnostic only: the caller should still try the
-/// next candidate.
-pub fn mark_selected_image_failed<F: FlashIo>(
-    flash: &mut F,
-    layout: &PartitionLayout,
-    selection: &OtaSelection,
-    failed: &BootCandidate,
-) -> Result<bool, OtaSelectError> {
-    if selection.write_error.is_some() || !failed.is_ota {
-        return Ok(false);
-    }
-    let Some(record) = selection.selected else {
-        return Ok(false);
-    };
-    if record.slot_index != failed.slot_index {
-        return Ok(false);
-    }
-    let otadata = layout.otadata.ok_or(OtaSelectError::InvalidOtaData)?;
-    let (sec0_offset, sec1_offset) = otadata_sector_offsets(otadata)?;
-    if record.sector_offset != sec0_offset && record.sector_offset != sec1_offset {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
-    if !record.entry.is_valid() {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
-    let mut invalid = record.entry;
-    invalid.ota_state = OtaImgState::Invalid as u32;
-    write_otadata_sector(flash, record.sector_offset, &invalid)?;
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1444,110 +1405,5 @@ mod tests {
             flash.entry_at(TEST_OTADATA_OFFSET).state(),
             OtaImgState::Aborted
         );
-    }
-
-    #[test]
-    fn mark_selected_image_failed_invalidates_selected_entry() {
-        let mut flash = FaultFlash::<12>::new();
-        flash.seed(
-            &OtaSelectEntry::new(2, OtaImgState::New),
-            &OtaSelectEntry::new(1, OtaImgState::Valid),
-        );
-        let layout = test_layout(Some(FACTORY));
-        let sel = select_otadata(&mut flash, &layout).expect("select");
-        let failed = sel.candidates[0].expect("slot 1 candidate");
-        assert_eq!(failed.slot_index, 1);
-        assert_eq!(
-            mark_selected_image_failed(&mut flash, &layout, &sel, &failed),
-            Ok(true)
-        );
-        let rec = flash.entry_at(TEST_OTADATA_OFFSET);
-        assert_eq!(rec.state(), OtaImgState::Invalid);
-        assert_eq!(rec.ota_seq, 2);
-        assert!(rec.is_valid());
-
-        // Next boot: invalid slot 1 is excluded, Valid copy (slot 0) is active.
-        let next = select_otadata(&mut flash, &layout).expect("select");
-        assert_eq!(
-            slots_of(&next.candidates),
-            [Some((0, true)), Some((0, false)), None, None]
-        );
-    }
-
-    #[test]
-    fn mark_selected_image_failed_ignores_non_selected_and_degraded_selections() {
-        let layout = test_layout(Some(FACTORY));
-
-        // Failure of a fallback candidate (factory / other slot) is not written.
-        let mut flash = FaultFlash::<12>::new();
-        flash.seed(
-            &OtaSelectEntry::new(2, OtaImgState::Valid),
-            &OtaSelectEntry::new(1, OtaImgState::Valid),
-        );
-        let sel = select_otadata(&mut flash, &layout).expect("select");
-        for idx in [1usize, 2] {
-            let cand = sel.candidates[idx].expect("fallback candidate");
-            assert_eq!(
-                mark_selected_image_failed(&mut flash, &layout, &sel, &cand),
-                Ok(false)
-            );
-        }
-        assert_eq!(flash.erase_count, 0);
-
-        // A selection that already saw a write failure is never rewritten.
-        let mut flash = FaultFlash::<12>::new();
-        flash.seed(
-            &OtaSelectEntry::new(2, OtaImgState::PendingVerify),
-            &OtaSelectEntry::new(1, OtaImgState::New),
-        );
-        flash.fail_erase_sector = Some(TEST_SEC0_INDEX);
-        let sel = select_otadata(&mut flash, &layout).expect("select");
-        let erases_before = flash.erase_count;
-        let cand = sel.candidates[0].expect("alt candidate");
-        assert_eq!(
-            mark_selected_image_failed(&mut flash, &layout, &sel, &cand),
-            Ok(false)
-        );
-        assert_eq!(flash.erase_count, erases_before);
-
-        // Blank otadata: nothing selected, nothing written.
-        let mut flash = FaultFlash::<12>::new();
-        let sel = select_otadata(&mut flash, &layout).expect("select");
-        let cand = sel.candidates[0].expect("factory");
-        assert_eq!(
-            mark_selected_image_failed(&mut flash, &layout, &sel, &cand),
-            Ok(false)
-        );
-        assert_eq!(flash.erase_count, 0);
-    }
-
-    #[test]
-    fn mark_selected_image_failed_reports_flash_errors_and_bad_offsets() {
-        let layout = test_layout(None);
-        let mut flash = FaultFlash::<12>::new();
-        flash.seed(
-            &OtaSelectEntry::new(1, OtaImgState::Valid),
-            &OtaSelectEntry::new(0xFFFF_FFFF, OtaImgState::Undefined),
-        );
-        let sel = select_otadata(&mut flash, &layout).expect("select");
-        let cand = sel.candidates[0].expect("slot 0");
-        flash.fail_erase_sector = Some(TEST_SEC0_INDEX);
-        assert_eq!(
-            mark_selected_image_failed(&mut flash, &layout, &sel, &cand),
-            Err(OtaSelectError::Flash(FlashError::EraseFailed))
-        );
-
-        // A forged selection pointing outside the otadata sectors is refused.
-        let mut forged = sel;
-        if let Some(rec) = forged.selected.as_mut() {
-            rec.sector_offset = 0x20000;
-        }
-        flash.fail_erase_sector = None;
-        let before = flash.erase_count;
-        assert_eq!(
-            mark_selected_image_failed(&mut flash, &layout, &forged, &cand),
-            Err(OtaSelectError::InvalidOtaData)
-        );
-        assert_eq!(flash.erase_count, before);
     }
 }
