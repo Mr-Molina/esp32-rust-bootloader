@@ -22,9 +22,10 @@
 //!   Generic data subtypes (`nvs`, `phy`, `fat`, `spiffs`, custom types, ...)
 //!   may repeat, as ESP-IDF allows.
 //! * **App partition geometry.** App partition offsets must be 64 KiB aligned
-//!   (MMU page) and sizes at least [`APP_PARTITION_MIN_SIZE`] (one 4 KiB
-//!   sector). Size alignment is not enforced, matching older ESP-IDF tables;
-//!   image verification bounds every read by the partition size.
+//!   (MMU page). Sizes are not constrained here, matching older ESP-IDF
+//!   tables (which could emit sub-sector app partitions): image verification
+//!   bounds every read by the partition size, so an app partition too small
+//!   for its image fails only that candidate, not the whole table.
 
 use crate::rom_boundary::{AlignedBounce64, FlashError, FlashIo};
 
@@ -69,12 +70,6 @@ pub const MIN_PARTITION_OFFSET: u32 = 0x9000;
 
 /// Required 64 KiB alignment for ESP32 MMU-mapped APP partitions (`0x10000`).
 pub const APP_PARTITION_ALIGN: u32 = 0x1_0000;
-
-/// Minimum size of an APP partition (`0x1000`, one flash sector).
-///
-/// Smaller app partitions cannot hold an image header plus segments and are
-/// rejected.
-pub const APP_PARTITION_MIN_SIZE: u32 = 0x1000;
 
 /// Required 4 KiB sector alignment for `otadata` partitions (`0x1000`).
 pub const OTADATA_PARTITION_ALIGN: u32 = 0x1000;
@@ -479,9 +474,7 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
         }
 
         // Enforce alignment and size invariants for APP and otadata entries
-        if ptype == PART_TYPE_APP
-            && ((offset & (APP_PARTITION_ALIGN - 1)) != 0 || size < APP_PARTITION_MIN_SIZE)
-        {
+        if ptype == PART_TYPE_APP && (offset & (APP_PARTITION_ALIGN - 1)) != 0 {
             return Err(PartitionError::InvalidTable);
         }
         if ptype == PART_TYPE_DATA
@@ -949,18 +942,17 @@ mod tests {
     }
 
     #[test]
-    fn app_partitions_smaller_than_one_sector_are_rejected() {
-        for size in [1u32, 0x20, 0xFFF] {
-            let tiny = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, size);
-            assert_eq!(parse_entries(&[tiny]), Err(PartitionError::InvalidTable));
+    fn small_app_partitions_do_not_reject_the_table() {
+        // Older ESP-IDF releases could emit sub-sector app partitions (e.g. a
+        // 0x800 factory). Image verification bounds every read by the
+        // partition size, so the table (and its other apps) stays usable.
+        for size in [1u32, 0x20, 0x800, 0xFFF, 0x1000] {
+            let small = make_entry(PART_TYPE_APP, PART_SUBTYPE_FACTORY, 0x10000, size);
+            let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, 0x100000);
+            let layout = parse_entries(&[small, ota0]).expect("table accepted");
+            assert_eq!(layout.factory.map(|f| f.size), Some(size));
+            assert_eq!(layout.ota_count, 1);
         }
-        let min = make_entry(
-            PART_TYPE_APP,
-            PART_SUBTYPE_OTA_MIN,
-            0x20000,
-            APP_PARTITION_MIN_SIZE,
-        );
-        assert!(parse_entries(&[min]).is_ok());
         // Small data partitions are unaffected.
         let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, 0x100000);
         let tiny_data = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_NVS, 0x9000, 0x20);

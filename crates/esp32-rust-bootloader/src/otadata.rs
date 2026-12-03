@@ -235,31 +235,19 @@ enum ActiveCopy {
     Copy1,
 }
 
-/// The otadata record that decided the first OTA boot candidate.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SelectedOtaEntry {
-    /// Flash offset of the otadata sector holding this record.
-    pub sector_offset: u32,
-    /// The record as intended to be stored after this boot's transition
-    /// (e.g. already `PendingVerify` for a freshly armed `New` image).
-    pub entry: OtaSelectEntry,
-    /// OTA slot index (`(ota_seq - 1) % ota_count`) this record selects.
-    pub slot_index: usize,
-}
-
 /// Result of OTADATA evaluation: ordered boot candidates plus diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OtaSelection {
     /// Ordered boot candidates (first entry is the preferred image).
     pub candidates: [Option<BootCandidate>; MAX_BOOT_CANDIDATES],
-    /// Otadata record that selected the preferred OTA slot, if any
-    /// (`None` for blank otadata or factory/round-robin fallback).
-    pub selected: Option<SelectedOtaEntry>,
     /// First otadata erase/write failure seen during state transitions.
     ///
     /// Non-fatal, matching ESP-IDF which ignores `write_otadata` results in
     /// the bootloader: the candidates still reflect the in-RAM transition
     /// (an image whose `PendingVerify -> Aborted` write failed is excluded).
+    /// If a transition leaves no bootable candidate, [`select_otadata`]
+    /// returns this error instead of [`OtaSelectError::InvalidOtaData`], so a
+    /// failed write stays distinguishable from a persisted rollback.
     pub write_error: Option<OtaSelectError>,
 }
 
@@ -472,19 +460,6 @@ fn note_write(result: Result<(), OtaSelectError>, first_err: &mut Option<OtaSele
     }
 }
 
-fn selected_record(
-    sector_offset: u32,
-    entry: OtaSelectEntry,
-    ota_count: u8,
-) -> Option<SelectedOtaEntry> {
-    let slot_index = slot_for_seq(entry.ota_seq, ota_count).ok()?;
-    Some(SelectedOtaEntry {
-        sector_offset,
-        entry,
-        slot_index,
-    })
-}
-
 fn collect_excluded_mask(
     entry0: &OtaSelectEntry,
     entry1: &OtaSelectEntry,
@@ -592,7 +567,6 @@ pub fn select_otadata<F: FlashIo>(
     let Some(otadata) = layout.otadata else {
         return Ok(OtaSelection {
             candidates: build_fallback_candidates(layout, 0)?,
-            selected: None,
             write_error,
         });
     };
@@ -609,13 +583,12 @@ pub fn select_otadata<F: FlashIo>(
         None => {
             return Ok(OtaSelection {
                 candidates: build_fallback_candidates(layout, excluded_mask)?,
-                selected: None,
                 write_error,
             })
         }
     };
 
-    let (candidates, selected) = match active_entry.state() {
+    let candidates = match active_entry.state() {
         OtaImgState::PendingVerify => {
             // Active image was never confirmed -> mark Aborted. The slot is
             // excluded in RAM whether or not the write persisted.
@@ -642,10 +615,8 @@ pub fn select_otadata<F: FlashIo>(
                                 &mut write_error,
                             );
                         }
-                        (
-                            build_ota_candidates(layout, alt_entry.ota_seq, excluded_mask)?,
-                            selected_record(alt_offset, alt_pv, layout.ota_count),
-                        )
+                        build_ota_candidates(layout, alt_entry.ota_seq, excluded_mask)
+                            .map_err(|e| write_error.unwrap_or(e))?
                     }
                     OtaImgState::PendingVerify => {
                         let mut alt_aborted = alt_entry;
@@ -660,15 +631,15 @@ pub fn select_otadata<F: FlashIo>(
                             let alt_slot = slot_for_seq(alt_entry.ota_seq, layout.ota_count)?;
                             excluded_mask |= 1u16 << alt_slot;
                         }
-                        (build_fallback_candidates(layout, excluded_mask)?, None)
+                        build_fallback_candidates(layout, excluded_mask)
+                            .map_err(|e| write_error.unwrap_or(e))?
                     }
-                    _ => (
-                        build_ota_candidates(layout, alt_entry.ota_seq, excluded_mask)?,
-                        selected_record(alt_offset, alt_entry, layout.ota_count),
-                    ),
+                    _ => build_ota_candidates(layout, alt_entry.ota_seq, excluded_mask)
+                        .map_err(|e| write_error.unwrap_or(e))?,
                 }
             } else {
-                (build_fallback_candidates(layout, excluded_mask)?, None)
+                build_fallback_candidates(layout, excluded_mask)
+                    .map_err(|e| write_error.unwrap_or(e))?
             }
         }
         OtaImgState::New => {
@@ -680,20 +651,15 @@ pub fn select_otadata<F: FlashIo>(
                 write_otadata_sector(flash, active_offset, &new_pv),
                 &mut write_error,
             );
-            (
-                build_ota_candidates(layout, active_entry.ota_seq, excluded_mask)?,
-                selected_record(active_offset, new_pv, layout.ota_count),
-            )
+            build_ota_candidates(layout, active_entry.ota_seq, excluded_mask)
+                .map_err(|e| write_error.unwrap_or(e))?
         }
-        _ => (
-            build_ota_candidates(layout, active_entry.ota_seq, excluded_mask)?,
-            selected_record(active_offset, active_entry, layout.ota_count),
-        ),
+        _ => build_ota_candidates(layout, active_entry.ota_seq, excluded_mask)
+            .map_err(|e| write_error.unwrap_or(e))?,
     };
 
     Ok(OtaSelection {
         candidates,
-        selected,
         write_error,
     })
 }
@@ -1182,7 +1148,6 @@ mod tests {
             slots_of(&sel.candidates),
             [Some((0, true)), Some((1, true)), None, None]
         );
-        assert_eq!(sel.selected, None);
         assert_eq!(sel.write_error, None);
         assert_eq!(flash.erase_count, 0);
     }
@@ -1199,10 +1164,6 @@ mod tests {
         assert_eq!(
             flash.erase_count, 0,
             "Valid copy 0 wins; New copy 1 untouched"
-        );
-        assert_eq!(
-            sel.selected.map(|s| (s.sector_offset, s.slot_index)),
-            Some((TEST_OTADATA_OFFSET, 1))
         );
     }
 
@@ -1292,10 +1253,6 @@ mod tests {
                 .iter()
                 .flatten()
                 .all(|c| !(c.is_ota && c.slot_index == 1)));
-            assert_eq!(
-                sel.selected.map(|s| (s.sector_offset, s.slot_index)),
-                Some((TEST_SEC1_OFFSET, 0))
-            );
         }
     }
 
@@ -1362,9 +1319,34 @@ mod tests {
             flash.entry_at(TEST_SEC1_OFFSET).state(),
             OtaImgState::PendingVerify
         );
-        let selected = sel.selected.expect("alt selected");
-        assert_eq!(selected.sector_offset, TEST_SEC1_OFFSET);
-        assert_eq!(selected.entry.state(), OtaImgState::PendingVerify);
+    }
+
+    #[test]
+    fn write_error_surfaces_when_rollback_leaves_no_candidate() {
+        // Both records PendingVerify and no factory: every slot is excluded.
+        // The abort write fails, so the caller must see that flash error,
+        // not a generic InvalidOtaData.
+        let mut flash = FaultFlash::<12>::new();
+        flash.seed(
+            &OtaSelectEntry::new(2, OtaImgState::PendingVerify),
+            &OtaSelectEntry::new(1, OtaImgState::PendingVerify),
+        );
+        flash.fail_erase_sector = Some(TEST_SEC0_INDEX);
+        assert!(matches!(
+            select_otadata(&mut flash, &test_layout(None)),
+            Err(OtaSelectError::Flash(_))
+        ));
+
+        // Without a write failure the same state still reports InvalidOtaData.
+        let mut flash = FaultFlash::<12>::new();
+        flash.seed(
+            &OtaSelectEntry::new(2, OtaImgState::PendingVerify),
+            &OtaSelectEntry::new(1, OtaImgState::PendingVerify),
+        );
+        assert_eq!(
+            select_otadata(&mut flash, &test_layout(None)),
+            Err(OtaSelectError::InvalidOtaData)
+        );
     }
 
     #[test]
@@ -1383,7 +1365,6 @@ mod tests {
         );
         assert!(sel.write_error.is_some());
         assert!(!flash.erased_sector(TEST_SEC1_INDEX));
-        assert_eq!(sel.selected, None);
 
         // Alt abort fails: still factory only.
         let mut flash = FaultFlash::<12>::new();
