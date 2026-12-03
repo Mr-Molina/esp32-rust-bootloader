@@ -98,14 +98,15 @@ pub const GPIO16_DIG_PAD_HOLD_BIT: u32 = 1 << 9;
 /// Returns `true` if GPIO 16 is the PSRAM CS# line for the given 4-bit chip
 /// package version (see `clock_spi_psram::decode_efuse_pkg_ver`).
 ///
-/// GPIO16 is PSRAM CS# only on D0WDQ6 (`0`), D0WD/D0WDQ5 (`1`) and
-/// D0WDR2-V3 (`3`) packages (WROVER-class modules). On D2WD (`2`), PICO-D2
-/// (`4`), PICO-D4 (`5`) and PICO-V3-02 (`6`) it is wired to the embedded
-/// flash/PSRAM bus and must not be driven; unknown encodings are treated
+/// GPIO16 is PSRAM CS# only on D0WDQ6 (`0`), D0WDQ5 (`1`) and D0WDR2-V3
+/// (`7`) packages (encodings from ESP-IDF `efuse_defs.h`; CS pin from
+/// `esp_psram_impl_quad.c`). On D2WD (`2`), PICO-D2/U4WDH (`4`), PICO-D4
+/// (`5`) and PICO-V3-02 (`6`) it is wired to the embedded flash/PSRAM bus
+/// and must not be driven; undefined encodings (`3`, `> 7`) are treated
 /// conservatively as "not PSRAM CS#".
 #[must_use]
 pub const fn gpio16_is_psram_cs(pkg_ver: u32) -> bool {
-    matches!(pkg_ver, 0 | 1 | 3)
+    matches!(pkg_ver, 0 | 1 | 7)
 }
 
 /// Releases any deep-sleep digital pad hold on GPIO 16 (PSRAM CS#).
@@ -287,25 +288,26 @@ mod tests {
 
     #[test]
     fn test_gpio16_is_psram_cs_by_package() {
-        // D0WDQ6 (0), D0WD/D0WDQ5 (1), D0WDR2-V3 (3): GPIO16 is PSRAM CS#.
-        for pkg in [0, 1, 3] {
+        // D0WDQ6 (0), D0WDQ5 (1), D0WDR2-V3 (7): GPIO16 is PSRAM CS#
+        // (ESP-IDF efuse_defs.h / esp_psram_impl_quad.c D0WDR2_V3_PSRAM_CS_IO).
+        for pkg in [0, 1, 7] {
             assert!(gpio16_is_psram_cs(pkg), "pkg {pkg}");
         }
-        // D2WD (2), PICO-D2 (4), PICO-D4 (5), PICO-V3-02 (6): embedded flash;
-        // unknown/reserved encodings are treated conservatively as "not CS".
-        for pkg in [2, 4, 5, 6, 7, 8, 9, 15, 16, u32::MAX] {
+        // D2WD (2), PICO-D2/U4WDH (4), PICO-D4 (5), PICO-V3-02 (6): embedded
+        // flash; undefined encodings (3, >7) are treated as "not CS".
+        for pkg in [2, 3, 4, 5, 6, 8, 9, 15, 16, u32::MAX] {
             assert!(!gpio16_is_psram_cs(pkg), "pkg {pkg}");
         }
     }
 
     #[test]
     fn test_gpio16_init_skips_embedded_flash_packages() {
-        for pkg in [2, 4, 5, 6, 7, 8, 15] {
+        for pkg in [2, 3, 4, 5, 6, 8, 15] {
             let mut mock = MockGpioMmio::with_pkg(pkg);
             assert!(!init_gpio16_psram_cs(&mut mock), "pkg {pkg}");
             assert_eq!(mock.log_len, 0, "pkg {pkg} must not touch GPIO16");
         }
-        for pkg in [0, 1, 3] {
+        for pkg in [0, 1, 7] {
             let mut mock = MockGpioMmio::with_pkg(pkg);
             assert!(init_gpio16_psram_cs(&mut mock), "pkg {pkg}");
             assert_eq!(mock.log_len, 5, "pkg {pkg}");

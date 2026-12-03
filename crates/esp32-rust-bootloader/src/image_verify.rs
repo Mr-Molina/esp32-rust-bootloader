@@ -772,6 +772,19 @@ const fn mmu_page_vspan(load_addr: u32, data_len: u32) -> Option<(u64, u64)> {
     Some((v_aligned, v_aligned + pages * PAGE_SIZE))
 }
 
+/// Maps an RTC FAST address on the instruction bus (`0x400C_0000..`) onto
+/// the data-bus alias (`0x3FF8_0000..`) of the same physical byte; other
+/// addresses are returned unchanged. Both windows are 8 KiB at equal offsets
+/// (ESP-IDF `sections.ld.in`: `rtc_iram_seg` and `rtc_data_seg` reflect the
+/// same address space on different buses).
+const fn rtc_physical_addr(addr: u32) -> u32 {
+    if addr >= SOC_RTC_IRAM_LOW && addr < SOC_RTC_IRAM_HIGH {
+        addr - SOC_RTC_IRAM_LOW + SOC_RTC_DRAM_LOW
+    } else {
+        addr
+    }
+}
+
 fn check_segment_pairwise_overlap(
     existing: &[Option<VerifiedSegment>],
     candidate: &VerifiedSegment,
@@ -783,13 +796,27 @@ fn check_segment_pairwise_overlap(
 
     for prev in existing.iter().flatten() {
         match (prev.kind, candidate.kind) {
-            (SegmentKind::RamLoad, SegmentKind::RamLoad)
-            | (SegmentKind::RtcLoad, SegmentKind::RtcLoad) => {
+            (SegmentKind::RamLoad, SegmentKind::RamLoad) => {
                 let prev_end = prev
                     .load_addr
                     .checked_add(prev.data_len)
                     .ok_or(ImageVerifyError::OutOfBounds)?;
                 if span_overlaps(candidate.load_addr, cand_end, prev.load_addr, prev_end) {
+                    return Err(ImageVerifyError::SegmentOverlap);
+                }
+            }
+            (SegmentKind::RtcLoad, SegmentKind::RtcLoad) => {
+                // Compare physical RTC FAST offsets: a segment written via the
+                // IRAM bus can clobber one written via the DRAM bus.
+                let cand_lo = rtc_physical_addr(candidate.load_addr);
+                let cand_hi = cand_lo
+                    .checked_add(candidate.data_len)
+                    .ok_or(ImageVerifyError::OutOfBounds)?;
+                let prev_lo = rtc_physical_addr(prev.load_addr);
+                let prev_hi = prev_lo
+                    .checked_add(prev.data_len)
+                    .ok_or(ImageVerifyError::OutOfBounds)?;
+                if span_overlaps(cand_lo, cand_hi, prev_lo, prev_hi) {
                     return Err(ImageVerifyError::SegmentOverlap);
                 }
             }
@@ -1753,6 +1780,44 @@ mod tests {
             verify_app_image(&mut flash, 0, 8192),
             Err(ImageVerifyError::SegmentOverlap)
         );
+    }
+
+    #[test]
+    fn test_rtc_fast_alias_overlap_rejected() {
+        // 0x3FF8_0000 (DRAM bus) and 0x400C_0000 (IRAM bus) address the same
+        // physical RTC FAST memory, so these two segments overlap.
+        let data = [0x11u8; 64];
+        let code = [0x55u8; 64];
+        let iram_payload = [0x22u8; 64];
+        let (img, len) = build_test_image(
+            0x4008_0000,
+            true,
+            &[
+                (SOC_RTC_DRAM_LOW, &data),
+                (SOC_RTC_IRAM_LOW + 0x20, &code),
+                (0x4008_0000, &iram_payload),
+            ],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::SegmentOverlap)
+        );
+
+        // Physically adjacent spans through the two buses are accepted.
+        let (img, len) = build_test_image(
+            0x4008_0000,
+            true,
+            &[
+                (SOC_RTC_DRAM_LOW, &data),
+                (SOC_RTC_IRAM_LOW + 0x40, &code),
+                (0x4008_0000, &iram_payload),
+            ],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert!(verify_app_image(&mut flash, 0, 8192).is_ok());
     }
 
     #[test]

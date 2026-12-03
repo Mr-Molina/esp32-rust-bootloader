@@ -63,6 +63,7 @@ use crate::otadata::OtaSelectError;
 use crate::partitions::parse_partition_table;
 use crate::partitions::PartitionError;
 use crate::rom_boundary::CacheControl;
+use crate::rom_boundary::FlashError;
 use crate::rom_boundary::FlashIo;
 #[cfg(target_arch = "xtensa")]
 use crate::rom_boundary::{RomCache, RomFlash};
@@ -95,9 +96,10 @@ pub const BOOT_BREADCRUMB_TAG: u32 = 0xB007_0000;
 /// Bit 15: set on failure breadcrumbs, clear on progress breadcrumbs.
 pub const BOOT_BREADCRUMB_FAILURE: u32 = 1 << 15;
 
-/// Bit 14: non-fatal flag, an otadata erase/write failed during this boot
-/// (`OtaSelection::write_error` was set, or marking a failed image `Invalid`
-/// did not persist). OR'd into every later breadcrumb.
+/// Bit 14: an otadata erase/write failed during this boot's state
+/// transitions (`OtaSelection::write_error` was set). OR'd into every later
+/// breadcrumb; also set on [`BOOT_FAIL_OTADATA`] when the selection failed
+/// because such a write failed and no bootable candidate remained.
 pub const BOOT_FLAG_OTADATA_WRITE_ERROR: u32 = 1 << 14;
 
 /// Bit position of the candidate index field in per-candidate failures.
@@ -188,9 +190,10 @@ impl From<OtaSelectError> for BootError {
 /// MMU mapping. Before returning an error, the matching `BOOT_FAIL_*`
 /// breadcrumb (see the [module docs](self)) is recorded.
 ///
-/// The RTC watchdog is fed before each candidate is verified. When the
-/// candidate selected by otadata fails, its otadata record is marked
-/// `Invalid` before the next candidate is tried.
+/// The RTC watchdog is fed before each candidate is verified. A candidate
+/// that fails verification or loading is recorded in a breadcrumb and the
+/// next candidate is tried; otadata is never rewritten for it (ESP-IDF
+/// behaviour), so a transient flash error is retried on the next boot.
 pub fn prepare_boot_image<G, W, K, F, C, R, D>(
     gpio: &mut G,
     wdt: &mut W,
@@ -230,7 +233,17 @@ where
     let sel = match select_otadata(flash, &layout) {
         Ok(sel) => sel,
         Err(err) => {
-            record_boot_stage(wdt, BOOT_FAIL_OTADATA);
+            // A write/erase error here means a rollback transition failed and
+            // left no candidate; read errors are not write failures.
+            let flags = if matches!(
+                err,
+                OtaSelectError::Flash(FlashError::EraseFailed | FlashError::WriteFailed)
+            ) {
+                BOOT_FLAG_OTADATA_WRITE_ERROR
+            } else {
+                0
+            };
+            record_boot_stage(wdt, BOOT_FAIL_OTADATA | flags);
             return Err(err.into());
         }
     };
@@ -1353,6 +1366,36 @@ mod tests {
         assert_eq!(m.wdt.last_stage, BOOT_STAGE_IMAGE_LOADED);
         let rec0 = read_otadata_entry(&mut flash, OTADATA_OFFSET);
         assert_eq!(rec0.state(), OtaImgState::Valid);
+    }
+
+    #[test]
+    fn otadata_write_failure_leaving_no_candidate_sets_write_error_flag() {
+        // Both records PendingVerify and no factory partition: rollback
+        // excludes every slot. The abort writes fail, so the failure
+        // breadcrumb must carry the otadata write-error flag.
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::PendingVerify).to_bytes(),
+        );
+        flash.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::PendingVerify).to_bytes(),
+        );
+        flash.fail_writes = true;
+
+        let mut m = Mocks::new();
+        assert!(matches!(
+            m.boot(&mut flash),
+            Err(BootError::OtaSelect(OtaSelectError::Flash(
+                FlashError::EraseFailed
+            )))
+        ));
+        assert_eq!(
+            m.wdt.last_stage,
+            BOOT_FAIL_OTADATA | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
     }
 
     /// Flash that fails exactly one read inside `[fail_at, fail_at + 0x100)`.
