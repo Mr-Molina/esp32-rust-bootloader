@@ -132,7 +132,7 @@ pub struct Gpio16StoreEvidence {
 /// is discarded at every in-function branch/loop target, after unconditional
 /// jumps/returns, for `a(N)..a15` after `CALLN`/`CALLXN` (all registers after
 /// `CALL0`/`CALLX0`), and conservatively for every instruction not modelled
-/// precisely. A static data table (e.g. `GPIO16_INVARIANT_WORDS` in `.rodata`)
+/// precisely. A static data table in `.rodata` holding these words
 /// cannot satisfy the check because it is not code; `L32R` cannot reach DRAM
 /// from bootloader IRAM (its range is 256 KiB backwards).
 ///
@@ -2692,7 +2692,7 @@ mod tests {
 
     #[test]
     fn gpio16_check_rejects_static_table_only_in_rodata() {
-        // Exactly what gpio16.rs's GPIO16_INVARIANT_WORDS produces: the words
+        // A data-only table like the former gpio16.rs GPIO16_INVARIANT_WORDS: the words
         // live in a data segment, but no code stores 0x2B00 to the register.
         let table: [u32; 7] = [
             0x3FF4_904C,
