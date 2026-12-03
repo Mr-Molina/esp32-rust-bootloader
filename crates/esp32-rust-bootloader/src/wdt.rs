@@ -25,12 +25,50 @@ pub const RTC_CNTL_WDTFEED_REG: u32 = 0x3FF4_80A0;
 /// RTC CNTL watchdog write-protection register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_WDTWPROTECT_REG: u32 = 0x3FF4_80A4;
 
-/// RTC CNTL store6 scratch register for boot tracking (`soc/rtc_cntl_reg.h`).
+/// RTC CNTL store0 retention register (`soc/rtc_cntl_reg.h`).
+///
+/// Documented as "Reserved" in ESP-IDF `esp32/rom/rtc.h`; no ESP-IDF
+/// component reads or writes it on ESP32. Used here for boot breadcrumbs, see
+/// [`BOOT_BREADCRUMB_REG`].
+pub const RTC_CNTL_STORE0_REG: u32 = 0x3FF4_804C;
+
+/// RTC CNTL store1 retention register: ROM/ESP-IDF `RTC_SLOW_CLK_CAL_REG`.
+pub const RTC_CNTL_STORE1_REG: u32 = 0x3FF4_8050;
+
+/// RTC CNTL store2 retention register: ESP-IDF `RTC_BOOT_TIME_LOW_REG`.
+pub const RTC_CNTL_STORE2_REG: u32 = 0x3FF4_8054;
+
+/// RTC CNTL store3 retention register: ESP-IDF `RTC_BOOT_TIME_HIGH_REG`.
+pub const RTC_CNTL_STORE3_REG: u32 = 0x3FF4_8058;
+
+/// RTC CNTL store4 retention register: ROM/ESP-IDF `RTC_XTAL_FREQ_REG`
+/// (bit 0 also disables ROM logging).
+pub const RTC_CNTL_STORE4_REG: u32 = 0x3FF4_80B0;
+
+/// RTC CNTL store5 retention register: ESP-IDF `RTC_APB_FREQ_REG`.
+pub const RTC_CNTL_STORE5_REG: u32 = 0x3FF4_80B4;
+
+/// RTC CNTL store6 retention register: ROM/ESP-IDF `RTC_ENTRY_ADDR_REG`
+/// (deep-sleep wake stub entry) and `RTC_RESET_CAUSE_REG`.
 pub const RTC_CNTL_STORE6_REG: u32 = 0x3FF4_80B8;
 
-/// RTC CNTL store7 scratch register for boot stage breadcrumbs
-/// (`soc/rtc_cntl_reg.h`).
+/// RTC CNTL store7 retention register: ROM/ESP-IDF `RTC_MEMORY_CRC_REG`
+/// (CRC of RTC fast memory checked by the ROM on deep-sleep wake). Must not be
+/// written by the bootloader.
 pub const RTC_CNTL_STORE7_REG: u32 = 0x3FF4_80BC;
+
+/// Register receiving boot stage breadcrumbs from [`record_boot_stage`].
+///
+/// `RTC_CNTL_STORE0_REG` is the only RTC store register that neither the ESP32
+/// mask ROM nor ESP-IDF assigns a meaning to (STORE1..7 hold slow-clock
+/// calibration, boot time, XTAL/APB frequency, wake entry / reset cause, and
+/// the RTC memory CRC). It survives CPU/system resets (including the RTC WDT
+/// stage-0 system reset configured here) but not RTC or power-on resets.
+///
+/// Residual risk: Espressif marks STORE0 "Reserved", so a future ROM/IDF
+/// revision or an application/ULP program may claim it; such users will see the
+/// last breadcrumb value (`0xB007_000x`) and the bootloader overwrites theirs.
+pub const BOOT_BREADCRUMB_REG: u32 = RTC_CNTL_STORE0_REG;
 
 /// RTC CNTL brownout detector configuration register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_BROWN_OUT_REG: u32 = 0x3FF4_80D4;
@@ -49,8 +87,83 @@ pub const RTC_WDT_WKEY: u32 = 0x50D8_3AA1;
 pub const BROWN_OUT_BOOT_CFG: u32 =
     (1 << 30) | (7 << 27) | (1 << 26) | (0x3FF << 16) | (1 << 15) | (1 << 14);
 
-/// RTC watchdog configuration word for ~12s boot timeout with RTC reset action.
-pub const RTC_WDT_BOOT_CFG0: u32 = (1 << 31) | (3 << 28) | (1 << 9) | (1 << 8);
+/// `RTC_CNTL_WDT_FEED` bit in `RTC_CNTL_WDTFEED_REG`.
+pub const RTC_CNTL_WDT_FEED: u32 = 1 << 31;
+
+/// RTC WDT stage action: reset both CPU cores (`RTC_WDT_STG_SEL_RESET_CPU`).
+pub const RTC_WDT_STG_SEL_RESET_CPU: u32 = 2;
+
+/// RTC WDT stage action: reset the digital system, RTC domain retained
+/// (`RTC_WDT_STG_SEL_RESET_SYSTEM`).
+pub const RTC_WDT_STG_SEL_RESET_SYSTEM: u32 = 3;
+
+/// RTC WDT stage action: reset the digital system and the RTC domain
+/// (`RTC_WDT_STG_SEL_RESET_RTC`).
+pub const RTC_WDT_STG_SEL_RESET_RTC: u32 = 4;
+
+/// RTC WDT CPU/system reset pulse length encoding for 3.2 us
+/// (ESP-IDF `WDT_RESET_SIG_LENGTH_3_2us`).
+pub const RTC_WDT_RESET_LENGTH_3_2US: u32 = 7;
+
+/// `RTC_CNTL_WDT_EN` bit of `RTC_CNTL_WDTCONFIG0_REG`.
+const RTC_CNTL_WDT_EN: u32 = 1 << 31;
+/// `RTC_CNTL_WDT_STG0` field shift (3 bits).
+const RTC_CNTL_WDT_STG0_S: u32 = 28;
+/// `RTC_CNTL_WDT_CPU_RESET_LENGTH` field shift (3 bits).
+const RTC_CNTL_WDT_CPU_RESET_LENGTH_S: u32 = 14;
+/// `RTC_CNTL_WDT_SYS_RESET_LENGTH` field shift (3 bits).
+const RTC_CNTL_WDT_SYS_RESET_LENGTH_S: u32 = 11;
+/// `RTC_CNTL_WDT_PROCPU_RESET_EN` bit.
+const RTC_CNTL_WDT_PROCPU_RESET_EN: u32 = 1 << 9;
+/// `RTC_CNTL_WDT_APPCPU_RESET_EN` bit.
+const RTC_CNTL_WDT_APPCPU_RESET_EN: u32 = 1 << 8;
+
+/// Bootloader RTC WDT timeout in milliseconds (ESP-IDF default
+/// `CONFIG_BOOTLOADER_WDT_TIME_MS`).
+pub const RTC_WDT_BOOT_TIMEOUT_MS: u32 = 9_000;
+
+/// Nominal ESP32 RTC slow clock frequency (internal 150 kHz RC oscillator, the
+/// reset-default `RTC_SLOW_FREQ_RTC` source; uncalibrated, so the effective
+/// timeout varies with the oscillator tolerance).
+pub const RTC_SLOW_CLK_RC_HZ: u32 = 150_000;
+
+/// Converts a timeout in milliseconds into RTC WDT slow-clock ticks
+/// (`ms * slow_clk_hz / 1000`, as ESP-IDF `bootloader_config_wdt`).
+///
+/// Returns `None` if the result does not fit the 32-bit stage hold register.
+#[inline]
+#[must_use]
+pub const fn rtc_wdt_timeout_ticks(timeout_ms: u32, slow_clk_hz: u32) -> Option<u32> {
+    let Some(product) = (timeout_ms as u64).checked_mul(slow_clk_hz as u64) else {
+        return None;
+    };
+    let ticks = product / 1000;
+    if ticks > u32::MAX as u64 {
+        None
+    } else {
+        Some(ticks as u32)
+    }
+}
+
+/// RTC WDT stage-0 hold value: [`RTC_WDT_BOOT_TIMEOUT_MS`] at
+/// [`RTC_SLOW_CLK_RC_HZ`] (1,350,000 ticks, ~9 s).
+pub const RTC_WDT_BOOT_STG0_TICKS: u32 =
+    match rtc_wdt_timeout_ticks(RTC_WDT_BOOT_TIMEOUT_MS, RTC_SLOW_CLK_RC_HZ) {
+        Some(ticks) => ticks,
+        None => panic!("RTC WDT boot timeout overflows the stage-0 hold register"),
+    };
+
+/// RTC watchdog `WDTCONFIG0` word: enabled, stage 0 action = system reset
+/// ([`RTC_WDT_STG_SEL_RESET_SYSTEM`], which keeps the RTC domain and therefore
+/// the boot breadcrumb), stages 1..3 off, CPU and system reset pulse lengths
+/// 3.2 us, PRO/APP CPU reset enabled, flash-boot mode off. The timeout is set
+/// separately via `WDTCONFIG1` = [`RTC_WDT_BOOT_STG0_TICKS`] (~9 s).
+pub const RTC_WDT_BOOT_CFG0: u32 = RTC_CNTL_WDT_EN
+    | (RTC_WDT_STG_SEL_RESET_SYSTEM << RTC_CNTL_WDT_STG0_S)
+    | (RTC_WDT_RESET_LENGTH_3_2US << RTC_CNTL_WDT_CPU_RESET_LENGTH_S)
+    | (RTC_WDT_RESET_LENGTH_3_2US << RTC_CNTL_WDT_SYS_RESET_LENGTH_S)
+    | RTC_CNTL_WDT_PROCPU_RESET_EN
+    | RTC_CNTL_WDT_APPCPU_RESET_EN;
 
 /// Abstract MMIO read/write access for Watchdog and RTC registers.
 pub trait WdtMmio {
@@ -69,11 +182,11 @@ pub fn configure_watchdogs_and_isolation<M: WdtMmio>(mmio: &mut M) {
     mmio.write_u32(TIMG0_WDTCONFIG0_REG, 0);
     mmio.write_u32(TIMG0_WDTWPROTECT_REG, 0);
 
-    // 2. Arm RTC Watchdog for ~12 second timeout.
+    // 2. Arm RTC Watchdog for ~9 second timeout (system reset on expiry).
     mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY);
-    mmio.write_u32(RTC_CNTL_WDTCONFIG1_REG, 0x0010_0000);
+    mmio.write_u32(RTC_CNTL_WDTCONFIG1_REG, RTC_WDT_BOOT_STG0_TICKS);
     mmio.write_u32(RTC_CNTL_WDTCONFIG0_REG, RTC_WDT_BOOT_CFG0);
-    mmio.write_u32(RTC_CNTL_WDTFEED_REG, 1 << 31);
+    mmio.write_u32(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
     mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, 0);
 
     // 3. Isolate and power down Wi-Fi/RF modem domain.
@@ -87,9 +200,21 @@ pub fn configure_watchdogs_and_isolation<M: WdtMmio>(mmio: &mut M) {
     mmio.write_u32(RTC_CNTL_BROWN_OUT_REG, BROWN_OUT_BOOT_CFG);
 }
 
-/// Records a boot stage breadcrumb into `RTC_CNTL_STORE7_REG`.
+/// Feeds (restarts) the RTC watchdog stage-0 timer.
+///
+/// Unlocks the RTC WDT write protection, writes `RTC_CNTL_WDT_FEED`, and
+/// relocks. Call between candidate image verifications so each candidate gets
+/// a full [`RTC_WDT_BOOT_TIMEOUT_MS`] budget.
+pub fn rtc_wdt_feed<M: WdtMmio>(mmio: &mut M) {
+    mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY);
+    mmio.write_u32(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
+    mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, 0);
+}
+
+/// Records a boot stage breadcrumb into [`BOOT_BREADCRUMB_REG`]
+/// (`RTC_CNTL_STORE0_REG`).
 pub fn record_boot_stage<M: WdtMmio>(mmio: &mut M, stage: u32) {
-    mmio.write_u32(RTC_CNTL_STORE7_REG, stage);
+    mmio.write_u32(BOOT_BREADCRUMB_REG, stage);
 }
 
 /// Triggers an immediate software reset via `RTC_CNTL_OPTIONS0_REG`.
@@ -173,9 +298,12 @@ mod tests {
 
         // Verify RTC WDT arming sequence.
         assert_eq!(mock.log[3], (RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY));
-        assert_eq!(mock.log[4], (RTC_CNTL_WDTCONFIG1_REG, 0x0010_0000));
+        assert_eq!(
+            mock.log[4],
+            (RTC_CNTL_WDTCONFIG1_REG, RTC_WDT_BOOT_STG0_TICKS)
+        );
         assert_eq!(mock.log[5], (RTC_CNTL_WDTCONFIG0_REG, RTC_WDT_BOOT_CFG0));
-        assert_eq!(mock.log[6], (RTC_CNTL_WDTFEED_REG, 1 << 31));
+        assert_eq!(mock.log[6], (RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED));
         assert_eq!(mock.log[7], (RTC_CNTL_WDTWPROTECT_REG, 0));
 
         // Verify Wi-Fi isolation and power down.
@@ -190,9 +318,82 @@ mod tests {
     fn test_boot_stage_and_sw_reset() {
         let mut mock = MockWdtMmio::new();
         record_boot_stage(&mut mock, 0x42);
-        assert_eq!(mock.log[0], (RTC_CNTL_STORE7_REG, 0x42));
+        assert_eq!(mock.log[0], (BOOT_BREADCRUMB_REG, 0x42));
 
         trigger_sw_reset(&mut mock);
         assert_eq!(mock.log[1], (RTC_CNTL_OPTIONS0_REG, 1 << 31));
+    }
+
+    #[test]
+    fn test_rtc_wdt_timeout_ticks_computation() {
+        // 9000 ms at the 150 kHz RC slow clock = 1,350,000 ticks (~9 s).
+        assert_eq!(rtc_wdt_timeout_ticks(9_000, 150_000), Some(1_350_000));
+        assert_eq!(rtc_wdt_timeout_ticks(1_000, 32_768), Some(32_768));
+        assert_eq!(rtc_wdt_timeout_ticks(0, 150_000), Some(0));
+        // Results that do not fit the 32-bit stage-0 hold register are rejected.
+        assert_eq!(rtc_wdt_timeout_ticks(u32::MAX, u32::MAX), None);
+        assert_eq!(RTC_WDT_BOOT_TIMEOUT_MS, 9_000);
+        assert_eq!(RTC_SLOW_CLK_RC_HZ, 150_000);
+        assert_eq!(RTC_WDT_BOOT_STG0_TICKS, 1_350_000);
+        // The previous 0x0010_0000 hold value only gave ~7 s at 150 kHz.
+        assert_ne!(RTC_WDT_BOOT_STG0_TICKS, 0x0010_0000);
+    }
+
+    #[test]
+    fn test_rtc_wdt_config0_bit_layout() {
+        assert_eq!(RTC_WDT_STG_SEL_RESET_CPU, 2);
+        assert_eq!(RTC_WDT_STG_SEL_RESET_SYSTEM, 3);
+        assert_eq!(RTC_WDT_STG_SEL_RESET_RTC, 4);
+        assert_eq!(RTC_WDT_RESET_LENGTH_3_2US, 7);
+
+        let cfg = RTC_WDT_BOOT_CFG0;
+        // WDT_EN (bit 31).
+        assert_eq!(cfg >> 31, 1);
+        // STG0 action (bits 28..=30) = system reset.
+        assert_eq!((cfg >> 28) & 0x7, RTC_WDT_STG_SEL_RESET_SYSTEM);
+        // STG1..STG3 (bits 19..=27) disabled.
+        assert_eq!((cfg >> 19) & 0x1FF, 0);
+        // Edge/level interrupts (bits 17, 18) disabled.
+        assert_eq!((cfg >> 17) & 0x3, 0);
+        // CPU reset length (bits 14..=16) = 3.2 us.
+        assert_eq!((cfg >> 14) & 0x7, RTC_WDT_RESET_LENGTH_3_2US);
+        // System reset length (bits 11..=13) = 3.2 us.
+        assert_eq!((cfg >> 11) & 0x7, RTC_WDT_RESET_LENGTH_3_2US);
+        // Flash-boot mode (bit 10) off; PRO/APP CPU reset enable (bits 9, 8) on.
+        assert_eq!((cfg >> 10) & 0x1, 0);
+        assert_eq!((cfg >> 9) & 0x1, 1);
+        assert_eq!((cfg >> 8) & 0x1, 1);
+        // Pause-in-sleep and reserved low bits clear.
+        assert_eq!(cfg & 0xFF, 0);
+        assert_eq!(cfg, 0xB001_FB00);
+    }
+
+    #[test]
+    fn test_rtc_wdt_feed_sequence() {
+        let mut mock = MockWdtMmio::new();
+        rtc_wdt_feed(&mut mock);
+        assert_eq!(mock.log_len, 3);
+        assert_eq!(mock.log[0], (RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY));
+        assert_eq!(mock.log[1], (RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED));
+        assert_eq!(mock.log[2], (RTC_CNTL_WDTWPROTECT_REG, 0));
+    }
+
+    #[test]
+    fn test_breadcrumb_register_avoids_rom_and_idf_store_regs() {
+        assert_eq!(RTC_CNTL_STORE0_REG, 0x3FF4_804C);
+        assert_eq!(BOOT_BREADCRUMB_REG, RTC_CNTL_STORE0_REG);
+        // STORE1..STORE7 carry ROM/ESP-IDF state (slow clock cal, boot time,
+        // XTAL/APB freq, wake entry / reset cause, RTC memory CRC).
+        for reserved in [
+            RTC_CNTL_STORE1_REG,
+            RTC_CNTL_STORE2_REG,
+            RTC_CNTL_STORE3_REG,
+            RTC_CNTL_STORE4_REG,
+            RTC_CNTL_STORE5_REG,
+            RTC_CNTL_STORE6_REG,
+            RTC_CNTL_STORE7_REG,
+        ] {
+            assert_ne!(BOOT_BREADCRUMB_REG, reserved);
+        }
     }
 }

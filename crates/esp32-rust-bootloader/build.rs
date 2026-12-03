@@ -49,6 +49,7 @@ PROVIDE(gpio_matrix_in = 0x40009edc);
 PROVIDE(gpio_matrix_out = 0x40009f0c);
 PROVIDE(g_rom_flashchip = 0x3ffae270);
 PROVIDE(g_rom_spiflash_dummy_len_plus = 0x3ffae290);
+PROVIDE(rtc_get_reset_reason = 0x400081d4);
 SECTIONS
 {
   .iram.text : ALIGN(4)
@@ -73,7 +74,18 @@ SECTIONS
     . = ALIGN(4);
     _data_end = ABSOLUTE(.);
   } > dram_seg
+  /* Bootloader stack: grows down from _stack_top inside bootloader-reserved
+     DRAM (0x3FFF0000..0x3FFF8000). _start loads it into a1 before any
+     Rust code runs and discards the ROM register-window frames, so nothing
+     is ever written to the ROM stack once app segments are being copied.
+     At least _stack_size bytes are guaranteed free below _stack_top. */
   _stack_top = 0x3FFF7FF0;
+  _stack_size = 0x2000;
+  _stack_bottom = _stack_top - _stack_size;
+  ASSERT((_stack_top & 0xF) == 0, "_stack_top must be 16-byte aligned")
+  ASSERT(_stack_top <= 0x3FFF8000, "_stack_top must stay inside bootloader DRAM")
+  ASSERT(_bss_end <= _stack_bottom, ".bss collides with the bootloader stack")
+  ASSERT(_data_end <= _stack_bottom, ".dram.data collides with the bootloader stack")
   /DISCARD/ :
   {
     *(.eh_frame*)

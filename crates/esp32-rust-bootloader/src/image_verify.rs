@@ -35,10 +35,37 @@ pub const BOOTLOADER_DRAM_IRAM_ALIAS_START: u32 = 0x400A_8000;
 pub const BOOTLOADER_DRAM_IRAM_ALIAS_END: u32 = 0x400B_0000;
 
 /// Lower bound of allowlisted application DRAM0 (inclusive).
-pub const SOC_APP_DRAM_LOW: u32 = 0x3FFA_E000;
+///
+/// ESP-IDF applications link `dram0_0_seg` at `0x3FFB_0000`. The range
+/// `0x3FFA_E000..0x3FFB_0000` holds Mask ROM `.data`/`.bss` (including
+/// `g_rom_flashchip` at `0x3FFA_E270` and `g_rom_spiflash_dummy_len_plus` at
+/// `0x3FFA_E290`), which the ROM SPI flash driver keeps using while this
+/// bootloader copies later segments, so it must never be a load target.
+pub const SOC_APP_DRAM_LOW: u32 = 0x3FFB_0000;
 
 /// Upper bound of allowlisted application DRAM0 (exclusive).
 pub const SOC_APP_DRAM_HIGH: u32 = BOOTLOADER_DRAM_START;
+
+/// Start of the PRO CPU Mask ROM `.data` region inside the application
+/// DRAM0 window (inclusive).
+///
+/// ESP-IDF apps never link static segments here: the app's `dram0_0_seg`
+/// ends below it, and ESP-IDF's heap layout (`soc_memory_layout.c`,
+/// "PRO CPU ROM data") reserves `0x3FFE_0000..0x3FFE_0440` for the ROM.
+/// Loading a segment there would clobber ROM state the bootloader still
+/// depends on.
+pub const ROM_PRO_CPU_DATA_START: u32 = 0x3FFE_0000;
+
+/// End of the PRO CPU Mask ROM `.data` region (exclusive).
+pub const ROM_PRO_CPU_DATA_END: u32 = 0x3FFE_0440;
+
+/// Start of the APP CPU Mask ROM `.data` region inside the application
+/// DRAM0 window (inclusive). Excluded for the same reason as
+/// [`ROM_PRO_CPU_DATA_START`].
+pub const ROM_APP_CPU_DATA_START: u32 = 0x3FFE_4000;
+
+/// End of the APP CPU Mask ROM `.data` region (exclusive).
+pub const ROM_APP_CPU_DATA_END: u32 = 0x3FFE_4350;
 
 /// Lower bound of allowlisted application IRAM0 (inclusive).
 pub const SOC_APP_IRAM_LOW: u32 = BOOTLOADER_IRAM_END;
@@ -75,6 +102,42 @@ pub const SOC_RTC_SLOW_LOW: u32 = 0x5000_0000;
 
 /// Upper bound of RTC slow RAM (exclusive).
 pub const SOC_RTC_SLOW_HIGH: u32 = 0x5000_2000;
+
+/// Image header `chip_id` value for the original ESP32 (`ESP_CHIP_ID_ESP32`).
+pub const ESP_CHIP_ID_ESP32: u16 = 0x0000;
+
+/// Highest ESP32 major silicon revision this bootloader can run on (v3.x).
+pub const ESP32_MAX_MAJOR_CHIP_REV: u16 = 3;
+
+/// Bit `EFUSE_RD_CHIP_VER_REV1` in `EFUSE_BLK0_RDATA3_REG`.
+pub const EFUSE_RD_CHIP_VER_REV1_BIT: u32 = 1 << 15;
+
+/// Bit `EFUSE_RD_CHIP_VER_REV2` in `EFUSE_BLK0_RDATA5_REG`.
+pub const EFUSE_RD_CHIP_VER_REV2_BIT: u32 = 1 << 20;
+
+/// Shift of `EFUSE_RD_WAFER_VERSION_MINOR` (`[25:24]`) in `EFUSE_BLK0_RDATA5_REG`.
+pub const EFUSE_RD_WAFER_VERSION_MINOR_SHIFT: u32 = 24;
+
+/// ECO3 indicator bit in `APB_CTRL_DATE_REG`.
+pub const APB_CTRL_DATE_ECO3_BIT: u32 = 1 << 31;
+
+/// Decodes the ESP32 full chip revision (`major * 100 + minor`) from the raw
+/// `EFUSE_BLK0_RDATA3_REG`, `EFUSE_BLK0_RDATA5_REG` and `APB_CTRL_DATE_REG`
+/// values, mirroring ESP-IDF `efuse_hal_chip_revision()` for ESP32.
+#[must_use]
+pub const fn decode_esp32_chip_revision_full(rdata3: u32, rdata5: u32, apb_date: u32) -> u16 {
+    let eco0 = (rdata3 & EFUSE_RD_CHIP_VER_REV1_BIT != 0) as u32;
+    let eco1 = (rdata5 & EFUSE_RD_CHIP_VER_REV2_BIT != 0) as u32;
+    let eco2 = (apb_date & APB_CTRL_DATE_ECO3_BIT != 0) as u32;
+    let major: u16 = match (eco2 << 2) | (eco1 << 1) | eco0 {
+        1 => 1,
+        3 => 2,
+        7 => 3,
+        _ => 0,
+    };
+    let minor = ((rdata5 >> EFUSE_RD_WAFER_VERSION_MINOR_SHIFT) & 0x3) as u16;
+    major * 100 + minor
+}
 
 /// SHA-256 initial hash values (FIPS 180-4).
 const H0: [u32; 8] = [
@@ -323,8 +386,12 @@ pub enum SegmentKind {
     IromMap,
     /// RAM segment loaded directly into target SRAM memory.
     RamLoad,
-    /// RTC memory segment preserved or skipped during standard load.
+    /// Segment that is hashed and checksummed but never written anywhere
+    /// (`MAP_PADDING`, `load_addr == 0`).
     RtcSkip,
+    /// RTC fast/slow memory segment: loaded on cold boot, left untouched on
+    /// deep-sleep wake so retained RTC memory is preserved.
+    RtcLoad,
 }
 
 /// Metadata describing a validated segment within an application image.
@@ -392,6 +459,9 @@ pub struct VerifiedImage {
     segment_count: usize,
     segments: [Option<VerifiedSegment>; MAX_SEGMENTS],
     image_end_offset: u32,
+    loadable_digest: [u8; 32],
+    min_chip_rev_full: u16,
+    max_chip_rev_full: u16,
 }
 
 impl VerifiedImage {
@@ -423,6 +493,30 @@ impl VerifiedImage {
         self.image_end_offset
     }
 
+    /// Returns the [`LoadableDigest`] of every RAM/RTC-loaded segment, as
+    /// computed in the same pass that validated the full-image SHA-256.
+    ///
+    /// The loader recomputes this digest over the exact bytes it copies into
+    /// RAM and refuses to boot on mismatch, closing the verify-then-reload
+    /// TOCTOU window for RAM-resident segments.
+    #[inline]
+    #[must_use]
+    pub const fn loadable_digest(&self) -> &[u8; 32] {
+        &self.loadable_digest
+    }
+
+    /// Returns `true` if the image header's chip revision window
+    /// (`min_chip_rev_full ..= max_chip_rev_full`; as in ESP-IDF, a max of
+    /// `0` or `0xFFFF` means unbounded) admits `chip_rev_full`
+    /// (`major * 100 + minor`).
+    #[inline]
+    #[must_use]
+    pub const fn supports_chip_revision(&self, chip_rev_full: u16) -> bool {
+        chip_rev_full >= self.min_chip_rev_full
+            && (!max_chip_rev_is_set(self.max_chip_rev_full)
+                || chip_rev_full <= self.max_chip_rev_full)
+    }
+
     #[cfg(test)]
     #[must_use]
     pub(crate) const fn new_for_test(
@@ -436,7 +530,72 @@ impl VerifiedImage {
             segment_count,
             segments,
             image_end_offset,
+            loadable_digest: [0u8; 32],
+            min_chip_rev_full: 0,
+            max_chip_rev_full: 0,
         }
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_loadable_digest_for_test(mut self, digest: [u8; 32]) -> Self {
+        self.loadable_digest = digest;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn with_chip_rev_window_for_test(mut self, min: u16, max: u16) -> Self {
+        self.min_chip_rev_full = min;
+        self.max_chip_rev_full = max;
+        self
+    }
+}
+
+#[inline]
+const fn max_chip_rev_is_set(max_chip_rev_full: u16) -> bool {
+    max_chip_rev_full != 0 && max_chip_rev_full != 0xFFFF
+}
+
+/// Streaming SHA-256 over the RAM/RTC-loaded segments of an image.
+///
+/// For each loadable segment, in image order, the digest absorbs the
+/// little-endian `load_addr` and `data_len` followed by the payload bytes.
+/// [`verify_app_image`] computes it in the same pass that checks the
+/// full-image SHA-256; the loader recomputes it over the bytes it writes.
+#[derive(Debug, Clone)]
+pub struct LoadableDigest {
+    sha: Sha256,
+}
+
+impl LoadableDigest {
+    /// Creates an empty digest context.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self { sha: Sha256::new() }
+    }
+
+    /// Starts a loadable segment with its target address and length.
+    pub fn begin_segment(&mut self, load_addr: u32, data_len: u32) {
+        self.sha.update(&load_addr.to_le_bytes());
+        self.sha.update(&data_len.to_le_bytes());
+    }
+
+    /// Absorbs segment payload bytes.
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.sha.update(bytes);
+    }
+
+    /// Returns the final 32-byte digest.
+    #[must_use]
+    pub fn finalize(self) -> [u8; 32] {
+        self.sha.finalize()
+    }
+}
+
+impl Default for LoadableDigest {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -470,6 +629,10 @@ pub enum ImageVerifyError {
     TrailingBytes,
     /// Entry address is zero or outside verified executable segments.
     InvalidEntryAddress,
+    /// Image header `chip_id` is not `ESP_CHIP_ID_ESP32` (`0x0000`).
+    ChipIdMismatch,
+    /// Image header chip revision window cannot be satisfied by any ESP32.
+    UnsupportedChipRevision,
 }
 
 impl From<FlashError> for ImageVerifyError {
@@ -497,15 +660,32 @@ const fn span_overlaps(start: u32, end: u32, low: u32, high: u32) -> bool {
 }
 
 /// Returns `true` if `[addr, addr + len)` lies strictly inside allowlisted
-/// ESP32 application DRAM0 or IRAM0, outside bootloader SRAM and MMIO.
+/// ESP32 application DRAM0 or IRAM0, outside bootloader SRAM, MMIO and the
+/// Mask ROM CPU `.data` regions ([`ROM_PRO_CPU_DATA_START`],
+/// [`ROM_APP_CPU_DATA_START`]).
 #[inline]
 #[must_use]
 pub const fn is_valid_app_ram_span(addr: u32, len: u32) -> bool {
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    span_within(addr, end, SOC_APP_DRAM_LOW, SOC_APP_DRAM_HIGH)
-        || span_within(addr, end, SOC_APP_IRAM_LOW, SOC_APP_IRAM_HIGH)
+    let in_app_dram = span_within(addr, end, SOC_APP_DRAM_LOW, SOC_APP_DRAM_HIGH)
+        && !span_overlaps(addr, end, ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END)
+        && !span_overlaps(addr, end, ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END);
+    in_app_dram || span_within(addr, end, SOC_APP_IRAM_LOW, SOC_APP_IRAM_HIGH)
+}
+
+/// Returns `true` if `[addr, addr + len)` lies inside one RTC memory window
+/// (RTC fast DRAM, RTC fast IRAM, or RTC slow RAM).
+#[inline]
+#[must_use]
+pub const fn is_valid_rtc_span(addr: u32, len: u32) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    span_within(addr, end, SOC_RTC_DRAM_LOW, SOC_RTC_DRAM_HIGH)
+        || span_within(addr, end, SOC_RTC_IRAM_LOW, SOC_RTC_IRAM_HIGH)
+        || span_within(addr, end, SOC_RTC_SLOW_LOW, SOC_RTC_SLOW_HIGH)
 }
 
 /// Returns `true` if `addr` is a non-zero address inside allowlisted
@@ -568,11 +748,8 @@ fn classify_and_check_overlap(
         return Ok(SegmentKind::IromMap);
     }
     // Strict allowlist: RTC fast/slow RAM
-    if span_within(load_addr, seg_end, SOC_RTC_DRAM_LOW, SOC_RTC_DRAM_HIGH)
-        || span_within(load_addr, seg_end, SOC_RTC_IRAM_LOW, SOC_RTC_IRAM_HIGH)
-        || span_within(load_addr, seg_end, SOC_RTC_SLOW_LOW, SOC_RTC_SLOW_HIGH)
-    {
-        return Ok(SegmentKind::RtcSkip);
+    if is_valid_rtc_span(load_addr, data_len) {
+        return Ok(SegmentKind::RtcLoad);
     }
     // Strict allowlist: application DRAM0 and IRAM0 SRAM
     if is_valid_app_ram_span(load_addr, data_len) {
@@ -606,7 +783,8 @@ fn check_segment_pairwise_overlap(
 
     for prev in existing.iter().flatten() {
         match (prev.kind, candidate.kind) {
-            (SegmentKind::RamLoad, SegmentKind::RamLoad) => {
+            (SegmentKind::RamLoad, SegmentKind::RamLoad)
+            | (SegmentKind::RtcLoad, SegmentKind::RtcLoad) => {
                 let prev_end = prev
                     .load_addr
                     .checked_add(prev.data_len)
@@ -645,7 +823,7 @@ fn entry_in_verified_executable_segment(
         let is_exec_seg = match seg.kind {
             SegmentKind::IromMap => true,
             SegmentKind::RamLoad => seg.load_addr >= SOC_APP_IRAM_LOW,
-            SegmentKind::DromMap | SegmentKind::RtcSkip => false,
+            SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
         if !is_exec_seg || seg.data_len == 0 {
             continue;
@@ -689,10 +867,35 @@ pub fn verify_app_image<F: FlashIo>(
         return Err(ImageVerifyError::MissingHash);
     }
 
+    // Extended header (bytes 12..19): chip_id, legacy min_chip_rev (major),
+    // min_chip_rev_full and max_chip_rev_full (`major * 100 + minor`).
+    let chip_id = u16::from_le_bytes([header[12], header[13]]);
+    if chip_id != ESP_CHIP_ID_ESP32 {
+        return Err(ImageVerifyError::ChipIdMismatch);
+    }
+    let legacy_min_major = header[14] as u16;
+    let min_chip_rev_full = u16::from_le_bytes([header[15], header[16]]);
+    let max_chip_rev_full = u16::from_le_bytes([header[17], header[18]]);
+    if legacy_min_major > ESP32_MAX_MAJOR_CHIP_REV
+        || min_chip_rev_full / 100 > ESP32_MAX_MAJOR_CHIP_REV
+    {
+        return Err(ImageVerifyError::UnsupportedChipRevision);
+    }
+    // `legacy_min_major <= 3`, so `* 100` cannot overflow.
+    let min_chip_rev_full = if legacy_min_major * 100 > min_chip_rev_full {
+        legacy_min_major * 100
+    } else {
+        min_chip_rev_full
+    };
+    if max_chip_rev_is_set(max_chip_rev_full) && min_chip_rev_full > max_chip_rev_full {
+        return Err(ImageVerifyError::UnsupportedChipRevision);
+    }
+
     let entry_addr = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
 
     let mut sha256 = Sha256::new();
     sha256.update(header);
+    let mut loadable = LoadableDigest::new();
     let mut xor_checksum: u8 = ESP_CHECKSUM_MAGIC;
 
     let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
@@ -757,6 +960,10 @@ pub fn verify_app_image<F: FlashIo>(
         };
         check_segment_pairwise_overlap(&segments[..seg_idx], &candidate)?;
         segments[seg_idx] = Some(candidate);
+        let is_loadable = matches!(kind, SegmentKind::RamLoad | SegmentKind::RtcLoad);
+        if is_loadable {
+            loadable.begin_segment(load_addr, data_len);
+        }
 
         let mut remaining = data_len;
         while remaining > 0 {
@@ -770,6 +977,9 @@ pub fn verify_app_image<F: FlashIo>(
                 xor_checksum ^= b;
             }
             sha256.update(chunk);
+            if is_loadable {
+                loadable.update(chunk);
+            }
             rel_cursor = rel_cursor
                 .checked_add(chunk_size as u32)
                 .ok_or(ImageVerifyError::OutOfBounds)?;
@@ -825,10 +1035,14 @@ pub fn verify_app_image<F: FlashIo>(
     rel_cursor = hash_end;
 
     // Reject non-erased trailing unverified bytes immediately following the
-    // SHA-256 trailer up to the next 4 KiB sector boundary (clamped to
-    // `part_size`).
-    if rel_cursor < part_size {
-        const SECTOR_BYTES: u32 = 4096;
+    // SHA-256 trailer up to the end of the sector holding the trailer
+    // (clamped to `part_size`). ESP-IDF does not inspect these bytes at all;
+    // this stricter check is kept for the partially used last sector only.
+    // A trailer that ends exactly on a 4 KiB boundary leaves nothing to
+    // check: the following sector is not part of the image (it may hold e.g.
+    // an `espsecure` signature block) and must not be required to be erased.
+    const SECTOR_BYTES: u32 = 4096;
+    if rel_cursor < part_size && (rel_cursor & (SECTOR_BYTES - 1)) != 0 {
         let next_sector_boundary = rel_cursor
             .checked_add(SECTOR_BYTES)
             .map_or(part_size, |v| (v & !(SECTOR_BYTES - 1)).min(part_size));
@@ -866,37 +1080,36 @@ pub fn verify_app_image<F: FlashIo>(
         segment_count,
         segments,
         image_end_offset,
+        loadable_digest: loadable.finalize(),
+        min_chip_rev_full,
+        max_chip_rev_full,
     })
 }
 
+/// Test-only image builder shared by `image_verify` and `mmu_jump` tests.
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     use super::*;
-    use crate::rom_boundary::MockFlash;
 
-    #[test]
-    fn test_sha256_nist_vector_abc() {
-        let mut hasher = Sha256::new();
-        hasher.update(b"abc");
-        let digest = hasher.finalize();
-        let expected = [
-            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
-            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
-            0xf2, 0x00, 0x15, 0xad,
-        ];
-        assert_eq!(digest, expected);
-    }
+    /// Capacity of the test image buffer returned by [`build_test_image_hdr`].
+    pub(crate) const TEST_IMAGE_CAP: usize = 8192;
 
-    fn build_test_image(
+    /// Builds a well-formed image with optional header byte overrides
+    /// (`(index, value)` pairs applied before hashing).
+    pub(crate) fn build_test_image_hdr(
         entry_addr: u32,
         hash_appended: bool,
         segments: &[(u32, &[u8])],
-    ) -> ([u8; 512], usize) {
-        let mut buf = [0u8; 512];
+        header_overrides: &[(usize, u8)],
+    ) -> ([u8; TEST_IMAGE_CAP], usize) {
+        let mut buf = [0u8; TEST_IMAGE_CAP];
         buf[0] = ESP_IMAGE_HEADER_MAGIC;
         buf[1] = segments.len() as u8;
         buf[4..8].copy_from_slice(&entry_addr.to_le_bytes());
         buf[23] = if hash_appended { 1 } else { 0 };
+        for &(idx, val) in header_overrides {
+            buf[idx] = val;
+        }
 
         let mut sha = Sha256::new();
         sha.update(&buf[..24]);
@@ -933,6 +1146,35 @@ mod tests {
         }
 
         (buf, cursor)
+    }
+
+    /// Builds a well-formed image without header overrides.
+    pub(crate) fn build_test_image(
+        entry_addr: u32,
+        hash_appended: bool,
+        segments: &[(u32, &[u8])],
+    ) -> ([u8; TEST_IMAGE_CAP], usize) {
+        build_test_image_hdr(entry_addr, hash_appended, segments, &[])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{build_test_image, build_test_image_hdr};
+    use super::*;
+    use crate::rom_boundary::MockFlash;
+
+    #[test]
+    fn test_sha256_nist_vector_abc() {
+        let mut hasher = Sha256::new();
+        hasher.update(b"abc");
+        let digest = hasher.finalize();
+        let expected = [
+            0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+            0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+            0xf2, 0x00, 0x15, 0xad,
+        ];
+        assert_eq!(digest, expected);
     }
 
     #[test]
@@ -1245,5 +1487,411 @@ mod tests {
             verify_app_image(&mut flash_par, 0, 8192),
             Err(ImageVerifyError::UnalignedLoadAddress)
         );
+    }
+
+    fn hex32(hex: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, byte) in out.iter_mut().enumerate() {
+            *byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).expect("valid hex");
+        }
+        out
+    }
+
+    fn kat_pattern(len: usize, buf: &mut [u8; 1000]) -> &[u8] {
+        for (i, b) in buf.iter_mut().enumerate().take(len) {
+            *b = ((i * 31 + 7) & 0xFF) as u8;
+        }
+        &buf[..len]
+    }
+
+    /// Known-answer vectors precomputed with Python `hashlib.sha256` over
+    /// `bytes((i * 31 + 7) & 0xFF for i in range(len))`.
+    const SHA256_KATS: [(usize, &str); 7] = [
+        (
+            0,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            55,
+            "8aa994584139d128848eeebc4e815639ba5ab6e6e39574195a63ac4f14f7c43b",
+        ),
+        (
+            56,
+            "ad574708f75c044c9b85de64cb568ee7711ff4f36448c6242f053ba8f6cc2b63",
+        ),
+        (
+            63,
+            "280ed3e8ff1df845b2e7dfe6ac6cee817bef20e783cc65abc41b818b4d2fe076",
+        ),
+        (
+            64,
+            "c6ab9724ade5b6a7a1edfffb12f3aa9181351355af8fd08c919952ad211339dd",
+        ),
+        (
+            65,
+            "788367c73c7ddf4c53f65e68cc0d943e6227ab55b0e78ba63ace822b1c6301c0",
+        ),
+        (
+            1000,
+            "5097e7d587352f5097062ae679f37bda5802d9f875aba14c8cb4d1a188ada179",
+        ),
+    ];
+
+    #[test]
+    fn test_sha256_padding_boundary_kats_one_shot() {
+        let mut buf = [0u8; 1000];
+        for &(len, hex) in &SHA256_KATS {
+            let data = kat_pattern(len, &mut buf);
+            let mut hasher = Sha256::new();
+            hasher.update(data);
+            assert_eq!(hasher.finalize(), hex32(hex), "one-shot len {len}");
+        }
+    }
+
+    #[test]
+    fn test_sha256_padding_boundary_kats_chunked() {
+        let mut buf = [0u8; 1000];
+        for &(len, hex) in &SHA256_KATS {
+            let data = kat_pattern(len, &mut buf);
+            for chunk in [1usize, 3, 13, 63, 64, 65] {
+                let mut hasher = Sha256::new();
+                for piece in data.chunks(chunk) {
+                    hasher.update(piece);
+                }
+                // Empty updates must be no-ops.
+                hasher.update(&[]);
+                assert_eq!(hasher.finalize(), hex32(hex), "len {len} chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_rejects_segment_count_zero_and_seventeen() {
+        let iram_payload = [0x22u8; 64];
+        for count in [0u8, 17u8] {
+            let (img, len) = build_test_image_hdr(
+                0x4008_0000,
+                true,
+                &[(0x4008_0000, &iram_payload)],
+                &[(1, count)],
+            );
+            let mut flash = MockFlash::<2>::new();
+            flash.write_raw(0, &img[..len]).expect("write");
+            assert_eq!(
+                verify_app_image(&mut flash, 0, 8192),
+                Err(ImageVerifyError::InvalidSegmentCount),
+                "segment count {count}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_app_dram_excludes_rom_cpu_data_regions() {
+        assert_eq!(
+            (ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END),
+            (0x3FFE_0000, 0x3FFE_0440)
+        );
+        assert_eq!(
+            (ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END),
+            (0x3FFE_4000, 0x3FFE_4350)
+        );
+        for (start, end) in [
+            (ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END),
+            (ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END),
+        ] {
+            // Adjacent below (ends exactly at region start): accepted.
+            assert!(is_valid_app_ram_span(start - 0x40, 0x40), "{start:#x}");
+            assert_eq!(
+                classify_and_check_overlap(start - 0x40, 0x40),
+                Ok(SegmentKind::RamLoad)
+            );
+            // Straddling the region start: rejected.
+            assert!(!is_valid_app_ram_span(start - 0x40, 0x44), "{start:#x}");
+            assert_eq!(
+                classify_and_check_overlap(start - 0x40, 0x44),
+                Err(ImageVerifyError::OutOfBounds)
+            );
+            // Fully inside, first and last word: rejected.
+            assert!(!is_valid_app_ram_span(start, 4), "{start:#x}");
+            assert!(!is_valid_app_ram_span(end - 4, 4), "{end:#x}");
+            // Covering the whole region from below to above: rejected.
+            assert!(!is_valid_app_ram_span(start - 4, end - start + 8));
+            // Zero-length segment at a region address: rejected.
+            assert!(!is_valid_app_ram_span(start, 0), "{start:#x}");
+            // Straddling the region end: rejected.
+            assert_eq!(
+                classify_and_check_overlap(end - 4, 8),
+                Err(ImageVerifyError::OutOfBounds)
+            );
+            // Adjacent above (starts exactly at region end): accepted.
+            assert!(is_valid_app_ram_span(end, 0x40), "{end:#x}");
+            assert_eq!(
+                classify_and_check_overlap(end, 0x40),
+                Ok(SegmentKind::RamLoad)
+            );
+        }
+        // Space between the two regions stays usable.
+        assert!(is_valid_app_ram_span(
+            ROM_PRO_CPU_DATA_END,
+            ROM_APP_CPU_DATA_START - ROM_PRO_CPU_DATA_END
+        ));
+    }
+
+    #[test]
+    fn test_app_dram_low_bound_excludes_rom_data() {
+        // 0x3FFA_E000..0x3FFB_0000 holds Mask ROM .data/.bss, including
+        // `g_rom_flashchip` (0x3FFA_E270) used by every later flash read.
+        assert_eq!(SOC_APP_DRAM_LOW, 0x3FFB_0000);
+        assert!(!is_valid_app_ram_span(0x3FFA_E000, 0x300));
+        assert_eq!(
+            classify_and_check_overlap(0x3FFA_E000, 0x300),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+        // A segment straddling the low bound is rejected too.
+        assert_eq!(
+            classify_and_check_overlap(0x3FFA_FFC0, 0x80),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+
+        // ESP-IDF app dram0 origin is accepted.
+        assert!(is_valid_app_ram_span(0x3FFB_0000, 0x300));
+        assert_eq!(
+            classify_and_check_overlap(0x3FFB_0000, 0x300),
+            Ok(SegmentKind::RamLoad)
+        );
+
+        // Ending exactly at bootloader DRAM start is accepted.
+        assert!(is_valid_app_ram_span(0x3FFE_FFC0, 0x40));
+        assert_eq!(
+            classify_and_check_overlap(0x3FFE_FFC0, 0x40),
+            Ok(SegmentKind::RamLoad)
+        );
+
+        // Crossing into bootloader DRAM is rejected.
+        assert!(!is_valid_app_ram_span(0x3FFE_FFC0, 0x44));
+        assert_eq!(
+            classify_and_check_overlap(0x3FFE_FFC0, 0x44),
+            Err(ImageVerifyError::BootloaderOverlap)
+        );
+    }
+
+    #[test]
+    fn test_full_image_dram_bounds_rom_data_and_bootloader_edge() {
+        let payload = [0x5Au8; 64];
+        let iram_payload = [0x22u8; 64];
+
+        // Segment over `g_rom_flashchip` rejected end-to-end.
+        let (img, len) = build_test_image(
+            0x4008_0000,
+            true,
+            &[(0x3FFA_E260, &payload), (0x4008_0000, &iram_payload)],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+
+        // Segment ending exactly at 0x3FFF_0000 accepted end-to-end.
+        let (img, len) = build_test_image(
+            0x4008_0000,
+            true,
+            &[(0x3FFE_FFC0, &payload), (0x4008_0000, &iram_payload)],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        let verified = verify_app_image(&mut flash, 0, 8192).expect("edge segment accepted");
+        let s0 = verified.segments()[0].expect("seg 0 present");
+        assert_eq!(s0.kind(), SegmentKind::RamLoad);
+    }
+
+    #[test]
+    fn test_rtc_segments_classified_as_rtc_load_and_padding_stays_skip() {
+        assert_eq!(
+            classify_and_check_overlap(SOC_RTC_DRAM_LOW, 0x100),
+            Ok(SegmentKind::RtcLoad)
+        );
+        assert_eq!(
+            classify_and_check_overlap(SOC_RTC_IRAM_LOW, 0x100),
+            Ok(SegmentKind::RtcLoad)
+        );
+        assert_eq!(
+            classify_and_check_overlap(SOC_RTC_SLOW_LOW, 0x2000),
+            Ok(SegmentKind::RtcLoad)
+        );
+        assert_eq!(
+            classify_and_check_overlap(0, 0x100),
+            Ok(SegmentKind::RtcSkip)
+        );
+        // Crossing the end of an RTC window is rejected.
+        assert_eq!(
+            classify_and_check_overlap(SOC_RTC_SLOW_HIGH - 0x40, 0x80),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+        assert!(is_valid_rtc_span(SOC_RTC_IRAM_LOW, 0x2000));
+        assert!(!is_valid_rtc_span(SOC_RTC_IRAM_LOW, 0x2004));
+        assert!(!is_valid_rtc_span(0x3FFB_0000, 4));
+    }
+
+    #[test]
+    fn test_overlapping_rtc_segments_rejected() {
+        let payload = [0x44u8; 64];
+        let iram_payload = [0x22u8; 64];
+        let (img, len) = build_test_image(
+            0x4008_0000,
+            true,
+            &[
+                (SOC_RTC_SLOW_LOW, &payload),
+                (SOC_RTC_SLOW_LOW + 0x20, &payload),
+                (0x4008_0000, &iram_payload),
+            ],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::SegmentOverlap)
+        );
+    }
+
+    #[test]
+    fn test_header_chip_id_must_be_esp32() {
+        let iram_payload = [0x22u8; 64];
+        // chip_id = 0x0002 (ESP32-S2) at header bytes 12..14.
+        let (img, len) = build_test_image_hdr(
+            0x4008_0000,
+            true,
+            &[(0x4008_0000, &iram_payload)],
+            &[(12, 2)],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::ChipIdMismatch)
+        );
+
+        // High byte of chip_id also checked.
+        let (img, len) = build_test_image_hdr(
+            0x4008_0000,
+            true,
+            &[(0x4008_0000, &iram_payload)],
+            &[(13, 1)],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::ChipIdMismatch)
+        );
+    }
+
+    #[test]
+    fn test_header_chip_revision_bounds() {
+        let iram_payload = [0x22u8; 64];
+        let seg: &[(u32, &[u8])] = &[(0x4008_0000, &iram_payload)];
+
+        // min_chip_rev_full = 400 (v4.00): no ESP32 silicon can satisfy it.
+        let [lo, hi] = 400u16.to_le_bytes();
+        let (img, len) = build_test_image_hdr(0x4008_0000, true, seg, &[(15, lo), (16, hi)]);
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::UnsupportedChipRevision)
+        );
+
+        // Legacy min_chip_rev byte = 4 (major 4) likewise unsatisfiable.
+        let (img, len) = build_test_image_hdr(0x4008_0000, true, seg, &[(14, 4)]);
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::UnsupportedChipRevision)
+        );
+
+        // min (300) > max (100), max set: empty window rejected.
+        let [mlo, mhi] = 300u16.to_le_bytes();
+        let [xlo, xhi] = 100u16.to_le_bytes();
+        let (img, len) = build_test_image_hdr(
+            0x4008_0000,
+            true,
+            seg,
+            &[(15, mlo), (16, mhi), (17, xlo), (18, xhi)],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::UnsupportedChipRevision)
+        );
+
+        // min v3.0, max v3.99: accepted, runtime window recorded.
+        let [xlo, xhi] = 399u16.to_le_bytes();
+        let (img, len) = build_test_image_hdr(
+            0x4008_0000,
+            true,
+            seg,
+            &[(14, 3), (15, mlo), (16, mhi), (17, xlo), (18, xhi)],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        let verified = verify_app_image(&mut flash, 0, 8192).expect("v3 image accepted");
+        assert!(!verified.supports_chip_revision(100));
+        assert!(!verified.supports_chip_revision(201));
+        assert!(verified.supports_chip_revision(300));
+        assert!(verified.supports_chip_revision(301));
+        assert!(!verified.supports_chip_revision(400));
+
+        // Unset max (0) places no upper bound.
+        let (img, len) = build_test_image(0x4008_0000, true, seg);
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        let verified = verify_app_image(&mut flash, 0, 8192).expect("legacy image accepted");
+        assert!(verified.supports_chip_revision(0));
+        assert!(verified.supports_chip_revision(301));
+
+        // Unset max (0xFFFF) places no upper bound either.
+        let (img, len) = build_test_image_hdr(0x4008_0000, true, seg, &[(17, 0xFF), (18, 0xFF)]);
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        let verified = verify_app_image(&mut flash, 0, 8192).expect("0xFFFF max accepted");
+        assert!(verified.supports_chip_revision(301));
+    }
+
+    #[test]
+    fn test_decode_esp32_chip_revision_full() {
+        const REV1: u32 = 1 << 15;
+        const REV2: u32 = 1 << 20;
+        const APB_BIT31: u32 = 1 << 31;
+        assert_eq!(decode_esp32_chip_revision_full(0, 0, 0), 0);
+        assert_eq!(decode_esp32_chip_revision_full(REV1, 0, 0), 100);
+        assert_eq!(decode_esp32_chip_revision_full(REV1, REV2, 0), 200);
+        assert_eq!(decode_esp32_chip_revision_full(REV1, REV2, APB_BIT31), 300);
+        // v3.1: minor revision in EFUSE_BLK0_RDATA5[25:24].
+        assert_eq!(
+            decode_esp32_chip_revision_full(REV1, REV2 | (1 << 24), APB_BIT31),
+            301
+        );
+        // Non-canonical ECO combination decodes to major 0 (ESP-IDF default).
+        assert_eq!(decode_esp32_chip_revision_full(0, REV2, 0), 0);
+    }
+
+    #[test]
+    fn test_trailer_ending_on_sector_boundary_ignores_next_sector() {
+        // 24 (hdr) + 8 (seg hdr) + 4016 payload = 4048 -> pad to 4064,
+        // + 32 SHA-256 = 4096: the trailer ends exactly on a 4 KiB boundary.
+        let iram_payload = [0x22u8; 4016];
+        let (img, len) = build_test_image(0x4008_0000, true, &[(0x4008_0000, &iram_payload)]);
+        assert_eq!(len, 4096);
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        // Unrelated data in the following sector (e.g. a signature block).
+        flash
+            .write_raw(4096, &[0xAA; 16])
+            .expect("write next sector");
+        let verified = verify_app_image(&mut flash, 0, 8192).expect("aligned trailer accepted");
+        assert_eq!(verified.image_end_offset(), 4096);
     }
 }

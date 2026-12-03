@@ -10,6 +10,15 @@ pub const EFUSE_BLK0_RDATA0_REG: u32 = 0x3FF5_A000;
 /// eFuse block 0 read data register 3 (`soc/efuse_reg.h`).
 pub const EFUSE_BLK0_RDATA3_REG: u32 = 0x3FF5_A00C;
 
+/// eFuse block 0 read data register 5 (`soc/efuse_reg.h`).
+pub const EFUSE_BLK0_RDATA5_REG: u32 = 0x3FF5_A014;
+
+/// Shift of `EFUSE_RD_VOL_LEVEL_HP_INV` (`[23:22]`) in `EFUSE_BLK0_RDATA5_REG`.
+pub const EFUSE_RD_VOL_LEVEL_HP_INV_SHIFT: u32 = 22;
+
+/// Mask of `EFUSE_RD_VOL_LEVEL_HP_INV` (`[23:22]`) in `EFUSE_BLK0_RDATA5_REG`.
+pub const EFUSE_RD_VOL_LEVEL_HP_INV_MASK: u32 = 0x3 << EFUSE_RD_VOL_LEVEL_HP_INV_SHIFT;
+
 /// RTC CNTL clock configuration register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_CLK_CONF_REG: u32 = 0x3FF4_8070;
 
@@ -270,6 +279,7 @@ pub const fn is_allowed_clock_mmio_reg(addr: u32) -> bool {
         addr,
         EFUSE_BLK0_RDATA0_REG
             | EFUSE_BLK0_RDATA3_REG
+            | EFUSE_BLK0_RDATA5_REG
             | RTC_CNTL_OPTIONS0_REG
             | RTC_CNTL_CLK_CONF_REG
             | RTC_CNTL_REG
@@ -341,21 +351,45 @@ pub const fn decode_efuse_pkg_ver(rdata3: u32) -> u32 {
     low3 | (bit3 << 3)
 }
 
-/// Configures system timer tick rates and sets UART0 baud divider for 115,200.
-pub fn configure_ticks<M: ClockMmio>(mmio: &mut M, xtal_mhz: u32, pll_mhz: u32) {
+/// Returns the `SYSCON_*_TICK_CONF` REF_TICK divisor (`clk_mhz - 1`) that
+/// derives a 1 MHz REF_TICK from a `clk_mhz` source clock; `0` for `0`.
+#[must_use]
+pub const fn ref_tick_divisor(clk_mhz: u32) -> u32 {
+    match clk_mhz.checked_sub(1) {
+        Some(div) => div,
+        None => 0,
+    }
+}
+
+/// Configures REF_TICK divisors and sets UART0 baud divider for 115,200 while
+/// APB is still clocked from XTAL.
+///
+/// `xtal_mhz` is the XTAL (current APB) frequency; `pll_apb_mhz` is the APB
+/// frequency once the CPU runs from PLL (80 MHz on ESP32), **not** the raw
+/// PLL VCO frequency (320/480 MHz). E.g. `(40, 80)` writes divisors 39 / 79.
+pub fn configure_ticks<M: ClockMmio>(mmio: &mut M, xtal_mhz: u32, pll_apb_mhz: u32) {
     let _ = drain_uart0_tx_mmio(mmio);
-    mmio.write_u32(SYSCON_XTAL_TICK_CONF_REG, xtal_mhz.saturating_sub(1));
-    mmio.write_u32(SYSCON_PLL_TICK_CONF_REG, pll_mhz.saturating_sub(1));
+    mmio.write_u32(SYSCON_XTAL_TICK_CONF_REG, ref_tick_divisor(xtal_mhz));
+    mmio.write_u32(SYSCON_PLL_TICK_CONF_REG, ref_tick_divisor(pll_apb_mhz));
     let apb_hz = xtal_mhz.saturating_mul(1_000_000);
     let clkdiv = uart0_clkdiv_for_115200(apb_hz);
     mmio.write_u32(UART0_CLKDIV_REG, clkdiv);
 }
 
-/// Configures timer tick rates and UART0 divider from APB frequency.
-pub fn configure_ticks_apb<M: ClockMmio>(mmio: &mut M, xtal_mhz: u32, pll_mhz: u32, apb_mhz: u32) {
+/// Configures REF_TICK divisors and UART0 divider from APB frequency.
+///
+/// `pll_apb_mhz` is the APB frequency when clocked from PLL (80 MHz), used for
+/// the PLL REF_TICK divisor; `apb_mhz` is the current APB frequency used for
+/// the UART0 baud divider.
+pub fn configure_ticks_apb<M: ClockMmio>(
+    mmio: &mut M,
+    xtal_mhz: u32,
+    pll_apb_mhz: u32,
+    apb_mhz: u32,
+) {
     let _ = drain_uart0_tx_mmio(mmio);
-    mmio.write_u32(SYSCON_XTAL_TICK_CONF_REG, xtal_mhz.saturating_sub(1));
-    mmio.write_u32(SYSCON_PLL_TICK_CONF_REG, pll_mhz.saturating_sub(1));
+    mmio.write_u32(SYSCON_XTAL_TICK_CONF_REG, ref_tick_divisor(xtal_mhz));
+    mmio.write_u32(SYSCON_PLL_TICK_CONF_REG, ref_tick_divisor(pll_apb_mhz));
     let apb_hz = apb_mhz.saturating_mul(1_000_000);
     let clkdiv = uart0_clkdiv_for_115200(apb_hz);
     mmio.write_u32(UART0_CLKDIV_REG, clkdiv);
@@ -415,6 +449,30 @@ pub fn bbpll_set_dbias_1v25_mmio<M: ClockMmio>(mmio: &mut M) {
     mmio.write_u32(RTC_CNTL_REG, next);
 }
 
+/// Computes the 240 MHz digital DBIAS from `EFUSE_BLK0_RDATA5_REG`.
+///
+/// Mirrors ESP-IDF `RTC_CNTL_DBIAS_HP_VOLT`:
+/// `RTC_CNTL_DBIAS_1V25 - EFUSE_RD_VOL_LEVEL_HP_INV` (field `[23:22]`), so a
+/// blank eFuse yields 1.25 V (`7`) and the result is always in `4..=7`.
+#[must_use]
+pub const fn dig_dbias_240m(rdata5: u32) -> u32 {
+    let inv = (rdata5 & EFUSE_RD_VOL_LEVEL_HP_INV_MASK) >> EFUSE_RD_VOL_LEVEL_HP_INV_SHIFT;
+    match DIG_DBIAS_1V25.checked_sub(inv) {
+        Some(dbias) => dbias,
+        None => DIG_DBIAS_1V25,
+    }
+}
+
+/// Configures the wake-mode digital DBIAS for 240 MHz operation, applying the
+/// eFuse `VOL_LEVEL_HP_INV` trim (see [`dig_dbias_240m`]).
+pub fn bbpll_set_dbias_240m_mmio<M: ClockMmio>(mmio: &mut M) {
+    let dbias = dig_dbias_240m(mmio.read_u32(EFUSE_BLK0_RDATA5_REG));
+    let val = mmio.read_u32(RTC_CNTL_REG);
+    let next = (val & !RTC_DIG_DBIAS_WAK_MASK)
+        | ((dbias << RTC_DIG_DBIAS_WAK_SHIFT) & RTC_DIG_DBIAS_WAK_MASK);
+    mmio.write_u32(RTC_CNTL_REG, next);
+}
+
 /// Switches CPU clock to 240 MHz PLL and updates APB tick divider.
 pub fn switch_cpu_240m_pll_mmio<M: ClockMmio>(mmio: &mut M) {
     let _ = drain_uart0_tx_mmio(mmio);
@@ -466,9 +524,12 @@ pub fn spi1_setup_rdid_mmio<M: ClockMmio>(mmio: &mut M) {
 ///
 /// # Errors
 ///
-/// Returns `Err(())` without mutating active SPI1 registers if `SPI_USR_BIT`
-/// fails to clear within `max_polls`, or after restoring registers if the
-/// decoded 24-bit JEDEC ID is invalid (`0` or `0x00FF_FFFF`).
+/// Returns `Err(())` if `SPI_USR_BIT` fails to clear within `max_polls`; in
+/// that case the saved registers are deliberately **not** restored (the
+/// transfer is still pending, so SPI1 is not reconfigured underneath it) and
+/// SPI1 is left in the RDID setup state written by [`spi1_setup_rdid_mmio`]
+/// with `SPI_USR_BIT` set. Also returns `Err(())`, after restoring registers,
+/// if the decoded 24-bit JEDEC ID is invalid (`0` or `0x00FF_FFFF`).
 #[allow(clippy::result_unit_err)]
 pub fn spi1_read_rdid_mmio<M: ClockMmio>(mmio: &mut M, max_polls: u32) -> Result<u32, ()> {
     let saved_ctrl = mmio.read_u32(SPI1_CTRL_REG);
@@ -554,7 +615,7 @@ pub fn configure_bbpll_240m_apb_80m() {
         for (reg, val) in [(0, 0x18), (1, 0x20), (4, 0x9A), (10, 0), (12, 0)] {
             rom_i2c_writeReg(0x66, 4, reg, val);
         }
-        bbpll_set_dbias_1v25_mmio(&mut mmio);
+        bbpll_set_dbias_240m_mmio(&mut mmio);
         ets_delay_us(3);
         for (reg, val) in [(11, 0xC3), (9, 0x74), (2, 0), (3, 0x1C), (5, 0xC6)] {
             rom_i2c_writeReg(0x66, 4, reg, val);
@@ -568,7 +629,9 @@ pub fn configure_bbpll_240m_apb_80m() {
 
 #[cfg(target_arch = "xtensa")]
 /// Configures `SPI0` and `SPI1` for 40 MHz DIO SPI flash, parks GPIO16
-/// (PSRAM CS#) high to prevent bus contention, attaches GPIO matrix if
+/// (PSRAM CS#) high to prevent bus contention on packages where GPIO16 is
+/// PSRAM CS# (see [`crate::gpio16::gpio16_is_psram_cs`]; left untouched on
+/// embedded-flash PICO/D2WD packages), attaches GPIO matrix if
 /// unconfigured, and synchronizes the ROM flash chip descriptor.
 ///
 /// # Errors
@@ -578,7 +641,9 @@ pub fn configure_bbpll_240m_apb_80m() {
 /// once disabled.
 #[allow(clippy::result_unit_err)]
 pub fn attach_flash_4mb_dio() -> Result<(), ()> {
-    // Guarantee PSRAM CS# (GPIO16) is deselected high before touching SPI1.
+    // Guarantee PSRAM CS# (GPIO16) is deselected high before touching SPI1,
+    // only on packages where GPIO16 is PSRAM CS# (self-guarded by eFuse
+    // package version inside `init_gpio16_xtensa`).
     crate::gpio16::init_gpio16_xtensa();
 
     // JUSTIFICATION: 2nd-stage bootloader runs in IRAM/DRAM and calibrates
@@ -720,12 +785,11 @@ mod tests {
 
     impl ClockMmio for MockClockMmio {
         fn read_u32(&self, addr: u32) -> u32 {
-            for i in 0..self.regs_len {
-                if self.regs[i].0 == addr {
-                    return self.regs[i].1;
-                }
-            }
-            0
+            self.regs
+                .iter()
+                .take(self.regs_len)
+                .find(|(reg, _)| *reg == addr)
+                .map_or(0, |(_, val)| *val)
         }
 
         fn write_u32(&mut self, addr: u32, val: u32) {
@@ -757,12 +821,46 @@ mod tests {
     #[test]
     fn test_configure_ticks() {
         let mut mock = MockClockMmio::new();
-        configure_ticks(&mut mock, 40, 480);
+        // 40 MHz XTAL, 80 MHz APB once on PLL: REF_TICK divisors 39 and 79.
+        configure_ticks(&mut mock, 40, 80);
 
         assert_eq!(mock.log_len, 3);
         assert_eq!(mock.log[0], (SYSCON_XTAL_TICK_CONF_REG, 39));
-        assert_eq!(mock.log[1], (SYSCON_PLL_TICK_CONF_REG, 479));
+        assert_eq!(mock.log[1], (SYSCON_PLL_TICK_CONF_REG, 79));
         assert_eq!(mock.log[2], (UART0_CLKDIV_REG, 347 | (3 << 20)));
+    }
+
+    #[test]
+    fn test_ref_tick_divisor() {
+        assert_eq!(ref_tick_divisor(80), 79);
+        assert_eq!(ref_tick_divisor(40), 39);
+        assert_eq!(ref_tick_divisor(1), 0);
+        assert_eq!(ref_tick_divisor(0), 0);
+    }
+
+    #[test]
+    fn test_dig_dbias_240m_applies_efuse_vol_level_hp_inv() {
+        assert_eq!(EFUSE_BLK0_RDATA5_REG, 0x3FF5_A014);
+        assert!(is_allowed_clock_mmio_reg(EFUSE_BLK0_RDATA5_REG));
+        assert_eq!(EFUSE_RD_VOL_LEVEL_HP_INV_SHIFT, 22);
+        assert_eq!(EFUSE_RD_VOL_LEVEL_HP_INV_MASK, 0x3 << 22);
+
+        assert_eq!(dig_dbias_240m(0), DIG_DBIAS_1V25);
+        assert_eq!(dig_dbias_240m(1 << 22), 6);
+        assert_eq!(dig_dbias_240m(2 << 22), 5);
+        assert_eq!(dig_dbias_240m(3 << 22), 4);
+        // Bits outside [23:22] are ignored.
+        assert_eq!(dig_dbias_240m(!(0x3 << 22)), DIG_DBIAS_1V25);
+        assert_eq!(dig_dbias_240m(u32::MAX), 4);
+
+        let mut mock = MockClockMmio::new();
+        mock.seed(EFUSE_BLK0_RDATA5_REG, 2 << 22);
+        mock.seed(RTC_CNTL_REG, 0x5678_0000 | RTC_DIG_DBIAS_WAK_MASK);
+        bbpll_set_dbias_240m_mmio(&mut mock);
+        assert_eq!(
+            mock.read_u32(RTC_CNTL_REG),
+            0x5678_0000 | (5 << RTC_DIG_DBIAS_WAK_SHIFT)
+        );
     }
 
     #[test]
@@ -1016,6 +1114,14 @@ mod tests {
             timeout_mock.inner.log[timeout_mock.inner.log_len - 1].0,
             SPI1_CMD_REG
         );
+        // As documented: on timeout SPI1 is left in the RDID setup state (the
+        // still-pending transfer is not reconfigured under the hardware).
+        assert_eq!(timeout_mock.inner.read_u32(SPI1_CTRL_REG), 0);
+        assert_eq!(
+            timeout_mock.inner.read_u32(SPI1_USER2_REG),
+            SPI_RDID_USER2_VAL
+        );
+        assert_ne!(timeout_mock.inner.read_u32(SPI1_CMD_REG) & SPI_USR_BIT, 0);
     }
 
     #[test]

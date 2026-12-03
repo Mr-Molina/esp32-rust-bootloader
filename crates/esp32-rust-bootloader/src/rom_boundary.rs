@@ -249,6 +249,94 @@ pub trait CacheControl {
     fn delay_us(&mut self, us: u32);
 }
 
+/// DPORT PRO CPU cache control register (`soc/dport_reg.h`).
+pub const DPORT_PRO_CACHE_CTRL_REG: u32 = 0x3FF0_0040;
+
+/// DPORT APP CPU cache control register (`soc/dport_reg.h`).
+pub const DPORT_APP_CACHE_CTRL_REG: u32 = 0x3FF0_0058;
+
+/// `DPORT_{PRO,APP}_CACHE_ENABLE` bit in the per-CPU cache control register.
+pub const DPORT_CACHE_ENABLE: u32 = 1 << 3;
+
+/// Returns the DPORT cache control register address for `cpu`.
+#[inline]
+#[must_use]
+pub const fn dport_cache_ctrl_reg(cpu: CpuId) -> u32 {
+    match cpu {
+        CpuId::Pro => DPORT_PRO_CACHE_CTRL_REG,
+        CpuId::App => DPORT_APP_CACHE_CTRL_REG,
+    }
+}
+
+/// Primitive flash-cache operations needed to make SPI1 ROM flash access
+/// coherent with the SPI0 flash cache (ESP-IDF `spi_flash_disable_cache` /
+/// `spi_flash_restore_cache` pattern).
+pub trait FlashCacheOps {
+    /// Returns `true` if the flash read cache of `cpu` is currently enabled.
+    fn cache_read_enabled(&mut self, cpu: CpuId) -> bool;
+
+    /// Disables the flash read cache of `cpu` (`Cache_Read_Disable`).
+    fn cache_read_disable(&mut self, cpu: CpuId);
+
+    /// Invalidates all flash cache lines of `cpu` (`Cache_Flush`).
+    fn cache_flush(&mut self, cpu: CpuId);
+
+    /// Re-enables the flash read cache of `cpu` (`Cache_Read_Enable`).
+    fn cache_read_enable(&mut self, cpu: CpuId);
+}
+
+/// Per-CPU flash cache enable state captured by [`suspend_flash_cache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlashCacheState {
+    /// PRO CPU cache was enabled before suspension.
+    pub pro: bool,
+    /// APP CPU cache was enabled before suspension.
+    pub app: bool,
+}
+
+/// Disables and flushes every currently enabled CPU flash cache and returns
+/// which ones were enabled. Caches that are already disabled are untouched.
+pub fn suspend_flash_cache<O: FlashCacheOps>(ops: &mut O) -> FlashCacheState {
+    let mut state = FlashCacheState {
+        pro: false,
+        app: false,
+    };
+    for cpu in [CpuId::Pro, CpuId::App] {
+        if ops.cache_read_enabled(cpu) {
+            ops.cache_read_disable(cpu);
+            ops.cache_flush(cpu);
+            match cpu {
+                CpuId::Pro => state.pro = true,
+                CpuId::App => state.app = true,
+            }
+        }
+    }
+    state
+}
+
+/// Flushes and re-enables exactly the CPU flash caches recorded as enabled in
+/// `state`, discarding any lines made stale by SPI1 writes/erases.
+pub fn restore_flash_cache<O: FlashCacheOps>(ops: &mut O, state: FlashCacheState) {
+    for (cpu, was_enabled) in [(CpuId::Pro, state.pro), (CpuId::App, state.app)] {
+        if was_enabled {
+            ops.cache_flush(cpu);
+            ops.cache_read_enable(cpu);
+        }
+    }
+}
+
+/// Runs `op` (a SPI1 ROM flash operation) with all enabled flash caches
+/// suspended, restoring them afterwards regardless of `op`'s result.
+pub fn with_flash_cache_suspended<O: FlashCacheOps, T>(
+    ops: &mut O,
+    op: impl FnOnce(&mut O) -> T,
+) -> T {
+    let state = suspend_flash_cache(ops);
+    let result = op(ops);
+    restore_flash_cache(ops, state);
+    result
+}
+
 /// Pure `#![no_std]` in-memory mock flash for unit tests and Miri verification.
 pub struct MockFlash<const SLOTS: usize> {
     sectors: [[u8; FLASH_SECTOR_SIZE]; SLOTS],
@@ -414,7 +502,7 @@ extern "C" {
         page_count: u32,
     ) -> u32;
     fn Cache_Read_Enable_rom(cpu: u32);
-    fn uart_tx_flush(uart_no: u8) -> i32;
+    fn uart_tx_flush(uart_no: u8);
     fn ets_delay_us(us: u32);
 
     fn esp_rom_spiflash_read(src_addr: u32, dest: *mut u32, len: i32) -> i32;
@@ -486,103 +574,164 @@ impl RomFlash {
     }
 }
 
+/// Mask ROM flash-cache primitives used to bracket SPI1 ROM flash operations.
 #[cfg(target_arch = "xtensa")]
-impl FlashIo for RomFlash {
-    fn read(&mut self, mut offset: u32, mut buf: &mut [u8]) -> Result<(), FlashError> {
-        let chip_size = rom_flash_chip_size();
-        validate_rom_read_bounds(offset, buf.len(), chip_size)?;
-        if buf.is_empty() {
-            return Ok(());
-        }
-        wait_flash_wip_clear(FlashError::ReadFailed)?;
-        let mut bounce = AlignedBounce64::new();
-        while !buf.is_empty() {
-            let aligned_addr = offset & !3;
-            let misalign = (offset & 3) as usize;
-            let max_payload = 64 - misalign;
-            let chunk_len = buf.len().min(max_payload);
-            let flash_read_len_usize = (misalign + chunk_len + 3) & !3;
-            let flash_read_len =
-                i32::try_from(flash_read_len_usize).map_err(|_| FlashError::OutOfBounds)?;
+struct RomFlashCacheOps;
 
-            // JUSTIFICATION: Mask ROM SPI flash read requires a 4-byte aligned
-            // destination buffer.
-            // SAFETY: `bounce.bytes` is 4-byte aligned by `#[repr(C, align(4))]`,
-            // `flash_read_len <= 64`, and span was validated against `chip_size`.
-            let res = unsafe {
-                esp_rom_spiflash_read(
-                    aligned_addr,
-                    bounce.bytes.as_mut_ptr() as *mut u32,
-                    flash_read_len,
-                )
-            };
-            if res != 0 {
-                return Err(FlashError::ReadFailed);
-            }
-
-            buf[..chunk_len].copy_from_slice(&bounce.bytes[misalign..misalign + chunk_len]);
-            buf = &mut buf[chunk_len..];
-            if !buf.is_empty() {
-                offset = offset
-                    .checked_add(chunk_len as u32)
-                    .ok_or(FlashError::OutOfBounds)?;
-            }
-        }
-        Ok(())
+#[cfg(target_arch = "xtensa")]
+impl FlashCacheOps for RomFlashCacheOps {
+    fn cache_read_enabled(&mut self, cpu: CpuId) -> bool {
+        // JUSTIFICATION: Reading DPORT cache control MMIO to capture the cache
+        // enable state before SPI1 flash access.
+        // SAFETY: `dport_cache_ctrl_reg` returns the 4-byte aligned ESP32
+        // DPORT_{PRO,APP}_CACHE_CTRL_REG address; APP CPU is held in reset, so
+        // the DPORT dual-core read erratum does not apply.
+        let ctrl = unsafe { core::ptr::read_volatile(dport_cache_ctrl_reg(cpu) as *const u32) };
+        (ctrl & DPORT_CACHE_ENABLE) != 0
     }
 
-    fn write(&mut self, mut offset: u32, mut data: &[u8]) -> Result<(), FlashError> {
-        let chip_size = rom_flash_chip_size();
-        validate_rom_write_bounds(offset, data.len(), chip_size)?;
-        if data.is_empty() {
-            return Ok(());
+    fn cache_read_disable(&mut self, cpu: CpuId) {
+        // JUSTIFICATION: Cache must be off while SPI1 drives the flash bus.
+        // SAFETY: `cpu` is a validated `CpuId` (0 or 1); bootloader code and
+        // data execute from IRAM/DRAM, never from the flash cache.
+        unsafe {
+            Cache_Read_Disable_rom(cpu.as_u32());
+        }
+    }
+
+    fn cache_flush(&mut self, cpu: CpuId) {
+        // JUSTIFICATION: Invalidate lines that SPI1 write/erase made stale.
+        // SAFETY: `cpu` is a validated `CpuId` (0 or 1).
+        unsafe {
+            Cache_Flush_rom(cpu.as_u32());
+        }
+    }
+
+    fn cache_read_enable(&mut self, cpu: CpuId) {
+        // JUSTIFICATION: Restore a cache that was enabled before SPI1 access.
+        // SAFETY: `cpu` is a validated `CpuId` (0 or 1) whose cache was enabled
+        // (MMU already configured) when the guarded operation started.
+        unsafe {
+            Cache_Read_Enable_rom(cpu.as_u32());
+        }
+    }
+}
+
+/// Unguarded Mask ROM SPI1 flash read; caller must suspend the flash cache.
+#[cfg(target_arch = "xtensa")]
+fn rom_spi1_read(mut offset: u32, mut buf: &mut [u8]) -> Result<(), FlashError> {
+    let chip_size = rom_flash_chip_size();
+    validate_rom_read_bounds(offset, buf.len(), chip_size)?;
+    if buf.is_empty() {
+        return Ok(());
+    }
+    wait_flash_wip_clear(FlashError::ReadFailed)?;
+    let mut bounce = AlignedBounce64::new();
+    while !buf.is_empty() {
+        let aligned_addr = offset & !3;
+        let misalign = (offset & 3) as usize;
+        let max_payload = 64 - misalign;
+        let chunk_len = buf.len().min(max_payload);
+        let flash_read_len_usize = (misalign + chunk_len + 3) & !3;
+        let flash_read_len =
+            i32::try_from(flash_read_len_usize).map_err(|_| FlashError::OutOfBounds)?;
+
+        // JUSTIFICATION: Mask ROM SPI flash read requires a 4-byte aligned
+        // destination buffer.
+        // SAFETY: `bounce.bytes` is 4-byte aligned by `#[repr(C, align(4))]`,
+        // `flash_read_len <= 64`, and span was validated against `chip_size`.
+        let res = unsafe {
+            esp_rom_spiflash_read(
+                aligned_addr,
+                bounce.bytes.as_mut_ptr() as *mut u32,
+                flash_read_len,
+            )
+        };
+        if res != 0 {
+            return Err(FlashError::ReadFailed);
         }
 
-        let mut bounce = AlignedBounce64::new();
-        while !data.is_empty() {
-            let chunk_len = next_program_chunk_len(offset, data.len());
-            let chunk_len_i32 = i32::try_from(chunk_len).map_err(|_| FlashError::OutOfBounds)?;
-            bounce.bytes[..chunk_len].copy_from_slice(&data[..chunk_len]);
-
-            wait_flash_wip_clear(FlashError::WriteFailed)?;
-
-            // JUSTIFICATION: Mask ROM SPI flash write requires 4-byte aligned
-            // source buffer and 4-byte aligned length.
-            // SAFETY: `bounce.bytes` is 4-byte aligned by `#[repr(C, align(4))]`,
-            // `chunk_len % 4 == 0`, and span was validated against `chip_size`.
-            let res = unsafe {
-                esp_rom_spiflash_write(offset, bounce.bytes.as_ptr() as *const u32, chunk_len_i32)
-            };
-            if res != 0 {
-                return Err(FlashError::WriteFailed);
-            }
-
-            wait_flash_wip_clear(FlashError::WriteFailed)?;
-
-            data = &data[chunk_len..];
-            if !data.is_empty() {
-                offset = offset
-                    .checked_add(chunk_len as u32)
-                    .ok_or(FlashError::OutOfBounds)?;
-            }
+        buf[..chunk_len].copy_from_slice(&bounce.bytes[misalign..misalign + chunk_len]);
+        buf = &mut buf[chunk_len..];
+        if !buf.is_empty() {
+            offset = offset
+                .checked_add(chunk_len as u32)
+                .ok_or(FlashError::OutOfBounds)?;
         }
-        Ok(())
+    }
+    Ok(())
+}
+
+/// Unguarded Mask ROM SPI1 flash program; caller must suspend the flash cache.
+#[cfg(target_arch = "xtensa")]
+fn rom_spi1_write(mut offset: u32, mut data: &[u8]) -> Result<(), FlashError> {
+    let chip_size = rom_flash_chip_size();
+    validate_rom_write_bounds(offset, data.len(), chip_size)?;
+    if data.is_empty() {
+        return Ok(());
+    }
+
+    let mut bounce = AlignedBounce64::new();
+    while !data.is_empty() {
+        let chunk_len = next_program_chunk_len(offset, data.len());
+        let chunk_len_i32 = i32::try_from(chunk_len).map_err(|_| FlashError::OutOfBounds)?;
+        bounce.bytes[..chunk_len].copy_from_slice(&data[..chunk_len]);
+
+        wait_flash_wip_clear(FlashError::WriteFailed)?;
+
+        // JUSTIFICATION: Mask ROM SPI flash write requires 4-byte aligned
+        // source buffer and 4-byte aligned length.
+        // SAFETY: `bounce.bytes` is 4-byte aligned by `#[repr(C, align(4))]`,
+        // `chunk_len % 4 == 0`, and span was validated against `chip_size`.
+        let res = unsafe {
+            esp_rom_spiflash_write(offset, bounce.bytes.as_ptr() as *const u32, chunk_len_i32)
+        };
+        if res != 0 {
+            return Err(FlashError::WriteFailed);
+        }
+
+        wait_flash_wip_clear(FlashError::WriteFailed)?;
+
+        data = &data[chunk_len..];
+        if !data.is_empty() {
+            offset = offset
+                .checked_add(chunk_len as u32)
+                .ok_or(FlashError::OutOfBounds)?;
+        }
+    }
+    Ok(())
+}
+
+/// Unguarded Mask ROM SPI1 sector erase; caller must suspend the flash cache.
+#[cfg(target_arch = "xtensa")]
+fn rom_spi1_erase_sector(sector: u32) -> Result<(), FlashError> {
+    let chip_size = rom_flash_chip_size();
+    validate_rom_erase_sector(sector, chip_size)?;
+    wait_flash_wip_clear(FlashError::EraseFailed)?;
+    // JUSTIFICATION: Calling Mask ROM SPI flash erase function for
+    // sector erasure.
+    // SAFETY: `sector` was validated against protected sectors and
+    // `g_rom_flashchip.chip_size`.
+    let res = unsafe { esp_rom_spiflash_erase_sector(sector) };
+    if res != 0 {
+        return Err(FlashError::EraseFailed);
+    }
+    wait_flash_wip_clear(FlashError::EraseFailed)?;
+    Ok(())
+}
+
+#[cfg(target_arch = "xtensa")]
+impl FlashIo for RomFlash {
+    fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        with_flash_cache_suspended(&mut RomFlashCacheOps, |_| rom_spi1_read(offset, buf))
+    }
+
+    fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        with_flash_cache_suspended(&mut RomFlashCacheOps, |_| rom_spi1_write(offset, data))
     }
 
     fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
-        let chip_size = rom_flash_chip_size();
-        validate_rom_erase_sector(sector, chip_size)?;
-        wait_flash_wip_clear(FlashError::EraseFailed)?;
-        // JUSTIFICATION: Calling Mask ROM SPI flash erase function for
-        // sector erasure.
-        // SAFETY: `sector` was validated against protected sectors and
-        // `g_rom_flashchip.chip_size`.
-        let res = unsafe { esp_rom_spiflash_erase_sector(sector) };
-        if res != 0 {
-            return Err(FlashError::EraseFailed);
-        }
-        wait_flash_wip_clear(FlashError::EraseFailed)?;
-        Ok(())
+        with_flash_cache_suspended(&mut RomFlashCacheOps, |_| rom_spi1_erase_sector(sector))
     }
 }
 
@@ -675,8 +824,10 @@ impl CacheControl for RomCache {
     fn flush_uart0(&mut self) {
         // JUSTIFICATION: ESP32 Mask ROM UART flush to drain output before
         // boot transitions.
-        // SAFETY: Calling uart_tx_flush with valid UART ID 0.
-        let _status: i32 = unsafe { uart_tx_flush(0) };
+        // SAFETY: Calling `void uart_tx_flush(uint8_t)` with valid UART ID 0.
+        unsafe {
+            uart_tx_flush(0);
+        }
     }
 
     fn delay_us(&mut self, us: u32) {
@@ -859,5 +1010,159 @@ mod tests {
         assert_eq!(next_program_chunk_len(0x180F0, 32), 16);
         assert_eq!(next_program_chunk_len(0x18100, 16), 16);
         assert_eq!(next_program_chunk_len(0x18000, 0), 0);
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum CacheOp {
+        Query(CpuId),
+        Disable(CpuId),
+        Flush(CpuId),
+        Enable(CpuId),
+        Body,
+    }
+
+    struct RecordingCacheOps {
+        enabled: [bool; 2],
+        log: [Option<CacheOp>; 16],
+        len: usize,
+    }
+
+    impl RecordingCacheOps {
+        const fn new(pro: bool, app: bool) -> Self {
+            Self {
+                enabled: [pro, app],
+                log: [None; 16],
+                len: 0,
+            }
+        }
+
+        fn push(&mut self, op: CacheOp) {
+            if self.len < self.log.len() {
+                self.log[self.len] = Some(op);
+                self.len += 1;
+            }
+        }
+
+        fn ops(&self) -> &[Option<CacheOp>] {
+            &self.log[..self.len]
+        }
+    }
+
+    impl FlashCacheOps for RecordingCacheOps {
+        fn cache_read_enabled(&mut self, cpu: CpuId) -> bool {
+            self.push(CacheOp::Query(cpu));
+            self.enabled[cpu.as_u32() as usize]
+        }
+
+        fn cache_read_disable(&mut self, cpu: CpuId) {
+            self.push(CacheOp::Disable(cpu));
+            self.enabled[cpu.as_u32() as usize] = false;
+        }
+
+        fn cache_flush(&mut self, cpu: CpuId) {
+            self.push(CacheOp::Flush(cpu));
+        }
+
+        fn cache_read_enable(&mut self, cpu: CpuId) {
+            self.push(CacheOp::Enable(cpu));
+            self.enabled[cpu.as_u32() as usize] = true;
+        }
+    }
+
+    fn run_guarded(
+        ops: &mut RecordingCacheOps,
+        result: Result<(), FlashError>,
+    ) -> Result<(), FlashError> {
+        with_flash_cache_suspended(ops, |o| {
+            o.push(CacheOp::Body);
+            // Both caches must be disabled while the ROM SPI1 op runs.
+            assert_eq!(o.enabled, [false, false]);
+            result
+        })
+    }
+
+    #[test]
+    fn test_flash_cache_guard_noop_when_caches_disabled() {
+        let mut ops = RecordingCacheOps::new(false, false);
+        assert_eq!(run_guarded(&mut ops, Ok(())), Ok(()));
+        assert_eq!(
+            ops.ops(),
+            &[
+                Some(CacheOp::Query(CpuId::Pro)),
+                Some(CacheOp::Query(CpuId::App)),
+                Some(CacheOp::Body),
+            ]
+        );
+        assert_eq!(ops.enabled, [false, false]);
+    }
+
+    #[test]
+    fn test_flash_cache_guard_pro_enabled_restores_only_pro() {
+        let mut ops = RecordingCacheOps::new(true, false);
+        assert_eq!(
+            run_guarded(&mut ops, Err(FlashError::ReadFailed)),
+            Err(FlashError::ReadFailed)
+        );
+        assert_eq!(
+            ops.ops(),
+            &[
+                Some(CacheOp::Query(CpuId::Pro)),
+                Some(CacheOp::Disable(CpuId::Pro)),
+                Some(CacheOp::Flush(CpuId::Pro)),
+                Some(CacheOp::Query(CpuId::App)),
+                Some(CacheOp::Body),
+                Some(CacheOp::Flush(CpuId::Pro)),
+                Some(CacheOp::Enable(CpuId::Pro)),
+            ]
+        );
+        assert_eq!(ops.enabled, [true, false]);
+    }
+
+    #[test]
+    fn test_flash_cache_guard_both_enabled_restores_both() {
+        let mut ops = RecordingCacheOps::new(true, true);
+        assert_eq!(run_guarded(&mut ops, Ok(())), Ok(()));
+        assert_eq!(
+            ops.ops(),
+            &[
+                Some(CacheOp::Query(CpuId::Pro)),
+                Some(CacheOp::Disable(CpuId::Pro)),
+                Some(CacheOp::Flush(CpuId::Pro)),
+                Some(CacheOp::Query(CpuId::App)),
+                Some(CacheOp::Disable(CpuId::App)),
+                Some(CacheOp::Flush(CpuId::App)),
+                Some(CacheOp::Body),
+                Some(CacheOp::Flush(CpuId::Pro)),
+                Some(CacheOp::Enable(CpuId::Pro)),
+                Some(CacheOp::Flush(CpuId::App)),
+                Some(CacheOp::Enable(CpuId::App)),
+            ]
+        );
+        assert_eq!(ops.enabled, [true, true]);
+    }
+
+    #[test]
+    fn test_flash_cache_suspend_state_tracking() {
+        let mut ops = RecordingCacheOps::new(false, true);
+        let state = suspend_flash_cache(&mut ops);
+        assert_eq!(
+            state,
+            FlashCacheState {
+                pro: false,
+                app: true
+            }
+        );
+        assert_eq!(ops.enabled, [false, false]);
+        restore_flash_cache(&mut ops, state);
+        assert_eq!(ops.enabled, [false, true]);
+    }
+
+    #[test]
+    fn test_dport_cache_ctrl_constants() {
+        assert_eq!(DPORT_PRO_CACHE_CTRL_REG, 0x3FF0_0040);
+        assert_eq!(DPORT_APP_CACHE_CTRL_REG, 0x3FF0_0058);
+        assert_eq!(DPORT_CACHE_ENABLE, 1 << 3);
+        assert_eq!(dport_cache_ctrl_reg(CpuId::Pro), DPORT_PRO_CACHE_CTRL_REG);
+        assert_eq!(dport_cache_ctrl_reg(CpuId::App), DPORT_APP_CACHE_CTRL_REG);
     }
 }

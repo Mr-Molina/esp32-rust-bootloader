@@ -35,7 +35,8 @@ fn print_usage() {
         "Usage: cargo xtask <subcommand> [args...]\n\
          \n\
          Subcommands:\n\
-         \x20 build-bootloader [--elf <PATH>] [--out <PATH>]   Build, pack, and verify esp32-rust-bootloader.bin\n\
+         \x20 build-bootloader [--out <PATH>]                 Build, pack, and verify esp32-rust-bootloader.bin\n\
+         \x20 build-bootloader --elf <PATH> [--out <PATH>]    Pack and verify a prebuilt ELF (no cargo build)\n\
          \x20 wrap-esp-image-elf --input <BIN> --output <ELF>  Wrap a 0xE9 ESP32 image into an EM_XTENSA ELF32"
     );
 }

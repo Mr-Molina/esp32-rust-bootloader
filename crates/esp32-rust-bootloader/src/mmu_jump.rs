@@ -14,6 +14,8 @@ use core::sync::atomic::Ordering;
 
 use crate::image_verify::is_valid_app_ram_span;
 use crate::image_verify::is_valid_executable_addr;
+use crate::image_verify::is_valid_rtc_span;
+use crate::image_verify::LoadableDigest;
 use crate::image_verify::SegmentKind;
 use crate::image_verify::VerifiedImage;
 use crate::image_verify::MAX_SEGMENTS;
@@ -48,10 +50,46 @@ pub const DPORT_PRO_FLASH_MMU_TABLE: u32 = 0x3FF1_0000;
 /// Base address of APP CPU Flash MMU page table.
 pub const DPORT_APP_FLASH_MMU_TABLE: u32 = 0x3FF1_2000;
 
-/// Mask bits for flash cache isolation in `DPORT_PRO_CACHE_CTRL1_REG`.
+/// `DPORT_{PRO,APP}_CACHE_MASK_IRAM0` (bit 0): cache window `0x4000_0000..0x4040_0000`.
+pub const DPORT_CACHE_MASK_IRAM0: u32 = 1 << 0;
+
+/// `DPORT_{PRO,APP}_CACHE_MASK_IRAM1` (bit 1): cache window `0x4040_0000..0x4080_0000`.
+pub const DPORT_CACHE_MASK_IRAM1: u32 = 1 << 1;
+
+/// `DPORT_{PRO,APP}_CACHE_MASK_IROM0` (bit 2): cache window `0x4080_0000..0x40C0_0000`.
+pub const DPORT_CACHE_MASK_IROM0: u32 = 1 << 2;
+
+/// `DPORT_{PRO,APP}_CACHE_MASK_DRAM1` (bit 3): external RAM window
+/// `0x3F80_0000..0x3FC0_0000` (PSRAM on WROVER modules).
+pub const DPORT_CACHE_MASK_DRAM1: u32 = 1 << 3;
+
+/// `DPORT_{PRO,APP}_CACHE_MASK_DROM0` (bit 4): flash data window
+/// `0x3F40_0000..0x3F80_0000`.
+pub const DPORT_CACHE_MASK_DROM0: u32 = 1 << 4;
+
+/// Mask bits cleared in `DPORT_{PRO,APP}_CACHE_CTRL1_REG` at handoff (`0x1F`).
 ///
-/// Corresponds to bits `0..=2` (IRAM0, IRAM1, IROM0) and bit `4` (DROM0).
-pub const DPORT_CACHE_MASK_FLASH_BITS: u32 = 0x0000_0017;
+/// Bit meanings follow ESP-IDF `soc/dport_reg.h`: IRAM0 (0), IRAM1 (1),
+/// IROM0 (2), DRAM1 (3), DROM0 (4). Bit 5 (`OPSDRAM`) is left untouched.
+/// DRAM1 must be unmasked so applications see the external-RAM window in the
+/// same state as an ESP-IDF handoff; earlier revisions left it masked (`0x17`).
+pub const DPORT_CACHE_MASK_FLASH_BITS: u32 = DPORT_CACHE_MASK_IRAM0
+    | DPORT_CACHE_MASK_IRAM1
+    | DPORT_CACHE_MASK_IROM0
+    | DPORT_CACHE_MASK_DRAM1
+    | DPORT_CACHE_MASK_DROM0;
+
+/// ESP32 ROM `RESET_REASON` value `DEEPSLEEP_RESET` returned by
+/// `rtc_get_reset_reason(0)` after a deep-sleep wake.
+pub const ROM_DEEPSLEEP_RESET: u32 = 5;
+
+/// Returns `true` if a ROM `rtc_get_reset_reason(0)` value denotes a
+/// deep-sleep wake, in which case RTC memory must be preserved.
+#[inline]
+#[must_use]
+pub const fn is_deep_sleep_wake_reset(reason: u32) -> bool {
+    reason == ROM_DEEPSLEEP_RESET
+}
 
 /// MMU page granularity in bytes (64 KiB).
 pub const MMU_PAGE_SIZE: u32 = 0x1_0000;
@@ -84,6 +122,11 @@ pub enum BootJumpError {
     InvalidRamWrite,
     /// Entry point address is zero or outside verified executable segments.
     InvalidEntryAddress,
+    /// Bytes copied to RAM do not match the digest recorded at verification
+    /// (flash changed between verification and load).
+    IntegrityMismatch,
+    /// Running silicon revision is outside the image's chip revision window.
+    UnsupportedChipRevision,
 }
 
 impl From<FlashError> for BootJumpError {
@@ -93,7 +136,8 @@ impl From<FlashError> for BootJumpError {
 }
 
 /// Validates a destination RAM write span against 4-byte alignment,
-/// non-null/non-wrap arithmetic, and the ESP32 application SRAM allowlist.
+/// non-null/non-wrap arithmetic, and the ESP32 application SRAM allowlist
+/// (application DRAM0/IRAM0, or one RTC fast/slow memory window).
 #[inline]
 pub const fn validate_ram_write_span(addr: u32, len: usize) -> Result<(), BootJumpError> {
     if len == 0 {
@@ -103,7 +147,7 @@ pub const fn validate_ram_write_span(addr: u32, len: usize) -> Result<(), BootJu
         return Err(BootJumpError::InvalidRamWrite);
     }
     let len_u32 = len as u32;
-    if !is_valid_app_ram_span(addr, len_u32) {
+    if !is_valid_app_ram_span(addr, len_u32) && !is_valid_rtc_span(addr, len_u32) {
         return Err(BootJumpError::InvalidRamWrite);
     }
     Ok(())
@@ -176,6 +220,22 @@ pub const fn compute_mmu_mapping(
 pub trait RamSink {
     /// Writes `bytes` to RAM destination address `addr`.
     fn write_ram(&mut self, addr: u32, bytes: &[u8]) -> Result<(), BootJumpError>;
+
+    /// Returns `true` if RTC memory must be preserved because this boot is a
+    /// deep-sleep wake (ROM `rtc_get_reset_reason(0) == DEEPSLEEP_RESET`).
+    ///
+    /// RTC segments are loaded on every other reset, matching ESP-IDF. The
+    /// default reports a cold boot.
+    fn preserve_rtc_memory(&self) -> bool {
+        false
+    }
+
+    /// Returns the running silicon's full chip revision
+    /// (`major * 100 + minor`), or `None` if it cannot be determined, in which
+    /// case only the static header checks of verification apply.
+    fn chip_revision_full(&self) -> Option<u16> {
+        None
+    }
 }
 
 /// Abstraction for controlling DPORT flash cache isolation and MMU IA clear
@@ -197,7 +257,7 @@ fn verify_image_entry_for_load(image: &VerifiedImage) -> Result<(), BootJumpErro
         let is_exec = match seg.kind() {
             SegmentKind::IromMap => true,
             SegmentKind::RamLoad => seg.load_addr() >= SOC_APP_IRAM_LOW,
-            SegmentKind::DromMap | SegmentKind::RtcSkip => false,
+            SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
         if !is_exec || seg.data_len() == 0 {
             continue;
@@ -214,9 +274,21 @@ fn verify_image_entry_for_load(image: &VerifiedImage) -> Result<(), BootJumpErro
 /// Copies RAM segments to memory, configures MMU mappings for flash segments,
 /// and unmasks the flash cache controller.
 ///
-/// Pre-validates entry bounds, RAM write spans, and all MMU plans before
-/// mutating cache, RAM, or MMU state. Disables flash cache prior to SPI flash
-/// reads and flushes APP CPU cache after MMU programming.
+/// Pre-validates entry bounds, chip revision, RAM write spans, and all MMU
+/// plans before mutating cache, RAM, or MMU state. Disables flash cache prior
+/// to SPI flash reads and flushes APP CPU cache after MMU programming.
+///
+/// RTC segments ([`SegmentKind::RtcLoad`]) are written unless
+/// [`RamSink::preserve_rtc_memory`] reports a deep-sleep wake.
+///
+/// Every RAM/RTC payload chunk is fed into a [`LoadableDigest`] from the same
+/// buffer that is written to RAM; if the result differs from
+/// [`VerifiedImage::loadable_digest`] (computed during the full-image SHA-256
+/// pass) the load fails with [`BootJumpError::IntegrityMismatch`] before any
+/// MMU programming, so the bytes left in RAM of a booted image are exactly
+/// bytes covered by the verified hash. Flash-mapped IROM/DROM pages are read
+/// live through the cache and remain inherently unprotected against later
+/// flash changes without flash encryption.
 pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMaskControl>(
     flash: &mut F,
     cache: &mut C,
@@ -226,12 +298,18 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
 ) -> Result<(), BootJumpError> {
     verify_image_entry_for_load(image)?;
 
+    if let Some(rev) = ram.chip_revision_full() {
+        if !image.supports_chip_revision(rev) {
+            return Err(BootJumpError::UnsupportedChipRevision);
+        }
+    }
+
     let mut mmu_plans: [Option<MmuMappingPlan>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
     let mut plan_count: usize = 0;
 
     for seg in image.segments().iter().flatten() {
         match seg.kind() {
-            SegmentKind::RamLoad => {
+            SegmentKind::RamLoad | SegmentKind::RtcLoad => {
                 validate_ram_write_span(seg.load_addr(), seg.data_len() as usize)?;
                 let _flash_end = seg
                     .flash_offset()
@@ -253,29 +331,44 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
         }
     }
 
+    let preserve_rtc = ram.preserve_rtc_memory();
+
     cache.disable_and_flush();
 
     let mut bounce = AlignedBounce64::new();
+    let mut loaded_digest = LoadableDigest::new();
     for seg in image.segments().iter().flatten() {
-        if seg.kind() == SegmentKind::RamLoad {
-            let mut remaining = seg.data_len();
-            let mut curr_flash = seg.flash_offset();
-            let mut curr_dst = seg.load_addr();
-            while remaining > 0 {
-                let chunk_len = core::cmp::min(remaining as usize, bounce.bytes.len());
-                flash.read(curr_flash, &mut bounce.bytes[..chunk_len])?;
+        let write = match seg.kind() {
+            SegmentKind::RamLoad => true,
+            SegmentKind::RtcLoad => !preserve_rtc,
+            SegmentKind::DromMap | SegmentKind::IromMap | SegmentKind::RtcSkip => continue,
+        };
+        loaded_digest.begin_segment(seg.load_addr(), seg.data_len());
+        let mut remaining = seg.data_len();
+        let mut curr_flash = seg.flash_offset();
+        let mut curr_dst = seg.load_addr();
+        while remaining > 0 {
+            let chunk_len = core::cmp::min(remaining as usize, bounce.bytes.len());
+            flash.read(curr_flash, &mut bounce.bytes[..chunk_len])?;
+            // Hash exactly the buffer that is (or would be) written.
+            loaded_digest.update(&bounce.bytes[..chunk_len]);
+            if write {
                 ram.write_ram(curr_dst, &bounce.bytes[..chunk_len])?;
-                remaining -= chunk_len as u32;
-                if remaining > 0 {
-                    curr_flash = curr_flash
-                        .checked_add(chunk_len as u32)
-                        .ok_or(BootJumpError::InvalidRamWrite)?;
-                    curr_dst = curr_dst
-                        .checked_add(chunk_len as u32)
-                        .ok_or(BootJumpError::InvalidRamWrite)?;
-                }
+            }
+            remaining -= chunk_len as u32;
+            if remaining > 0 {
+                curr_flash = curr_flash
+                    .checked_add(chunk_len as u32)
+                    .ok_or(BootJumpError::InvalidRamWrite)?;
+                curr_dst = curr_dst
+                    .checked_add(chunk_len as u32)
+                    .ok_or(BootJumpError::InvalidRamWrite)?;
             }
         }
+    }
+
+    if loaded_digest.finalize() != *image.loadable_digest() {
+        return Err(BootJumpError::IntegrityMismatch);
     }
 
     cache.mmu_init(0);
@@ -434,6 +527,38 @@ impl RamSink for XtensaRamSink {
         }
         Ok(())
     }
+
+    fn preserve_rtc_memory(&self) -> bool {
+        // JUSTIFICATION: Mask ROM reset-reason query (`esp32.rom.ld`).
+        extern "C" {
+            fn rtc_get_reset_reason(cpu_no: i32) -> u32;
+        }
+        // SAFETY: `rtc_get_reset_reason` (ROM 0x400081d4, provided by
+        // `linkall.x`) only reads `RTC_CNTL_RESET_STATE_REG` for CPU 0 and has
+        // no side effects or pointer arguments.
+        let reason = unsafe { rtc_get_reset_reason(0) };
+        is_deep_sleep_wake_reset(reason)
+    }
+
+    fn chip_revision_full(&self) -> Option<u16> {
+        const EFUSE_BLK0_RDATA3_REG: u32 = 0x3FF5_A00C;
+        const EFUSE_BLK0_RDATA5_REG: u32 = 0x3FF5_A014;
+        const APB_CTRL_DATE_REG: u32 = 0x3FF6_607C;
+        // JUSTIFICATION: Chip revision lives in eFuse and APB_CTRL MMIO.
+        // SAFETY: The three addresses are valid, 4-byte-aligned, read-only
+        // (for this purpose) ESP32 MMIO registers; volatile reads have no
+        // side effects.
+        let (rdata3, rdata5, apb_date) = unsafe {
+            (
+                (EFUSE_BLK0_RDATA3_REG as *const u32).read_volatile(),
+                (EFUSE_BLK0_RDATA5_REG as *const u32).read_volatile(),
+                (APB_CTRL_DATE_REG as *const u32).read_volatile(),
+            )
+        };
+        Some(crate::image_verify::decode_esp32_chip_revision_full(
+            rdata3, rdata5, apb_date,
+        ))
+    }
 }
 
 /// DPORT cache mask controller singleton for Xtensa hardware.
@@ -521,8 +646,12 @@ pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::image_verify::test_support::build_test_image;
+    use crate::image_verify::verify_app_image;
+    use crate::image_verify::LoadableDigest;
     use crate::image_verify::VerifiedSegment;
     use crate::image_verify::MAX_SEGMENTS;
+    use crate::image_verify::SOC_RTC_SLOW_LOW;
     use crate::rom_boundary::MockFlash;
 
     #[test]
@@ -621,6 +750,10 @@ mod tests {
         written_bytes: [u8; 128],
         write_len: usize,
         last_addr: u32,
+        write_addrs: [u32; 16],
+        write_count: usize,
+        deep_sleep_wake: bool,
+        chip_rev: Option<u16>,
     }
 
     impl TestRamSink {
@@ -629,7 +762,15 @@ mod tests {
                 written_bytes: [0u8; 128],
                 write_len: 0,
                 last_addr: 0,
+                write_addrs: [0u32; 16],
+                write_count: 0,
+                deep_sleep_wake: false,
+                chip_rev: None,
             }
+        }
+
+        fn wrote_to(&self, addr: u32) -> bool {
+            self.write_addrs[..self.write_count].contains(&addr)
         }
     }
 
@@ -637,6 +778,10 @@ mod tests {
         fn write_ram(&mut self, addr: u32, bytes: &[u8]) -> Result<(), BootJumpError> {
             validate_ram_write_span(addr, bytes.len())?;
             self.last_addr = addr;
+            if self.write_count < self.write_addrs.len() {
+                self.write_addrs[self.write_count] = addr;
+                self.write_count += 1;
+            }
             for &b in bytes {
                 if self.write_len < self.written_bytes.len() {
                     self.written_bytes[self.write_len] = b;
@@ -645,6 +790,24 @@ mod tests {
             }
             Ok(())
         }
+
+        fn preserve_rtc_memory(&self) -> bool {
+            self.deep_sleep_wake
+        }
+
+        fn chip_revision_full(&self) -> Option<u16> {
+            self.chip_rev
+        }
+    }
+
+    /// Computes the expected loadable digest for hand-built test images.
+    fn loadable_digest_of(segments: &[(u32, &[u8])]) -> [u8; 32] {
+        let mut digest = LoadableDigest::new();
+        for &(addr, payload) in segments {
+            digest.begin_segment(addr, payload.len() as u32);
+            digest.update(payload);
+        }
+        digest.finalize()
     }
 
     struct TestCacheMask {
@@ -753,7 +916,8 @@ mod tests {
             SegmentKind::DromMap,
         ));
 
-        let image = VerifiedImage::new_for_test(0x4008_0000, 2, segments, 0x30000);
+        let image = VerifiedImage::new_for_test(0x4008_0000, 2, segments, 0x30000)
+            .with_loadable_digest_for_test(loadable_digest_of(&[(0x4008_0000, &ram_payload)]));
 
         let mut cache = RecordingCache::default();
         let mut ram = TestRamSink::new();
@@ -923,7 +1087,8 @@ mod tests {
             SegmentKind::RamLoad,
         ));
 
-        let image = VerifiedImage::new_for_test(0x4008_0000, 1, segments, 0x30000);
+        let image = VerifiedImage::new_for_test(0x4008_0000, 1, segments, 0x30000)
+            .with_loadable_digest_for_test(loadable_digest_of(&[(0x4008_0000, &ram_payload)]));
 
         let mut cache = RecordingCache::default();
         let mut ram = TestRamSink::new();
@@ -981,5 +1146,164 @@ mod tests {
         let written4 = unsafe { write_partial_word_le(ptr4, 4, slice4) };
         assert_eq!(written4, 0);
         assert_eq!(word4, 0xDEAD_BEEF);
+    }
+
+    /// Verifies a freshly built image from `MockFlash`, returning both.
+    fn verified_flash_image(segments: &[(u32, &[u8])]) -> (MockFlash<2>, VerifiedImage) {
+        let (img, len) = build_test_image(0x4008_0000, true, segments);
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write image");
+        let verified = verify_app_image(&mut flash, 0, 8192).expect("image verifies");
+        (flash, verified)
+    }
+
+    #[test]
+    fn test_verified_image_loads_exact_bytes() {
+        let iram_payload: [u8; 64] = core::array::from_fn(|i| i as u8);
+        let (mut flash, image) = verified_flash_image(&[(0x4008_0000, &iram_payload)]);
+
+        let mut cache = RecordingCache::default();
+        let mut ram = TestRamSink::new();
+        let mut dport = TestCacheMask::new();
+        load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &image)
+            .expect("unmodified image loads");
+        assert_eq!(&ram.written_bytes[..64], &iram_payload[..]);
+        assert!(dport.unmasked);
+    }
+
+    #[test]
+    fn test_flash_change_between_verify_and_load_refuses_boot() {
+        let iram_payload = [0x22u8; 64];
+        let dram_payload = [0x33u8; 64];
+        let (mut flash, image) =
+            verified_flash_image(&[(0x4008_0000, &iram_payload), (0x3FFB_0000, &dram_payload)]);
+
+        // Flip one byte of the DRAM segment payload after verification.
+        let seg = image.segments()[1].expect("seg 1 present");
+        assert_eq!(seg.kind(), SegmentKind::RamLoad);
+        flash
+            .write_raw(seg.flash_offset() + 17, &[0x34])
+            .expect("tamper flash");
+
+        let mut cache = RecordingCache::default();
+        let mut ram = TestRamSink::new();
+        let mut dport = TestCacheMask::new();
+        let err = load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &image)
+            .expect_err("tampered RAM segment must refuse boot");
+        assert_eq!(err, BootJumpError::IntegrityMismatch);
+        // No MMU programming or cache unmask happens for a refused image.
+        assert_eq!(cache.mmu_init_count, 0);
+        assert_eq!(cache.map_calls, 0);
+        assert!(!dport.unmasked);
+        assert_eq!(cache.enabled_cpu, None);
+    }
+
+    #[test]
+    fn test_rtc_segments_loaded_on_cold_boot() {
+        let rtc_payload = [0x77u8; 32];
+        let iram_payload = [0x22u8; 32];
+        let (mut flash, image) = verified_flash_image(&[
+            (SOC_RTC_SLOW_LOW, &rtc_payload),
+            (0x4008_0000, &iram_payload),
+        ]);
+
+        let mut cache = RecordingCache::default();
+        let mut ram = TestRamSink::new();
+        let mut dport = TestCacheMask::new();
+        load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &image)
+            .expect("cold boot loads RTC + RAM");
+        assert!(ram.wrote_to(SOC_RTC_SLOW_LOW));
+        assert!(ram.wrote_to(0x4008_0000));
+        assert_eq!(ram.write_len, 64);
+        assert_eq!(&ram.written_bytes[..32], &rtc_payload[..]);
+    }
+
+    #[test]
+    fn test_rtc_segments_preserved_on_deep_sleep_wake() {
+        let rtc_payload = [0x77u8; 32];
+        let iram_payload = [0x22u8; 32];
+        let (mut flash, image) = verified_flash_image(&[
+            (SOC_RTC_SLOW_LOW, &rtc_payload),
+            (0x4008_0000, &iram_payload),
+        ]);
+
+        let mut cache = RecordingCache::default();
+        let mut ram = TestRamSink::new();
+        ram.deep_sleep_wake = true;
+        let mut dport = TestCacheMask::new();
+        load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &image)
+            .expect("deep-sleep wake loads RAM only");
+        assert!(!ram.wrote_to(SOC_RTC_SLOW_LOW));
+        assert!(ram.wrote_to(0x4008_0000));
+        assert_eq!(ram.write_len, 32);
+        assert_eq!(&ram.written_bytes[..32], &iram_payload[..]);
+    }
+
+    #[test]
+    fn test_deep_sleep_reset_reason_decoding() {
+        assert!(is_deep_sleep_wake_reset(ROM_DEEPSLEEP_RESET));
+        assert_eq!(ROM_DEEPSLEEP_RESET, 5);
+        assert!(!is_deep_sleep_wake_reset(1)); // POWERON_RESET
+        assert!(!is_deep_sleep_wake_reset(12)); // SW_CPU_RESET
+        assert!(!is_deep_sleep_wake_reset(0));
+    }
+
+    #[test]
+    fn test_chip_revision_outside_window_refused_before_mutation() {
+        let iram_payload = [0x22u8; 64];
+        let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+        segments[0] = Some(VerifiedSegment::new_for_test(
+            0x100,
+            0x4008_0000,
+            64,
+            SegmentKind::RamLoad,
+        ));
+        let image = VerifiedImage::new_for_test(0x4008_0000, 1, segments, 0x200)
+            .with_loadable_digest_for_test(loadable_digest_of(&[(0x4008_0000, &iram_payload)]))
+            .with_chip_rev_window_for_test(300, 399);
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0x100, &iram_payload).expect("write");
+
+        let mut cache = RecordingCache::default();
+        let mut ram = TestRamSink::new();
+        ram.chip_rev = Some(100);
+        let mut dport = TestCacheMask::new();
+        let err = load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &image)
+            .expect_err("v1.0 silicon cannot run a v3.0+ image");
+        assert_eq!(err, BootJumpError::UnsupportedChipRevision);
+        assert_eq!(ram.write_len, 0);
+        assert!(!cache.disabled_and_flushed);
+
+        // Matching silicon loads.
+        let mut cache = RecordingCache::default();
+        let mut ram = TestRamSink::new();
+        ram.chip_rev = Some(301);
+        let mut dport = TestCacheMask::new();
+        load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &image)
+            .expect("v3.1 silicon loads");
+    }
+
+    #[test]
+    fn test_cache_unmask_bits_match_esp_idf() {
+        // DPORT_{PRO,APP}_CACHE_MASK_IRAM0 (0) | IRAM1 (1) | IROM0 (2) |
+        // DRAM1 (3) | DROM0 (4).
+        assert_eq!(DPORT_CACHE_MASK_FLASH_BITS, 0x1F);
+        assert_ne!(DPORT_CACHE_MASK_FLASH_BITS & DPORT_CACHE_MASK_DRAM1, 0);
+    }
+
+    #[test]
+    fn test_validate_ram_write_span_accepts_rtc_windows() {
+        assert_eq!(validate_ram_write_span(SOC_RTC_SLOW_LOW, 0x2000), Ok(()));
+        assert_eq!(validate_ram_write_span(0x3FF8_0000, 0x100), Ok(()));
+        assert_eq!(validate_ram_write_span(0x400C_0000, 0x100), Ok(()));
+        assert_eq!(
+            validate_ram_write_span(SOC_RTC_SLOW_LOW, 0x2004),
+            Err(BootJumpError::InvalidRamWrite)
+        );
+        // ROM .data/.bss below the app DRAM window stays rejected.
+        assert_eq!(
+            validate_ram_write_span(0x3FFA_E270, 4),
+            Err(BootJumpError::InvalidRamWrite)
+        );
     }
 }

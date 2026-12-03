@@ -308,4 +308,109 @@ mod tests {
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
     }
+    /// Deterministic test message: byte `i` is `(i * 7 + 3) mod 256`.
+    fn pattern(len: usize) -> Vec<u8> {
+        (0..len).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect()
+    }
+
+    /// Known-answer vectors for `pattern(len)`, precomputed with Python
+    /// `hashlib.sha256(bytes((i*7+3)&0xff for i in range(n))).hexdigest()`.
+    /// Lengths straddle every padding boundary (55/56: length field fits or
+    /// spills, 63/64/65: block edge, 119/120: second-block boundary).
+    const PATTERN_VECTORS: [(usize, &str); 9] = [
+        (
+            0,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        ),
+        (
+            55,
+            "e7313d333c272e639f790978283f9eb392e843d0f29b7016828bb1daa4aac70b",
+        ),
+        (
+            56,
+            "4324d65f3c103567f5589c710bc08f8523f929a9272e3af36fc968e52abc6c27",
+        ),
+        (
+            63,
+            "81c80242132f230c3bd41b3e63bbcff16107339549214a99614ff26664625055",
+        ),
+        (
+            64,
+            "39e3d7b6b5d075d37d053ad89b24b41bef4f3c29760c84447cab3f3be1882241",
+        ),
+        (
+            65,
+            "aacca6ff74fdbb296d165a45cecfa04e5127bc008770fbbdd48006f2d2fae95e",
+        ),
+        (
+            119,
+            "9ce7368e4daf32341631b492e80359dc9f594b48453cd0dd5bf0b19279cc177e",
+        ),
+        (
+            120,
+            "7836b787757e95e58b3ca5aec90b1b004e8deba1e50e9675af9cabf1a13a04b5",
+        ),
+        (
+            1000,
+            "1e9bc38cbf860b9ec31918b065f9b52476c549a782e0e7990bed8ce3868d2371",
+        ),
+    ];
+
+    fn hex(digest: [u8; 32]) -> String {
+        use core::fmt::Write;
+        let mut out = String::with_capacity(64);
+        for byte in digest {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
+    }
+
+    #[test]
+    fn test_padding_boundary_known_answers_one_shot() {
+        for (len, expected) in PATTERN_VECTORS {
+            assert_eq!(Sha256::digest_hex(&pattern(len)), expected, "len {len}");
+        }
+    }
+
+    #[test]
+    fn test_padding_boundary_known_answers_chunked_updates() {
+        for chunk in [1usize, 3, 13, 55, 63, 64, 65, 127] {
+            for (len, expected) in PATTERN_VECTORS {
+                let msg = pattern(len);
+                let mut hasher = Sha256::new();
+                for part in msg.chunks(chunk) {
+                    hasher.update(part);
+                }
+                assert_eq!(hex(hasher.finalize()), expected, "len {len} chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_empty_updates_are_neutral() {
+        let msg = pattern(120);
+        let mut hasher = Sha256::new();
+        hasher.update(&[]);
+        hasher.update(&msg[..64]);
+        hasher.update(&[]);
+        hasher.update(&msg[64..]);
+        hasher.update(&[]);
+        assert_eq!(
+            hex(hasher.finalize()),
+            "7836b787757e95e58b3ca5aec90b1b004e8deba1e50e9675af9cabf1a13a04b5"
+        );
+    }
+
+    #[test]
+    fn test_fips180_one_million_a_streaming() {
+        let block = [b'a'; 1000];
+        let mut hasher = Sha256::new();
+        for _ in 0..1000 {
+            hasher.update(&block);
+        }
+        assert_eq!(
+            hex(hasher.finalize()),
+            "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
+        );
+    }
 }
