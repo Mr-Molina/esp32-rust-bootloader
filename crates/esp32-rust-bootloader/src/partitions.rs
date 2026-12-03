@@ -3,6 +3,28 @@
 //! Parses the 2nd-stage bootloader partition table at flash offset `0x8000`,
 //! verifies MD5 checksum trailers, and extracts application and data partition
 //! layouts without dynamic memory allocation.
+//!
+//! # Compatibility notes
+//!
+//! * **MD5 trailer required.** Unlike the ESP-IDF bootloader, which verifies
+//!   the `0xEBEB` MD5 entry only when present, this parser rejects tables
+//!   without one ([`PartitionError::Md5Mismatch`]). Generate tables with the
+//!   ESP-IDF default (MD5 enabled; do not pass `--disable-md5sum` to
+//!   `gen_esp32part.py`). The digest detects corruption only; it is unkeyed
+//!   and provides no authenticity.
+//! * **Flash size assumption.** Partition bounds are checked against a fixed
+//!   [`FLASH_SIZE_BYTES`] (4 MiB, ESP32-WROVER), not the flash size field of
+//!   the bootloader image header. Larger parts can only use the first 4 MiB;
+//!   on smaller parts, entries beyond the physical flash are not detected here.
+//! * **Uniqueness.** Only app partitions (factory, `ota_0..ota_15`, test, and
+//!   any other app subtype) and the `otadata` data partition must be unique
+//!   per `(type, subtype)`, as the bootloader selects them by subtype.
+//!   Generic data subtypes (`nvs`, `phy`, `fat`, `spiffs`, custom types, ...)
+//!   may repeat, as ESP-IDF allows.
+//! * **App partition geometry.** App partition offsets must be 64 KiB aligned
+//!   (MMU page) and sizes at least [`APP_PARTITION_MIN_SIZE`] (one 4 KiB
+//!   sector). Size alignment is not enforced, matching older ESP-IDF tables;
+//!   image verification bounds every read by the partition size.
 
 use crate::rom_boundary::{AlignedBounce64, FlashError, FlashIo};
 
@@ -48,6 +70,12 @@ pub const MIN_PARTITION_OFFSET: u32 = 0x9000;
 /// Required 64 KiB alignment for ESP32 MMU-mapped APP partitions (`0x10000`).
 pub const APP_PARTITION_ALIGN: u32 = 0x1_0000;
 
+/// Minimum size of an APP partition (`0x1000`, one flash sector).
+///
+/// Smaller app partitions cannot hold an image header plus segments and are
+/// rejected.
+pub const APP_PARTITION_MIN_SIZE: u32 = 0x1000;
+
 /// Required 4 KiB sector alignment for `otadata` partitions (`0x1000`).
 pub const OTADATA_PARTITION_ALIGN: u32 = 0x1000;
 
@@ -56,6 +84,13 @@ pub const OTADATA_MIN_SIZE: u32 = 0x2000;
 
 /// Maximum number of 32-byte entries in the partition table region.
 const MAX_PARTITION_ENTRIES: usize = PARTITION_TABLE_MAX_BYTES / 32;
+
+/// Returns `true` if at most one partition of this `(type, subtype)` may
+/// exist: every app subtype and the `otadata` data subtype.
+#[inline]
+const fn requires_unique_subtype(ptype: u8, subtype: u8) -> bool {
+    ptype == PART_TYPE_APP || (ptype == PART_TYPE_DATA && subtype == PART_SUBTYPE_DATA_OTA)
+}
 
 /// Errors encountered while reading and parsing partition tables.
 #[non_exhaustive]
@@ -379,8 +414,9 @@ pub fn encode_md5_entry(entries_bytes: &[u8]) -> [u8; 32] {
 /// Reads and parses the flash partition table starting at `0x8000`.
 ///
 /// Verifies the `0x50AA` magic on each entry, enforces offset/size/alignment,
-/// flash-bounds, duplicate-subtype, overlap, and contiguous-OTA invariants,
-/// and requires a valid `0xEBEB` MD5 trailer with 14-byte `0xFF` padding.
+/// flash-bounds, duplicate app/otadata subtype, overlap, and contiguous-OTA
+/// invariants, and requires a valid `0xEBEB` MD5 trailer with 14-byte `0xFF`
+/// padding (see the module-level compatibility notes).
 pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayout, PartitionError> {
     let mut bounce = AlignedBounce64::new();
     let mut md5 = Md5Hasher::new();
@@ -443,7 +479,9 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
         }
 
         // Enforce alignment and size invariants for APP and otadata entries
-        if ptype == PART_TYPE_APP && (offset & (APP_PARTITION_ALIGN - 1)) != 0 {
+        if ptype == PART_TYPE_APP
+            && ((offset & (APP_PARTITION_ALIGN - 1)) != 0 || size < APP_PARTITION_MIN_SIZE)
+        {
             return Err(PartitionError::InvalidTable);
         }
         if ptype == PART_TYPE_DATA
@@ -453,10 +491,12 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
             return Err(PartitionError::InvalidTable);
         }
 
-        // Reject duplicate (type, subtype) entries and overlapping flash spans
+        // Reject duplicate app/otadata (type, subtype) entries and
+        // overlapping flash spans
+        let unique = requires_unique_subtype(ptype, subtype);
         let mut prev = 0;
         while prev < span_count {
-            if seen_types[prev] == (ptype, subtype) {
+            if unique && seen_types[prev] == (ptype, subtype) {
                 return Err(PartitionError::InvalidTable);
             }
             let (prev_start, prev_end) = spans[prev];
@@ -766,6 +806,252 @@ mod tests {
         let mut mock = MockFlash::<9>::new();
         let ota2_gap = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN + 2, 0x120000, 0x100000);
         write_entries_with_md5(&mut mock, &[ota0_a, ota2_gap]);
+        assert_eq!(
+            parse_partition_table(&mut mock),
+            Err(PartitionError::InvalidTable)
+        );
+    }
+
+    const PART_SUBTYPE_DATA_NVS: u8 = 0x02;
+    const PART_SUBTYPE_DATA_FAT: u8 = 0x81;
+    const PART_SUBTYPE_DATA_SPIFFS: u8 = 0x82;
+
+    fn parse_entries(entries: &[[u8; 32]]) -> Result<PartitionLayout, PartitionError> {
+        let mut mock = MockFlash::<9>::new();
+        write_entries_with_md5(&mut mock, entries);
+        parse_partition_table(&mut mock)
+    }
+
+    #[test]
+    fn md5_known_answers_across_block_boundaries() {
+        // Reference digests from Python hashlib.md5 over bytes((i*7+3) & 0xFF).
+        let cases: [(usize, [u8; 16]); 5] = [
+            (
+                55,
+                [
+                    0x52, 0xc0, 0xe5, 0x74, 0xe1, 0x19, 0x8d, 0xe5, 0xfe, 0x3f, 0x8f, 0x11, 0x44,
+                    0x0d, 0xcb, 0x1b,
+                ],
+            ),
+            (
+                56,
+                [
+                    0x46, 0xc9, 0x90, 0x7f, 0xc9, 0x08, 0xee, 0x68, 0xb1, 0xe7, 0xb8, 0xe7, 0x12,
+                    0x86, 0xa5, 0x18,
+                ],
+            ),
+            (
+                63,
+                [
+                    0xa6, 0x2f, 0x6d, 0x59, 0xe8, 0x37, 0x86, 0x76, 0x93, 0xf0, 0x42, 0xf5, 0xb8,
+                    0xf5, 0xa2, 0x36,
+                ],
+            ),
+            (
+                64,
+                [
+                    0x71, 0x60, 0xb8, 0xfb, 0x5e, 0x9e, 0x40, 0x23, 0xd5, 0x49, 0xc3, 0x97, 0x1f,
+                    0xba, 0xee, 0xad,
+                ],
+            ),
+            (
+                65,
+                [
+                    0x70, 0xbd, 0x66, 0x2e, 0x7a, 0xef, 0xbd, 0xa8, 0x5a, 0x0f, 0x72, 0x44, 0x16,
+                    0x7b, 0x78, 0x97,
+                ],
+            ),
+        ];
+        let mut data = [0u8; 65];
+        for (i, byte) in data.iter_mut().enumerate() {
+            *byte = ((i * 7 + 3) & 0xFF) as u8;
+        }
+        for (len, expected) in cases {
+            assert_eq!(md5_digest(&data[..len]), expected, "len {len}");
+            // Streaming in uneven chunks must match the one-shot digest.
+            let mut hasher = Md5Hasher::new();
+            hasher.update(&data[..len / 3]);
+            hasher.update(&data[len / 3..len]);
+            assert_eq!(hasher.finalize(), expected, "chunked len {len}");
+        }
+    }
+
+    #[test]
+    fn repeated_generic_data_subtypes_are_accepted() {
+        let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, 0x100000);
+        let spiffs_a = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_SPIFFS, 0x120000, 0x10000);
+        let spiffs_b = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_SPIFFS, 0x130000, 0x10000);
+        let fat_a = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_FAT, 0x140000, 0x10000);
+        let fat_b = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_FAT, 0x150000, 0x10000);
+        let nvs_a = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_NVS, 0x9000, 0x4000);
+        let nvs_b = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_NVS, 0xD000, 0x3000);
+        let layout = parse_entries(&[ota0, spiffs_a, spiffs_b])
+            .expect("two spiffs data partitions are valid");
+        assert_eq!(layout.ota_count, 1);
+        let layout = parse_entries(&[nvs_a, nvs_b, ota0, spiffs_a, spiffs_b, fat_a, fat_b])
+            .expect("duplicate generic data subtypes are valid");
+        assert_eq!(layout.ota_count, 1);
+        assert_eq!(layout.otadata, None);
+        let custom_a = make_entry(0x40, 0x01, 0x160000, 0x1000);
+        let custom_b = make_entry(0x40, 0x01, 0x161000, 0x1000);
+        assert!(parse_entries(&[ota0, custom_a, custom_b]).is_ok());
+    }
+
+    #[test]
+    fn duplicate_app_or_otadata_subtypes_are_rejected() {
+        let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, 0x100000);
+        let ota0_b = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x120000, 0x100000);
+        let otadata_a = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_OTA, 0xD000, 0x2000);
+        let otadata_b = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_OTA, 0xF000, 0x2000);
+        let factory_a = make_entry(PART_TYPE_APP, PART_SUBTYPE_FACTORY, 0x220000, 0x10000);
+        let factory_b = make_entry(PART_TYPE_APP, PART_SUBTYPE_FACTORY, 0x230000, 0x10000);
+        let test_a = make_entry(PART_TYPE_APP, 0x20, 0x240000, 0x10000);
+        let test_b = make_entry(PART_TYPE_APP, 0x20, 0x250000, 0x10000);
+
+        assert_eq!(
+            parse_entries(&[ota0, ota0_b]),
+            Err(PartitionError::InvalidTable)
+        );
+        assert_eq!(
+            parse_entries(&[otadata_a, otadata_b, ota0]),
+            Err(PartitionError::InvalidTable)
+        );
+        assert_eq!(
+            parse_entries(&[ota0, factory_a, factory_b]),
+            Err(PartitionError::InvalidTable)
+        );
+        assert_eq!(
+            parse_entries(&[ota0, test_a, test_b]),
+            Err(PartitionError::InvalidTable)
+        );
+    }
+
+    #[test]
+    fn factory_only_and_factory_plus_ota_tables_parse() {
+        let factory = make_entry(PART_TYPE_APP, PART_SUBTYPE_FACTORY, 0x10000, 0x100000);
+        let layout = parse_entries(&[factory]).expect("factory-only table");
+        assert_eq!(
+            layout.factory,
+            Some(PartitionSpan {
+                offset: 0x10000,
+                size: 0x100000,
+            })
+        );
+        assert_eq!(layout.ota_count, 0);
+
+        let otadata = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_OTA, 0xD000, 0x2000);
+        let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x110000, 0x100000);
+        let ota1 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN + 1, 0x210000, 0x100000);
+        let layout = parse_entries(&[otadata, factory, ota0, ota1]).expect("factory + ota");
+        assert!(layout.factory.is_some());
+        assert!(layout.otadata.is_some());
+        assert_eq!(layout.ota_count, 2);
+    }
+
+    #[test]
+    fn app_partitions_smaller_than_one_sector_are_rejected() {
+        for size in [1u32, 0x20, 0xFFF] {
+            let tiny = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, size);
+            assert_eq!(parse_entries(&[tiny]), Err(PartitionError::InvalidTable));
+        }
+        let min = make_entry(
+            PART_TYPE_APP,
+            PART_SUBTYPE_OTA_MIN,
+            0x20000,
+            APP_PARTITION_MIN_SIZE,
+        );
+        assert!(parse_entries(&[min]).is_ok());
+        // Small data partitions are unaffected.
+        let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, 0x100000);
+        let tiny_data = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_NVS, 0x9000, 0x20);
+        assert!(parse_entries(&[tiny_data, ota0]).is_ok());
+    }
+
+    #[test]
+    fn flash_window_boundaries_at_0x9000_and_4_mib() {
+        let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, 0x100000);
+        let at_min = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_NVS, 0x9000, 0x6000);
+        assert!(parse_entries(&[at_min, ota0]).is_ok());
+
+        let below_min = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_NVS, 0x8FFF, 0x10);
+        assert_eq!(
+            parse_entries(&[below_min, ota0]),
+            Err(PartitionError::InvalidTable)
+        );
+
+        let to_end = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN + 1, 0x300000, 0x100000);
+        let layout = parse_entries(&[ota0, to_end]).expect("ends exactly at 4 MiB");
+        assert_eq!(
+            layout.ota_slots[1].map(|s| s.offset + s.size),
+            Some(FLASH_SIZE_BYTES)
+        );
+
+        let past_end = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_SPIFFS, 0x300000, 0x100001);
+        assert_eq!(
+            parse_entries(&[ota0, past_end]),
+            Err(PartitionError::InvalidTable)
+        );
+    }
+
+    fn full_table(md5_at_last: bool) -> MockFlash<9> {
+        let mut raw = [0xFFu8; PARTITION_TABLE_MAX_BYTES];
+        let entries = if md5_at_last {
+            MAX_PARTITION_ENTRIES - 1
+        } else {
+            MAX_PARTITION_ENTRIES
+        };
+        let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x10000, 0x10000);
+        raw[0..32].copy_from_slice(&ota0);
+        let mut idx = 1;
+        while idx < entries {
+            let offset = 0x100000 + (idx as u32) * 0x1000;
+            let e = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_SPIFFS, offset, 0x1000);
+            raw[idx * 32..(idx + 1) * 32].copy_from_slice(&e);
+            idx += 1;
+        }
+        if md5_at_last {
+            let trailer = encode_md5_entry(&raw[..entries * 32]);
+            raw[entries * 32..(entries + 1) * 32].copy_from_slice(&trailer);
+        }
+        let mut mock = MockFlash::<9>::new();
+        mock.write_raw(PARTITION_TABLE_OFFSET, &raw)
+            .expect("flash write");
+        mock
+    }
+
+    #[test]
+    fn full_96_entry_table_without_md5_is_rejected() {
+        assert_eq!(MAX_PARTITION_ENTRIES, 96);
+        let mut mock = full_table(false);
+        assert_eq!(
+            parse_partition_table(&mut mock),
+            Err(PartitionError::Md5Mismatch)
+        );
+    }
+
+    #[test]
+    fn table_filling_region_with_md5_in_last_entry_parses() {
+        let mut mock = full_table(true);
+        let layout = parse_partition_table(&mut mock).expect("95 entries + MD5");
+        assert_eq!(layout.ota_count, 1);
+    }
+
+    #[test]
+    fn garbage_entry_or_md5_first_is_rejected() {
+        let mut mock = MockFlash::<9>::new();
+        let ota0 = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20000, 0x100000);
+        let mut garbage = ota0;
+        garbage[0] = 0x12;
+        garbage[1] = 0x34;
+        write_entries_with_md5(&mut mock, &[ota0, garbage]);
+        assert_eq!(
+            parse_partition_table(&mut mock),
+            Err(PartitionError::InvalidTable)
+        );
+
+        // MD5 trailer at index 0 (no app partitions) -> InvalidTable.
+        let mut mock = MockFlash::<9>::new();
+        write_entries_with_md5(&mut mock, &[]);
         assert_eq!(
             parse_partition_table(&mut mock),
             Err(PartitionError::InvalidTable)

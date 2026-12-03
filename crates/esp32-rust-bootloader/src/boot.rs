@@ -33,7 +33,7 @@ use crate::wdt::WdtMmio;
 #[cfg(target_arch = "xtensa")]
 use crate::wdt::{trigger_sw_reset, XtensaWdtMmio};
 
-/// Breadcrumb recorded in `RTC_CNTL_STORE7_REG` after early hardware setup.
+/// Breadcrumb recorded in `BOOT_BREADCRUMB_REG` (`RTC_CNTL_STORE0`) after early hardware setup.
 pub const BOOT_STAGE_EARLY_HW: u32 = 0xB007_0001;
 
 /// Breadcrumb recorded after partition table parsing succeeds.
@@ -199,7 +199,7 @@ mod tests {
     use crate::rom_boundary::FlashError;
     use crate::rom_boundary::MockCache;
     use crate::rom_boundary::FLASH_SECTOR_SIZE;
-    use crate::wdt::RTC_CNTL_STORE7_REG;
+    use crate::wdt::BOOT_BREADCRUMB_REG;
 
     const OTADATA_OFFSET: u32 = 0x9000;
     const OTADATA_SIZE: u32 = 0x2000;
@@ -266,7 +266,7 @@ mod tests {
 
         fn write_u32(&mut self, addr: u32, val: u32) {
             self.writes += 1;
-            if addr == RTC_CNTL_STORE7_REG {
+            if addr == BOOT_BREADCRUMB_REG {
                 self.last_stage = val;
             }
         }
