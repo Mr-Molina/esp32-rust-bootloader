@@ -2,7 +2,7 @@
 //!
 //! Provides hardware-independent interfaces ([`FlashIo`], [`CacheControl`])
 //! along with `#![no_std]` [`MockFlash`] for unit/Miri testing and
-//! Xtensa Mask ROM implementations ([`RomFlash`], [`RomCache`]).
+//! Xtensa Mask ROM implementations (`RomFlash`, `RomCache`; `target_arch = "xtensa"` only).
 
 // JUSTIFICATION: Hardware Mask ROM bindings for ESP32 Xtensa target require
 // unsafe FFI.

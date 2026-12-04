@@ -35,6 +35,7 @@
 //! | `0xB007_8n04` | [`BOOT_FAIL_VERIFY`]             | Candidate `n` failed image verification  |
 //! | `0xB007_8n05` | [`BOOT_FAIL_LOAD_MAP`]           | Candidate `n` failed RAM load / MMU map  |
 //! | `0xB007_8006` | [`BOOT_FAIL_NO_BOOTABLE_IMAGE`]  | Every candidate failed                   |
+//! | `0xB007_8n07` | [`BOOT_FAIL_ROLLBACK_ARM`]       | Candidate `n` verified, but its rollback could not be armed (always seen with bit 14: `0xB007_Cn07`) |
 //!
 //! `n` is the candidate's position in [`crate::otadata::OtaSelection::candidates`] placed in
 //! bits `12:8` (see [`candidate_breadcrumb`]). Per-candidate codes are
@@ -58,7 +59,9 @@ use crate::mmu_jump::CacheMaskControl;
 use crate::mmu_jump::RamSink;
 #[cfg(target_arch = "xtensa")]
 use crate::mmu_jump::{jump_to_entry, XtensaDportMask, XtensaRamSink};
+use crate::otadata::arm_rollback;
 use crate::otadata::select_otadata;
+use crate::otadata::BootCandidate;
 use crate::otadata::OtaSelectError;
 use crate::partitions::parse_partition_table;
 use crate::partitions::PartitionError;
@@ -128,6 +131,13 @@ pub const BOOT_FAIL_LOAD_MAP: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILUR
 /// Failure: every boot candidate failed verification or loading.
 pub const BOOT_FAIL_NO_BOOTABLE_IMAGE: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x06;
 
+/// Per-candidate failure: a `New` image verified, but its
+/// `New -> PendingVerify` otadata write failed (index in bits `12:8`;
+/// always recorded together with [`BOOT_FLAG_OTADATA_WRITE_ERROR`]). The
+/// image is skipped in favour of the remaining candidates and booted only as
+/// a last resort.
+pub const BOOT_FAIL_ROLLBACK_ARM: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x07;
+
 /// Returns `code` with the candidate `index` placed in bits `12:8`.
 ///
 /// Indices above `31` (never produced: at most
@@ -194,6 +204,12 @@ impl From<OtaSelectError> for BootError {
 /// that fails verification or loading is recorded in a breadcrumb and the
 /// next candidate is tried; otadata is never rewritten for it (ESP-IDF
 /// behaviour), so a transient flash error is retried on the next boot.
+///
+/// A `New` image's rollback is armed (`New -> PendingVerify`, see
+/// [`crate::otadata::OtaSelection::arm`]) only after it has verified, just
+/// before it is loaded. If that write fails, the image would run without
+/// rollback protection, so the remaining candidates are tried first; the
+/// unarmed image is booted only if none of them boots.
 pub fn prepare_boot_image<G, W, K, F, C, R, D>(
     gpio: &mut G,
     wdt: &mut W,
@@ -247,12 +263,15 @@ where
             return Err(err.into());
         }
     };
-    let flags = if sel.write_error.is_some() {
+    let mut flags = if sel.write_error.is_some() {
         BOOT_FLAG_OTADATA_WRITE_ERROR
     } else {
         0
     };
     record_boot_stage(wdt, BOOT_STAGE_OTADATA_OK | flags);
+
+    // A verified `New` candidate whose rollback could not be armed.
+    let mut unarmed: Option<BootCandidate> = None;
 
     for (index, slot) in sel.candidates.iter().enumerate() {
         let Some(cand) = slot else {
@@ -261,6 +280,50 @@ where
         // Each candidate gets a full RTC WDT budget for verify + load.
         rtc_wdt_feed(wdt);
 
+        let arm = sel.arm.filter(|arm| arm.applies_to(cand));
+        let failure = match verify_app_image(flash, cand.span.offset, cand.span.size) {
+            Ok(verified) => {
+                if let Some(arm) = arm {
+                    if arm_rollback(flash, &arm).is_err() {
+                        flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
+                        record_boot_stage(
+                            wdt,
+                            candidate_breadcrumb(BOOT_FAIL_ROLLBACK_ARM, index) | flags,
+                        );
+                        unarmed = Some(*cand);
+                        continue;
+                    }
+                }
+                match load_ram_and_map_mmu(flash, cache, ram, dport, &verified) {
+                    Ok(()) => {
+                        record_boot_stage(wdt, BOOT_STAGE_IMAGE_LOADED | flags);
+                        return Ok(verified.entry_addr());
+                    }
+                    Err(_) => BOOT_FAIL_LOAD_MAP,
+                }
+            }
+            Err(_) => BOOT_FAIL_VERIFY,
+        };
+
+        // Deliberately no otadata write here: like ESP-IDF, a verify/load
+        // failure only falls through to the next candidate. Persisting it
+        // (e.g. marking the slot Invalid) would let a single transient flash
+        // read error permanently brick or downgrade a valid image. Rollback
+        // of unconfirmed updates is handled by PendingVerify -> Aborted in
+        // otadata selection.
+        record_boot_stage(wdt, candidate_breadcrumb(failure, index) | flags);
+    }
+
+    // Last resort: every other candidate failed. Booting the verified image
+    // without rollback protection (what ESP-IDF does on a failed otadata
+    // write) beats resetting forever on flash that cannot be written.
+    if let Some(cand) = unarmed {
+        rtc_wdt_feed(wdt);
+        let index = sel
+            .candidates
+            .iter()
+            .position(|c| *c == Some(cand))
+            .unwrap_or(0);
         let failure = match verify_app_image(flash, cand.span.offset, cand.span.size) {
             Ok(verified) => match load_ram_and_map_mmu(flash, cache, ram, dport, &verified) {
                 Ok(()) => {
@@ -271,13 +334,6 @@ where
             },
             Err(_) => BOOT_FAIL_VERIFY,
         };
-
-        // Deliberately no otadata write here: like ESP-IDF, a verify/load
-        // failure only falls through to the next candidate. Persisting it
-        // (e.g. marking the slot Invalid) would let a single transient flash
-        // read error permanently brick or downgrade a valid image. Rollback
-        // of unconfirmed updates is handled by PendingVerify -> Aborted in
-        // otadata selection.
         record_boot_stage(wdt, candidate_breadcrumb(failure, index) | flags);
     }
 
@@ -1097,6 +1153,7 @@ mod tests {
             BOOT_FAIL_VERIFY,
             BOOT_FAIL_LOAD_MAP,
             BOOT_FAIL_NO_BOOTABLE_IMAGE,
+            BOOT_FAIL_ROLLBACK_ARM,
         ];
         for (i, &a) in codes.iter().enumerate() {
             assert_eq!(a & 0xFFFF_0000, BOOT_BREADCRUMB_TAG, "{a:#x}");
@@ -1117,6 +1174,7 @@ mod tests {
         assert_eq!(BOOT_FAIL_VERIFY, 0xB007_8004);
         assert_eq!(BOOT_FAIL_LOAD_MAP, 0xB007_8005);
         assert_eq!(BOOT_FAIL_NO_BOOTABLE_IMAGE, 0xB007_8006);
+        assert_eq!(BOOT_FAIL_ROLLBACK_ARM, 0xB007_8007);
         assert_eq!(BOOT_FLAG_OTADATA_WRITE_ERROR, 0x4000);
 
         assert_eq!(candidate_breadcrumb(BOOT_FAIL_VERIFY, 0), 0xB007_8004);
@@ -1204,8 +1262,8 @@ mod tests {
         let mut m = Mocks::new();
         assert_eq!(m.boot(&mut flash), Ok(0x4008_2000));
         assert_eq!(m.wdt.feeds_after_otadata, 2);
-        // The first candidate's failure was recorded after exactly one feed,
-        // i.e. the feed preceded its verification.
+        // One feed per candidate (ordering is checked in
+        // `wdt_feed_immediately_precedes_each_candidates_first_read`).
         assert_eq!(m.wdt.candidate_failures, 1);
         assert_eq!(m.wdt.feeds_at_candidate_failure[0], 1);
 
@@ -1225,6 +1283,377 @@ mod tests {
         assert_eq!(m.boot(&mut flash), Err(BootError::NoBootableImage));
         assert_eq!(m.wdt.feeds_after_otadata, 2);
         assert_eq!(&m.wdt.feeds_at_candidate_failure[..2], &[1, 2]);
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Ev {
+        Feed,
+        /// Flash read inside OTA slot `n`'s image span.
+        SlotRead(u8),
+    }
+
+    /// Ordered record of watchdog feeds and candidate image reads.
+    struct EventLog {
+        events: [Ev; 512],
+        len: usize,
+    }
+
+    impl EventLog {
+        const fn new() -> Self {
+            Self {
+                events: [Ev::Feed; 512],
+                len: 0,
+            }
+        }
+
+        fn push(&mut self, ev: Ev) {
+            // Collapse runs of reads of the same slot: only the first matters.
+            if self.len > 0 && self.events[self.len - 1] == ev && ev != Ev::Feed {
+                return;
+            }
+            assert!(self.len < self.events.len(), "event log full");
+            self.events[self.len] = ev;
+            self.len += 1;
+        }
+
+        fn events(&self) -> &[Ev] {
+            &self.events[..self.len]
+        }
+    }
+
+    struct LogWdt<'a> {
+        inner: MockWdt,
+        log: &'a core::cell::RefCell<EventLog>,
+    }
+
+    impl WdtMmio for LogWdt<'_> {
+        fn read_u32(&self, addr: u32) -> u32 {
+            self.inner.read_u32(addr)
+        }
+        fn write_u32(&mut self, addr: u32, val: u32) {
+            if addr == RTC_CNTL_WDTFEED_REG && val == RTC_CNTL_WDT_FEED {
+                self.log.borrow_mut().push(Ev::Feed);
+            }
+            self.inner.write_u32(addr, val);
+        }
+    }
+
+    struct LogFlash<'a, const N: usize> {
+        inner: &'a mut SparseFlash<N>,
+        log: &'a core::cell::RefCell<EventLog>,
+    }
+
+    impl<const N: usize> FlashIo for LogFlash<'_, N> {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+            for (slot, base) in [(0u8, OTA0_OFFSET), (1u8, OTA1_OFFSET)] {
+                if (base..base + OTA0_SIZE).contains(&offset) {
+                    self.log.borrow_mut().push(Ev::SlotRead(slot));
+                }
+            }
+            self.inner.read(offset, buf)
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            self.inner.write(offset, data)
+        }
+        fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+            self.inner.erase_sector(sector)
+        }
+    }
+
+    /// Review follow-up: the feed must come immediately before each
+    /// candidate's first image read, for both the failing candidate and
+    /// the successful fallback.
+    #[test]
+    fn wdt_feed_immediately_precedes_each_candidates_first_read() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        let (mut img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        img0.bytes[40] ^= 0xFF;
+        let (img1, len1) = build_app_image(0x4008_2000, 0xB2);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+
+        let log = core::cell::RefCell::new(EventLog::new());
+        let mut wdt = LogWdt {
+            inner: MockWdt::new(),
+            log: &log,
+        };
+        let mut lf = LogFlash {
+            inner: &mut flash,
+            log: &log,
+        };
+        let mut m = Mocks::new();
+        let entry = prepare_boot_image(
+            &mut m.gpio,
+            &mut wdt,
+            &mut m.clk,
+            &mut lf,
+            &mut m.cache,
+            &mut m.ram,
+            &mut m.dport,
+        );
+        assert_eq!(entry, Ok(0x4008_2000));
+
+        let log = log.borrow();
+        let events = log.events();
+        for slot in [0u8, 1u8] {
+            let first = events
+                .iter()
+                .position(|&e| e == Ev::SlotRead(slot))
+                .unwrap_or_else(|| panic!("slot {slot} never read: {events:?}"));
+            assert!(first > 0, "{events:?}");
+            assert_eq!(events[first - 1], Ev::Feed, "slot {slot}: {events:?}");
+        }
+        // ota_0 (failing) is attempted before ota_1 (fallback).
+        let p0 = events.iter().position(|&e| e == Ev::SlotRead(0));
+        let p1 = events.iter().position(|&e| e == Ev::SlotRead(1));
+        assert!(p0 < p1, "{events:?}");
+    }
+
+    /// Review follow-up: a transient read error while verifying a `New`
+    /// image must not use up its trial boot. otadata stays `New`, and the
+    /// next healthy boot arms and boots it.
+    #[test]
+    fn transient_read_error_does_not_consume_new_image_trial() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        {
+            let mut flaky = FlakyFlash {
+                inner: &mut flash,
+                fail_at: OTA0_OFFSET + 0x20,
+                armed: true,
+            };
+            let mut m = Mocks::new();
+            assert_eq!(m.boot(&mut flaky), Err(BootError::NoBootableImage));
+        }
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::New
+        );
+        assert_eq!(flash.writes + flash.erases, 0);
+
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::PendingVerify
+        );
+    }
+
+    /// Review follow-up: same for an alternate `New` image selected by a
+    /// rollback. The abort of the unconfirmed image is persisted, but the
+    /// alternate is armed only once it verifies.
+    #[test]
+    fn rollback_alternate_is_armed_only_after_it_verifies() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        // seq 2 -> ota_1 PendingVerify (ran, never confirmed);
+        // seq 1 -> ota_0 New.
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::PendingVerify).to_bytes(),
+        );
+        flash.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        let (img1, len1) = build_app_image(0x4008_2000, 0xB2);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+        {
+            let mut flaky = FlakyFlash {
+                inner: &mut flash,
+                fail_at: OTA0_OFFSET + 0x20,
+                armed: true,
+            };
+            let mut m = Mocks::new();
+            assert_eq!(m.boot(&mut flaky), Err(BootError::NoBootableImage));
+        }
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::Aborted
+        );
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET + 0x1000).state(),
+            OtaImgState::New
+        );
+
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET + 0x1000).state(),
+            OtaImgState::PendingVerify
+        );
+    }
+
+    /// Flash whose erases/writes fail only inside one sector.
+    struct SectorFaultFlash<'a, const N: usize> {
+        inner: &'a mut SparseFlash<N>,
+        bad_sector: u32,
+    }
+
+    impl<const N: usize> FlashIo for SectorFaultFlash<'_, N> {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+            self.inner.read(offset, buf)
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            if offset / FLASH_SECTOR_SIZE as u32 == self.bad_sector {
+                return Err(FlashError::WriteFailed);
+            }
+            self.inner.write(offset, data)
+        }
+        fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+            if sector == self.bad_sector {
+                return Err(FlashError::EraseFailed);
+            }
+            self.inner.erase_sector(sector)
+        }
+    }
+
+    /// Review follow-up: a `New` image whose rollback cannot be armed is
+    /// skipped while a `Valid` alternate boots; both erase and write fail
+    /// here, so otadata is left unchanged.
+    #[test]
+    fn unarmed_new_image_is_skipped_for_valid_alternate() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        // seq 2 -> ota_1 New (sector 0); seq 1 -> ota_0 Valid (sector 1).
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::New).to_bytes(),
+        );
+        flash.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::Valid).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        let (img1, len1) = build_app_image(0x4008_2000, 0xB2);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+
+        let mut m = Mocks::new();
+        {
+            let mut faulty = SectorFaultFlash {
+                inner: &mut flash,
+                bad_sector: OTADATA_OFFSET / FLASH_SECTOR_SIZE as u32,
+            };
+            assert_eq!(m.boot(&mut faulty), Ok(0x4008_1000));
+        }
+        assert_eq!(&m.ram.data[..32], &[0xA1; 32]);
+        assert!(m.wdt.stages().contains(
+            &(candidate_breadcrumb(BOOT_FAIL_ROLLBACK_ARM, 0) | BOOT_FLAG_OTADATA_WRITE_ERROR)
+        ));
+        assert_eq!(
+            m.wdt.last_stage,
+            BOOT_STAGE_IMAGE_LOADED | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::New
+        );
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET + 0x1000).state(),
+            OtaImgState::Valid
+        );
+    }
+
+    /// Flash whose first write in one sector fails after a good erase.
+    struct WriteOnceFaultFlash<'a, const N: usize> {
+        inner: &'a mut SparseFlash<N>,
+        bad_sector: u32,
+        armed: bool,
+    }
+
+    impl<const N: usize> FlashIo for WriteOnceFaultFlash<'_, N> {
+        fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+            self.inner.read(offset, buf)
+        }
+        fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            if self.armed && offset / FLASH_SECTOR_SIZE as u32 == self.bad_sector {
+                self.armed = false;
+                return Err(FlashError::WriteFailed);
+            }
+            self.inner.write(offset, data)
+        }
+        fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+            self.inner.erase_sector(sector)
+        }
+    }
+
+    /// Review follow-up: erase succeeds, write fails. The `New` record is
+    /// restored so the update is retried next boot instead of being lost.
+    #[test]
+    fn failed_arm_write_after_erase_restores_new_record() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::New).to_bytes(),
+        );
+        flash.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::Valid).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        let (img1, len1) = build_app_image(0x4008_2000, 0xB2);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+
+        let mut m = Mocks::new();
+        {
+            let mut faulty = WriteOnceFaultFlash {
+                inner: &mut flash,
+                bad_sector: OTADATA_OFFSET / FLASH_SECTOR_SIZE as u32,
+                armed: true,
+            };
+            // ota_1 (New) is skipped for the Valid ota_0.
+            assert_eq!(m.boot(&mut faulty), Ok(0x4008_1000));
+        }
+        let rec0 = read_otadata_entry(&mut flash, OTADATA_OFFSET);
+        assert_eq!((rec0.ota_seq, rec0.state()), (2, OtaImgState::New));
+
+        // Healthy flash next boot: the update is armed and boots.
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_2000));
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::PendingVerify
+        );
+    }
+
+    /// Review follow-up: with a factory partition sharing `slot_index` 0, a
+    /// `New` ota_0 whose arm fails is skipped and factory boots; the arm
+    /// never applies to the factory candidate.
+    #[test]
+    fn unarmed_new_ota0_prefers_factory() {
+        let mut flash = SparseFlash::<8>::new();
+        write_factory_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        let (fac, fac_len) = build_app_image(0x4008_3000, 0xC3);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(FACTORY_OFFSET, &fac.bytes[..fac_len]);
+        flash.fail_writes = true;
+
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_3000));
+        assert!(m.wdt.stages().contains(
+            &(candidate_breadcrumb(BOOT_FAIL_ROLLBACK_ARM, 0) | BOOT_FLAG_OTADATA_WRITE_ERROR)
+        ));
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::New
+        );
     }
 
     #[test]
@@ -1310,11 +1739,13 @@ mod tests {
         flash.fail_writes = true;
 
         let mut m = Mocks::new();
+        // ota_0 verifies but cannot be armed; ota_1 is blank, so ota_0 is
+        // booted unarmed as the last resort.
         assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
-        assert!(m
-            .wdt
-            .stages()
-            .contains(&(BOOT_STAGE_OTADATA_OK | BOOT_FLAG_OTADATA_WRITE_ERROR)));
+        assert!(m.wdt.stages().contains(&BOOT_STAGE_OTADATA_OK));
+        assert!(m.wdt.stages().contains(
+            &(candidate_breadcrumb(BOOT_FAIL_ROLLBACK_ARM, 0) | BOOT_FLAG_OTADATA_WRITE_ERROR)
+        ));
         assert_eq!(
             m.wdt.last_stage,
             BOOT_STAGE_IMAGE_LOADED | BOOT_FLAG_OTADATA_WRITE_ERROR

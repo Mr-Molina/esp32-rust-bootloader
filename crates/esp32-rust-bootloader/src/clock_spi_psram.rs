@@ -322,7 +322,7 @@ pub const fn is_allowed_clock_mmio_reg(addr: u32) -> bool {
 
 /// Polls `UART0_STATUS_REG` until the TX FIFO and transmitter FSM report idle.
 ///
-/// Bounded to [`UART0_TX_DRAIN_MAX_POLLS`] iterations to avoid infinite hangs.
+/// Bounded to `UART0_TX_DRAIN_MAX_POLLS` iterations to avoid infinite hangs.
 pub fn drain_uart0_tx_mmio<M: ClockMmio>(mmio: &M) -> bool {
     let mut i = 0;
     while i < UART0_TX_DRAIN_MAX_POLLS {

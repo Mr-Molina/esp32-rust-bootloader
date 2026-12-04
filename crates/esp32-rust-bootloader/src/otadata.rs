@@ -11,6 +11,13 @@
 //! ESP-IDF, the bootloader never invalidates a slot after a verify/load
 //! failure (a transient flash error would otherwise brick a valid image);
 //! rollback happens only through `PendingVerify` -> `Aborted`.
+//!
+//! Unlike ESP-IDF, `New -> PendingVerify` is not written during selection:
+//! it is returned as [`OtaSelection::arm`] and written by the caller with
+//! [`arm_rollback`] only after the image has verified, so a transient read
+//! error during verification cannot use up a new image's single trial boot.
+//! (A read error in the later RAM load can still do so: arming happens
+//! before the load, so no flash write runs after the MMU is reconfigured.)
 
 use crate::partitions::{
     PartitionLayout, PartitionSpan, FLASH_SIZE_BYTES, MIN_PARTITION_OFFSET, OTADATA_MIN_SIZE,
@@ -249,6 +256,87 @@ pub struct OtaSelection {
     /// returns this error instead of [`OtaSelectError::InvalidOtaData`], so a
     /// failed write stays distinguishable from a persisted rollback.
     pub write_error: Option<OtaSelectError>,
+    /// Deferred `New -> PendingVerify` write ("arming" rollback) for the OTA
+    /// slot whose `New` record selected the candidate order.
+    ///
+    /// Selection never arms a `New` image itself. The caller persists this
+    /// with [`arm_rollback`] only after that image has verified, just before
+    /// handing off to it (before the RAM load), so a transient flash error
+    /// during verification does not use up the image's single trial boot. An image whose arm did
+    /// not persist must not be booted while another candidate can be.
+    pub arm: Option<RollbackArm>,
+}
+
+/// A pending `New -> PendingVerify` otadata write for one OTA slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RollbackArm {
+    /// OTA slot (`BootCandidate::slot_index` with `is_ota == true`) it arms.
+    pub slot_index: usize,
+    /// Flash offset of the otadata sector holding the `New` record.
+    sector_offset: u32,
+    /// The record to write: the `New` record with state `PendingVerify`.
+    entry: OtaSelectEntry,
+    /// The `New` record as found, restored if the write fails after the
+    /// sector erase succeeded.
+    original: OtaSelectEntry,
+    /// Set when the write must not be attempted: the abort of the other
+    /// record failed to persist, and that sector is the only intact copy.
+    blocked_by: Option<OtaSelectError>,
+}
+
+impl RollbackArm {
+    /// Returns `true` if this arms `cand`.
+    #[must_use]
+    pub const fn applies_to(&self, cand: &BootCandidate) -> bool {
+        cand.is_ota && cand.slot_index == self.slot_index
+    }
+}
+
+/// Persists a deferred `New -> PendingVerify` transition.
+///
+/// # Errors
+///
+/// Returns the erase/write failure, or the earlier abort failure that made
+/// writing this sector unsafe. On error the image's rollback is not armed.
+/// If the erase succeeded but the write failed, the original `New` record
+/// is written back (best effort) so the update is retried on the next boot
+/// instead of being lost with the erased sector.
+pub fn arm_rollback<F: FlashIo>(flash: &mut F, arm: &RollbackArm) -> Result<(), OtaSelectError> {
+    if let Some(err) = arm.blocked_by {
+        return Err(err);
+    }
+    let result = write_otadata_sector(flash, arm.sector_offset, &arm.entry);
+    if result == Err(OtaSelectError::Flash(FlashError::WriteFailed)) {
+        let _ = flash.write(arm.sector_offset, &arm.original.to_bytes());
+    }
+    result
+}
+
+/// Builds the deferred arm for the `New` record `entry` in `sector_offset`,
+/// or `None` if its slot is excluded (no candidate to arm).
+fn rollback_arm_for(
+    entry: &OtaSelectEntry,
+    sector_offset: u32,
+    layout: &PartitionLayout,
+    excluded_mask: u16,
+    blocked_by: Option<OtaSelectError>,
+) -> Result<Option<RollbackArm>, OtaSelectError> {
+    if layout.ota_count == 0 {
+        return Ok(None);
+    }
+    let slot_index = slot_for_seq(entry.ota_seq, layout.ota_count)?;
+    if excluded_mask & (1u16 << slot_index) != 0 || layout.ota_slots[slot_index].is_none() {
+        return Ok(None);
+    }
+    let mut armed = *entry;
+    armed.ota_state = OtaImgState::PendingVerify as u32;
+    Ok(Some(RollbackArm {
+        slot_index,
+        sector_offset,
+        entry: armed,
+        original: *entry,
+        blocked_by,
+    }))
 }
 
 /// ESP-IDF `bootloader_common_select_otadata(.., max = true)` ordering:
@@ -545,17 +633,21 @@ fn read_entry<F: FlashIo>(flash: &mut F, offset: u32) -> Result<OtaSelectEntry, 
 /// (sector 0 on a tie), as in ESP-IDF. Transitions
 /// (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` semantics):
 ///
-/// * `New` -> `PendingVerify`, then boot that slot.
-/// * `PendingVerify` -> `Aborted`, exclude that slot, then re-evaluate the
-///   alternate copy; an alternate `New` is armed as `PendingVerify` before it
-///   boots, an alternate `PendingVerify` is aborted too.
+/// * `New`: boot that slot first. The `New -> PendingVerify` write is not
+///   done here: it is returned in [`OtaSelection::arm`] for the caller to
+///   persist with [`arm_rollback`] once the image has verified.
+/// * `PendingVerify` -> `Aborted` (written here, before any image is
+///   verified: that image already ran without confirming), exclude that
+///   slot, then re-evaluate the alternate copy; an alternate `New` gets a
+///   deferred arm like above, an alternate `PendingVerify` is aborted too.
 ///
 /// Erase/write failures never abort the boot (ESP-IDF ignores them): the
 /// first one is reported in [`OtaSelection::write_error`]. The in-RAM
 /// exclusion of an image that should have been aborted always applies, so a
 /// `PendingVerify` image is never booted a second time. When the abort of
 /// the active record fails to persist, the alternate sector is left
-/// untouched so at least one intact record survives a power loss.
+/// untouched (its arm is returned blocked) so at least one intact record
+/// survives a power loss.
 ///
 /// Only otadata read failures and layouts with no bootable candidate are
 /// returned as errors.
@@ -568,6 +660,7 @@ pub fn select_otadata<F: FlashIo>(
         return Ok(OtaSelection {
             candidates: build_fallback_candidates(layout, 0)?,
             write_error,
+            arm: None,
         });
     };
     let (sec0_offset, sec1_offset) = otadata_sector_offsets(otadata)?;
@@ -584,10 +677,12 @@ pub fn select_otadata<F: FlashIo>(
             return Ok(OtaSelection {
                 candidates: build_fallback_candidates(layout, excluded_mask)?,
                 write_error,
+                arm: None,
             })
         }
     };
 
+    let mut arm = None;
     let candidates = match active_entry.state() {
         OtaImgState::PendingVerify => {
             // Active image was never confirmed -> mark Aborted. The slot is
@@ -606,15 +701,17 @@ pub fn select_otadata<F: FlashIo>(
             if alt_entry.is_bootable() {
                 match alt_entry.state() {
                     OtaImgState::New => {
-                        // Arm rollback for the alternate image before it boots.
-                        let mut alt_pv = alt_entry;
-                        alt_pv.ota_state = OtaImgState::PendingVerify as u32;
-                        if abort_persisted {
-                            note_write(
-                                write_otadata_sector(flash, alt_offset, &alt_pv),
-                                &mut write_error,
-                            );
-                        }
+                        // Rollback for the alternate image is armed by the
+                        // caller once it has verified. If the abort did not
+                        // persist, its sector must stay intact: block it.
+                        let blocked_by = if abort_persisted { None } else { write_error };
+                        arm = rollback_arm_for(
+                            &alt_entry,
+                            alt_offset,
+                            layout,
+                            excluded_mask,
+                            blocked_by,
+                        )?;
                         build_ota_candidates(layout, alt_entry.ota_seq, excluded_mask)
                             .map_err(|e| write_error.unwrap_or(e))?
                     }
@@ -643,14 +740,9 @@ pub fn select_otadata<F: FlashIo>(
             }
         }
         OtaImgState::New => {
-            // First boot of new OTA image -> PendingVerify. Boot it even if
-            // the write fails (ESP-IDF behaviour).
-            let mut new_pv = active_entry;
-            new_pv.ota_state = OtaImgState::PendingVerify as u32;
-            note_write(
-                write_otadata_sector(flash, active_offset, &new_pv),
-                &mut write_error,
-            );
+            // First boot of a new OTA image: New -> PendingVerify is
+            // deferred to the caller (after verification).
+            arm = rollback_arm_for(&active_entry, active_offset, layout, excluded_mask, None)?;
             build_ota_candidates(layout, active_entry.ota_seq, excluded_mask)
                 .map_err(|e| write_error.unwrap_or(e))?
         }
@@ -661,19 +753,27 @@ pub fn select_otadata<F: FlashIo>(
     Ok(OtaSelection {
         candidates,
         write_error,
+        arm,
     })
 }
 
-/// Evaluates OTADATA like [`select_otadata`] and returns only the ordered
-/// boot candidates.
+/// Evaluates OTADATA like [`select_otadata`], immediately persists any
+/// deferred rollback arm (before the image is verified, as ESP-IDF does),
+/// and returns only the ordered boot candidates.
 ///
 /// Otadata erase/write failures are non-fatal and are not reported here;
-/// use [`select_otadata`] to observe them.
+/// use [`select_otadata`] and [`arm_rollback`] to observe them and to arm
+/// only after verification.
 pub fn select_and_update_otadata<F: FlashIo>(
     flash: &mut F,
     layout: &PartitionLayout,
 ) -> Result<[Option<BootCandidate>; MAX_BOOT_CANDIDATES], OtaSelectError> {
-    select_otadata(flash, layout).map(|sel| sel.candidates)
+    let sel = select_otadata(flash, layout)?;
+    if let Some(arm) = sel.arm {
+        // Non-fatal, like the other otadata writes.
+        let _ = arm_rollback(flash, &arm);
+    }
+    Ok(sel.candidates)
 }
 
 #[cfg(test)]
@@ -1193,9 +1293,14 @@ mod tests {
             slots_of(&sel.candidates),
             [Some((1, true)), Some((0, true)), Some((0, false)), None]
         );
+        // Selection itself writes nothing for a New record.
+        assert_eq!(sel.write_error, None);
+        assert!(!flash.erased_sector(TEST_SEC0_INDEX));
+        let arm = sel.arm.expect("New record yields a deferred arm");
+        assert_eq!(arm.slot_index, 1);
         assert_eq!(
-            sel.write_error,
-            Some(OtaSelectError::Flash(FlashError::EraseFailed))
+            arm_rollback(&mut flash, &arm),
+            Err(OtaSelectError::Flash(FlashError::EraseFailed))
         );
         // Legacy API also proceeds instead of aborting the boot.
         let mut flash2 = FaultFlash::<12>::new();
@@ -1218,9 +1323,11 @@ mod tests {
         flash.fail_write_sector = Some(TEST_SEC0_INDEX);
         let sel = select_otadata(&mut flash, &test_layout(None)).expect("boot proceeds");
         assert_eq!(sel.candidates[0].map(|c| c.slot_index), Some(0));
+        assert_eq!(sel.write_error, None);
+        let arm = sel.arm.expect("deferred arm");
         assert_eq!(
-            sel.write_error,
-            Some(OtaSelectError::Flash(FlashError::WriteFailed))
+            arm_rollback(&mut flash, &arm),
+            Err(OtaSelectError::Flash(FlashError::WriteFailed))
         );
         assert!(!flash.erased_sector(TEST_SEC1_INDEX));
     }
@@ -1274,7 +1381,12 @@ mod tests {
             Some(OtaSelectError::Flash(FlashError::EraseFailed))
         );
         // The alternate copy is the only intact record: it must not be erased
-        // while the aborted record failed to persist.
+        // while the aborted record failed to persist, so its arm is blocked.
+        let arm = sel.arm.expect("deferred arm for the New alternate");
+        assert_eq!(
+            arm_rollback(&mut flash, &arm),
+            Err(OtaSelectError::Flash(FlashError::EraseFailed))
+        );
         assert!(!flash.erased_sector(TEST_SEC1_INDEX));
         assert_eq!(flash.entry_at(TEST_SEC1_OFFSET).state(), OtaImgState::New);
     }
@@ -1292,9 +1404,13 @@ mod tests {
             slots_of(&sel.candidates),
             [Some((0, true)), None, None, None]
         );
+        // The abort persisted; the alternate's arm is deferred and fails.
+        assert_eq!(sel.write_error, None);
+        let arm = sel.arm.expect("deferred arm");
+        assert_eq!(arm.slot_index, 0);
         assert_eq!(
-            sel.write_error,
-            Some(OtaSelectError::Flash(FlashError::EraseFailed))
+            arm_rollback(&mut flash, &arm),
+            Err(OtaSelectError::Flash(FlashError::EraseFailed))
         );
         assert_eq!(
             flash.entry_at(TEST_OTADATA_OFFSET).state(),
@@ -1315,10 +1431,15 @@ mod tests {
             slots_of(&sel.candidates),
             [Some((0, true)), None, None, None]
         );
+        // Not armed until the caller has verified the image.
+        assert_eq!(flash.entry_at(TEST_SEC1_OFFSET).state(), OtaImgState::New);
+        let arm = sel.arm.expect("deferred arm");
+        assert_eq!(arm_rollback(&mut flash, &arm), Ok(()));
         assert_eq!(
             flash.entry_at(TEST_SEC1_OFFSET).state(),
             OtaImgState::PendingVerify
         );
+        assert_eq!(flash.entry_at(TEST_SEC1_OFFSET).ota_seq, 3);
     }
 
     #[test]
