@@ -8,13 +8,21 @@
 ///
 /// The ROM enters on its own stack (around `0x3FFE_0000..0x3FFE_4000`),
 /// which lies inside the application DRAM load window. Before any Rust code
-/// runs, this switches `a1` (SP) to `_stack_top` in bootloader-reserved DRAM,
-/// discards the ROM's register-window frames so a later window overflow can
-/// never spill into memory that application segments are copied over, and
-/// zeroes `[_bss_start, _bss_end)` in assembly outside Rust's provenance model.
+/// runs, this masks Xtensa CPU interrupts (`rsil` + `wsr.intenable = 0`),
+/// switches `a1` (SP) to `_stack_top` in bootloader-reserved DRAM, discards
+/// the ROM's register-window frames so a later window overflow can never spill
+/// into memory that application segments are copied over, and zeroes
+/// `[_bss_start, _bss_end)` in assembly outside Rust's provenance model.
+///
+/// # Safety
+///
+/// Must be entered exclusively as the ESP32 2nd-stage reset vector from the
+/// 1st-stage Mask ROM (PRO CPU single-core, `PS.WOE = 1`, windowed `callx8`
+/// entry). Calling `_start` from Rust code destroys caller register windows,
+/// resets `a1` (SP), and zeroes `.bss`.
 #[cfg(target_arch = "xtensa")]
 #[no_mangle]
-pub extern "C" fn _start() -> ! {
+pub unsafe extern "C" fn _start() -> ! {
     // JUSTIFICATION: Linker script `linkall.x` exports the 16-byte aligned
     // stack top and the 8-byte aligned `.bss` bounds inside bootloader DRAM.
     extern "C" {
@@ -23,29 +31,35 @@ pub extern "C" fn _start() -> ! {
         static _bss_end: u8;
     }
 
-    // JUSTIFICATION: The stack pointer must be moved and `.bss` must be zeroed
-    // before any Rust code executes or accesses static storage; running the
-    // `.bss` zeroing loop in inline assembly avoids Rust pointer-provenance UB
-    // across linker-defined symbols and acts as a full memory barrier before
-    // `start_rust`.
+    // JUSTIFICATION: Interrupts must be masked, the stack pointer moved, and
+    // `.bss` zeroed before any Rust code executes or accesses static storage;
+    // running the `.bss` zeroing loop in inline assembly avoids Rust
+    // pointer-provenance UB across linker-defined symbols and acts as a full
+    // memory barrier before `start_rust`.
     // SAFETY: Runs as the very first action of the reset entry, before any
-    // value lives on the stack or any Rust static is observed. `_stack_top`
-    // (0x3FFF_7FF0) is 16-byte aligned and lies in bootloader DRAM, with at
-    // least 0x2000 bytes free below it (linker ASSERTs in `linkall.x`).
-    // `_bss_start` and `_bss_end` are 8-byte aligned (`ALIGN(8)` in `linkall.x`,
-    // hence 4-byte aligned with a word-multiple length) inside `dram_seg` and
-    // strictly below `_stack_bottom` (`ASSERT(_bss_end <= _stack_bottom)`).
-    // WINDOWSTART is reduced to the current window so ROM caller frames are
-    // never spilled; `a0 = 0` marks the bottom of the call stack and supplies
-    // the zero word for `s32i`. Operands are pinned to distinct scratch
-    // registers `a8`..`a11` (none clobbered by `callx4`, which writes `a4`).
-    // `bgeu` exits immediately when `_bss_start >= _bss_end`. `callx4` then
-    // enters `start_rust`, whose `entry` derives its SP from the new `a1`.
-    // `nomem` is intentionally omitted so LLVM cannot reorder static accesses
-    // across `.bss` initialization, and `noreturn` ensures modified registers
-    // are never observed by compiled code in `_start`.
+    // value lives on the stack or any Rust static is observed. `rsil a0, 15`
+    // and `wsr.intenable = 0` mask all maskable Xtensa interrupts before any
+    // stack, `.bss`, BBPLL, cache, or MMU mutation. `_stack_top` (0x3FFF_7FF0)
+    // is 16-byte aligned and lies in bootloader DRAM, with at least 0x2000
+    // bytes free below it (linker ASSERTs in `linkall.x`). `_bss_start` and
+    // `_bss_end` are 8-byte aligned (`ALIGN(8)` in `linkall.x`, hence 4-byte
+    // aligned with a word-multiple length) inside `dram_seg` and strictly below
+    // `_stack_bottom` (`ASSERT(_bss_end <= _stack_bottom)`). WINDOWSTART is
+    // reduced to the current window so ROM caller frames are never spilled;
+    // `a0 = 0` marks the bottom of the call stack and supplies the zero word
+    // for `s32i`. Operands are pinned to distinct scratch registers `a8`..`a11`
+    // (none clobbered by `callx4`, which writes `a4`). `bgeu` exits
+    // immediately when `_bss_start >= _bss_end`. `callx4` then enters
+    // `start_rust`, whose `entry` derives its SP from the new `a1`. `nomem` is
+    // intentionally omitted so LLVM cannot reorder static accesses across
+    // `.bss` initialization, and `noreturn` ensures modified registers are
+    // never observed by compiled code in `_start`.
     unsafe {
         core::arch::asm!(
+            "rsil a0, 15",
+            "movi a0, 0",
+            "wsr.intenable a0",
+            "rsync",
             "rsr.windowbase a0",
             "ssl a0",
             "movi a0, 1",
@@ -72,9 +86,10 @@ pub extern "C" fn _start() -> ! {
 
 /// Rust-side reset continuation running on the bootloader stack.
 ///
-/// `_start` switches `a1` to `_stack_top`, discards ROM register windows, and
-/// zeroes `[_bss_start, _bss_end)` in assembly before calling this function,
-/// so all `.bss` statics are initialized before any Rust code executes.
+/// `_start` masks interrupts, switches `a1` to `_stack_top`, discards ROM
+/// register windows, and zeroes `[_bss_start, _bss_end)` in assembly before
+/// calling this function, so all `.bss` statics are initialized before any
+/// Rust code executes.
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 extern "C" fn start_rust() -> ! {
@@ -82,12 +97,26 @@ extern "C" fn start_rust() -> ! {
 }
 
 #[cfg(target_arch = "xtensa")]
-#[allow(clippy::empty_loop)]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    let mut wdt = esp32_rust_bootloader::XtensaWdtMmio;
-    esp32_rust_bootloader::trigger_sw_reset(&mut wdt);
-    loop {}
+    // JUSTIFICATION: Mask ROM UART0 flush drains pending bytes before reset
+    // without requiring the `RomCache` singleton.
+    // SAFETY: Matches ESP32 Mask ROM `STATUS uart_tx_flush(uint8_t)` at
+    // `0x40009258` in `linkall.x`.
+    extern "C" {
+        fn uart_tx_flush(uart_no: u8) -> i32;
+    }
+
+    // JUSTIFICATION: Diverging panic handler records a forensic breadcrumb and
+    // triggers a software reset even if `XtensaWdtMmio` was already claimed.
+    // SAFETY: Single-core PRO CPU with interrupts masked; execution diverges
+    // immediately inside `sw_reset_and_halt`.
+    let mut wdt = unsafe { esp32_rust_bootloader::XtensaWdtMmio::steal() };
+    esp32_rust_bootloader::record_boot_stage(&mut wdt, esp32_rust_bootloader::BOOT_FAIL_PANIC);
+    // JUSTIFICATION: Drain UART0 TX FIFO before reset latches.
+    // SAFETY: Valid UART ID 0; return status is intentionally ignored on panic.
+    let _ = unsafe { uart_tx_flush(0) };
+    esp32_rust_bootloader::sw_reset_and_halt(&mut wdt)
 }
 
 #[cfg(not(target_arch = "xtensa"))]
@@ -204,5 +233,34 @@ mod tests {
         let writes = run_xtensa_bss_zero_loop(&mut dram, BASE, BASE + 12, BASE + 4);
         assert_eq!(writes, 0);
         assert_eq!(dram, [CANARY; 4]);
+    }
+
+    #[test]
+    fn start_is_unsafe_masks_interrupts_and_panic_records_breadcrumb() {
+        let prod_src = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("main.rs production source");
+        assert!(prod_src.contains("pub unsafe extern \"C\" fn _start() -> !"));
+        let rsil_pos = prod_src
+            .find("rsil a0, 15")
+            .expect("_start must mask interrupts with rsil");
+        let intenable_pos = prod_src
+            .find("wsr.intenable a0")
+            .expect("_start must clear INTENABLE");
+        let winstart_pos = prod_src
+            .find("wsr.windowstart a0")
+            .expect("_start must reset WINDOWSTART");
+        assert!(rsil_pos < intenable_pos && intenable_pos < winstart_pos);
+
+        let panic_fn = prod_src
+            .split("fn panic(")
+            .nth(1)
+            .expect("panic handler must exist");
+        assert!(panic_fn.contains("XtensaWdtMmio::steal()"));
+        assert!(panic_fn.contains("BOOT_FAIL_PANIC"));
+        assert!(panic_fn.contains("uart_tx_flush(0)"));
+        assert!(panic_fn.contains("sw_reset_and_halt(&mut wdt)"));
+        assert!(!prod_src.contains("#[allow("));
     }
 }

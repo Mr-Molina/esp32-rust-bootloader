@@ -8,6 +8,9 @@ pub mod elf_wrap;
 pub mod sha256;
 
 #[cfg(not(target_arch = "xtensa"))]
+use std::ffi::OsString;
+
+#[cfg(not(target_arch = "xtensa"))]
 const USAGE: &str = "Usage: cargo xtask <subcommand> [args...]\n\
  \n\
  Subcommands:\n\
@@ -16,22 +19,29 @@ const USAGE: &str = "Usage: cargo xtask <subcommand> [args...]\n\
  \x20 wrap-esp-image-elf --input <BIN> --output <ELF> [--entry <HEX>]    Wrap a 0xE9 ESP32 image into an EM_XTENSA ELF32";
 
 #[cfg(not(target_arch = "xtensa"))]
-fn run_help(args: &[String]) -> Result<(), String> {
+fn run_help(args: &[OsString]) -> Result<(), String> {
     match args {
         [] => {
             println!("{USAGE}");
             Ok(())
         }
-        [sub] => match sub.as_str() {
-            "build-bootloader" => elf_wrap::run_build_bootloader(&["--help".to_string()]),
-            "wrap-esp-image-elf" => elf_wrap::run(&["--help".to_string()]),
-            "help" => {
+        [sub] => match sub.to_str() {
+            Some("build-bootloader") => elf_wrap::run_build_bootloader(&[OsString::from("--help")]),
+            Some("wrap-esp-image-elf") => elf_wrap::run(&[OsString::from("--help")]),
+            Some("help") => {
                 println!("{USAGE}");
                 Ok(())
             }
-            other => Err(format!("Unknown xtask subcommand '{other}'")),
+            Some(other) => Err(format!("Unknown xtask subcommand '{other}'")),
+            None => Err(format!(
+                "Invalid non-UTF-8 xtask subcommand '{}'",
+                sub.to_string_lossy()
+            )),
         },
-        [_, extra, ..] => Err(format!("Unexpected extra argument '{extra}' for 'help'")),
+        [_, extra, ..] => Err(format!(
+            "Unexpected extra argument '{}' for 'help'",
+            extra.to_string_lossy()
+        )),
     }
 }
 
@@ -39,21 +49,31 @@ fn run_help(args: &[String]) -> Result<(), String> {
 /// Dispatches `cargo xtask <subcommand>` invocations.
 ///
 /// # Errors
-/// Returns an error if no subcommand is given, the subcommand is unknown,
-/// unexpected trailing arguments follow `--help`/`-h`/`help`, or the
-/// subcommand fails.
-pub fn run(args: &[String]) -> Result<(), String> {
+/// Returns an error if no subcommand is given, the subcommand is unknown or
+/// non-UTF-8, unexpected trailing arguments follow `--help`/`-h`/`help`, or
+/// the subcommand fails.
+pub fn run(args: &[OsString]) -> Result<(), String> {
     let Some((cmd, rest)) = args.split_first() else {
         eprintln!("{USAGE}");
         return Err("Missing xtask subcommand (run with --help for usage)".to_string());
     };
 
-    match cmd.as_str() {
+    let Some(cmd_str) = cmd.to_str() else {
+        return Err(format!(
+            "Invalid non-UTF-8 xtask subcommand '{}'",
+            cmd.to_string_lossy()
+        ));
+    };
+
+    match cmd_str {
         "build-bootloader" => elf_wrap::run_build_bootloader(rest),
         "wrap-esp-image-elf" => elf_wrap::run(rest),
         "--help" | "-h" => {
             if let Some(extra) = rest.first() {
-                return Err(format!("Unexpected argument '{extra}' after '{cmd}'"));
+                return Err(format!(
+                    "Unexpected argument '{}' after '{cmd_str}'",
+                    extra.to_string_lossy()
+                ));
             }
             println!("{USAGE}");
             Ok(())
@@ -65,7 +85,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
 
 #[cfg(all(test, not(target_arch = "xtensa")))]
 mod tests {
+    use std::ffi::OsString;
+
     use super::{run, USAGE};
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
 
     #[test]
     fn empty_args_fails_closed() {
@@ -84,49 +110,61 @@ mod tests {
     #[test]
     fn help_subcommands_succeed() {
         for flag in ["--help", "-h", "help"] {
-            assert!(run(&[flag.to_string()]).is_ok(), "flag {flag}");
+            assert!(run(&os_args(&[flag])).is_ok(), "flag {flag}");
         }
     }
 
     #[test]
     fn help_dispatches_to_known_subcommands() {
         for sub in ["build-bootloader", "wrap-esp-image-elf", "help"] {
-            assert!(
-                run(&["help".to_string(), sub.to_string()]).is_ok(),
-                "help {sub}"
-            );
+            assert!(run(&os_args(&["help", sub])).is_ok(), "help {sub}");
         }
     }
 
     #[test]
     fn help_flags_reject_trailing_args() {
-        let err_long = run(&["--help".to_string(), "--bogus".to_string()])
+        let err_long = run(&os_args(&["--help", "--bogus"]))
             .expect_err("--help with trailing arg must fail");
         assert!(err_long.contains("--bogus"), "{err_long}");
 
-        let err_short = run(&["-h".to_string(), "build-bootloader".to_string()])
+        let err_short = run(&os_args(&["-h", "build-bootloader"]))
             .expect_err("-h with trailing arg must fail");
         assert!(err_short.contains("build-bootloader"), "{err_short}");
     }
 
     #[test]
     fn help_subcommand_rejects_unknown_target_and_extra_args() {
-        let err_unknown = run(&["help".to_string(), "bogus-cmd".to_string()])
+        let err_unknown = run(&os_args(&["help", "bogus-cmd"]))
             .expect_err("help for unknown subcommand must fail");
         assert!(err_unknown.contains("bogus-cmd"), "{err_unknown}");
 
-        let err_extra = run(&[
-            "help".to_string(),
-            "build-bootloader".to_string(),
-            "--bogus".to_string(),
-        ])
-        .expect_err("help with extra trailing arg must fail");
+        let err_extra = run(&os_args(&["help", "build-bootloader", "--bogus"]))
+            .expect_err("help with extra trailing arg must fail");
         assert!(err_extra.contains("--bogus"), "{err_extra}");
     }
 
     #[test]
     fn unknown_subcommand_fails() {
-        let err = run(&["bogus-cmd".to_string()]).expect_err("unknown subcommand must fail");
+        let err = run(&os_args(&["bogus-cmd"])).expect_err("unknown subcommand must fail");
         assert!(err.contains("bogus-cmd"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_subcommand_and_help_args_fail_cleanly() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad = OsString::from_vec(vec![b'b', b'a', b'd', 0xFF]);
+        let err_cmd =
+            run(std::slice::from_ref(&bad)).expect_err("non-UTF-8 subcommand must fail");
+        assert!(err_cmd.contains("non-UTF-8"), "{err_cmd}");
+
+        let err_help = run(&[OsString::from("help"), bad.clone()])
+            .expect_err("help with non-UTF-8 subcommand must fail");
+        assert!(err_help.contains("non-UTF-8"), "{err_help}");
+
+        let err_trailing = run(&[OsString::from("--help"), bad])
+            .expect_err("--help with non-UTF-8 trailing arg must fail");
+        assert!(err_trailing.contains("Unexpected argument"), "{err_trailing}");
     }
 }

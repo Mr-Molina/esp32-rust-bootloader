@@ -35,6 +35,7 @@
 //! | `0xB007_8n04` | [`BOOT_FAIL_VERIFY`]             | Candidate `n` failed image verification  |
 //! | `0xB007_8n05` | [`BOOT_FAIL_LOAD_MAP`]           | Candidate `n` failed RAM load / MMU map  |
 //! | `0xB007_8006` | [`BOOT_FAIL_NO_BOOTABLE_IMAGE`]  | Every candidate failed                   |
+//! | `0xB007_8007` | [`BOOT_FAIL_PANIC`]              | Bootloader panic handler invoked         |
 //!
 //! `n` is the candidate's position in [`crate::otadata::OtaSelection::candidates`] placed in
 //! bits `12:8` (see [`candidate_breadcrumb`]). Per-candidate codes are
@@ -54,6 +55,7 @@ use crate::gpio16::GpioMmio;
 use crate::gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 use crate::image_verify::verify_app_image;
 use crate::mmu_jump::load_ram_and_map_mmu;
+use crate::mmu_jump::BootJumpError;
 use crate::mmu_jump::CacheMaskControl;
 use crate::mmu_jump::RamSink;
 #[cfg(target_arch = "xtensa")]
@@ -64,7 +66,6 @@ use crate::otadata::OtaSelectError;
 use crate::partitions::parse_partition_table;
 use crate::partitions::PartitionError;
 use crate::rom_boundary::CacheControl;
-use crate::rom_boundary::FlashError;
 use crate::rom_boundary::FlashIo;
 #[cfg(target_arch = "xtensa")]
 use crate::rom_boundary::{RomCache, RomFlash};
@@ -73,9 +74,9 @@ use crate::wdt::record_boot_stage;
 use crate::wdt::rtc_wdt_feed;
 use crate::wdt::trigger_sw_reset;
 use crate::wdt::WdtMmio;
+use crate::wdt::WdtReg;
 #[cfg(target_arch = "xtensa")]
-use crate::wdt::XtensaWdtMmio;
-use crate::wdt::BOOT_BREADCRUMB_REG;
+use crate::wdt::{configure_brownout_and_isolation, hold_app_cpu_in_reset, XtensaWdtMmio};
 
 /// Breadcrumb recorded in `BOOT_BREADCRUMB_REG` (`RTC_CNTL_STORE0`) after early hardware setup.
 pub const BOOT_STAGE_EARLY_HW: u32 = 0xB007_0001;
@@ -131,6 +132,9 @@ pub const BOOT_FAIL_LOAD_MAP: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILUR
 /// Failure: every boot candidate failed verification or loading.
 pub const BOOT_FAIL_NO_BOOTABLE_IMAGE: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x06;
 
+/// Failure: bootloader panic handler was invoked before reset.
+pub const BOOT_FAIL_PANIC: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x07;
+
 /// Returns `code` with the candidate `index` placed in bits `12:8`.
 ///
 /// Indices above `31` (never produced: at most
@@ -148,10 +152,10 @@ pub const fn candidate_breadcrumb(code: u32, index: usize) -> u32 {
 
 /// Records [`BOOT_STAGE_JUMP_ENTRY`], preserving the
 /// [`BOOT_FLAG_OTADATA_WRITE_ERROR`] flag from the breadcrumb currently in
-/// [`BOOT_BREADCRUMB_REG`] only when the register holds a valid non-failure
-/// breadcrumb tagged with [`BOOT_BREADCRUMB_TAG`].
+/// [`crate::wdt::BOOT_BREADCRUMB_REG`] only when the register holds a valid
+/// non-failure breadcrumb tagged with [`BOOT_BREADCRUMB_TAG`].
 pub fn record_jump_entry_breadcrumb<W: WdtMmio>(wdt: &mut W) {
-    let prev = wdt.read_u32(BOOT_BREADCRUMB_REG);
+    let prev = wdt.read_u32(WdtReg::RtcCntlStore0);
     let flags =
         if (prev & 0xFFFF_0000) == BOOT_BREADCRUMB_TAG && (prev & BOOT_BREADCRUMB_FAILURE) == 0 {
             prev & BOOT_FLAG_OTADATA_WRITE_ERROR
@@ -200,6 +204,9 @@ pub enum BootError {
     OtaSelect(OtaSelectError),
     /// No candidate partition passed image verification and MMU mapping.
     NoBootableImage,
+    /// Flash contents changed between verification and RAM load (TOCTOU
+    /// integrity fault); requires immediate reset instead of in-place fallback.
+    IntegrityFault,
     /// Early clock or flash attach hardware initialization failed.
     HardwareInit,
 }
@@ -274,10 +281,7 @@ where
         Err(err) => {
             // A write/erase error here means a rollback transition failed and
             // left no candidate; read errors are not write failures.
-            let flags = if matches!(
-                err,
-                OtaSelectError::Flash(FlashError::EraseFailed | FlashError::WriteFailed)
-            ) {
+            let flags = if matches!(err, OtaSelectError::WriteFailed(_)) {
                 BOOT_FLAG_OTADATA_WRITE_ERROR
             } else {
                 0
@@ -303,15 +307,20 @@ where
         let failure = match verify_app_image(flash, cand.span.offset, cand.span.size) {
             Ok(verified) => match load_ram_and_map_mmu(flash, cache, ram, dport, &verified) {
                 Ok(()) => {
-                    if let Some(commit) = sel.pending_verify {
-                        if commit.matches_candidate(cand)
-                            && commit_pending_verify(flash, &commit).is_err()
-                        {
+                    if let Some(commit) = sel.pending_verify_for(cand) {
+                        if commit_pending_verify(flash, &commit).is_err() {
                             flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
                         }
                     }
                     record_boot_stage(wdt, BOOT_STAGE_IMAGE_LOADED | flags);
                     return Ok(verified.entry_addr());
+                }
+                Err(BootJumpError::IntegrityMismatch) => {
+                    // TOCTOU flash tampering detected after RAM scrubbing:
+                    // fail immediately so the caller resets instead of falling
+                    // through in-place.
+                    record_boot_stage(wdt, candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, index) | flags);
+                    return Err(BootError::IntegrityFault);
                 }
                 Err(_) => BOOT_FAIL_LOAD_MAP,
             },
@@ -365,14 +374,17 @@ pub fn run_xtensa_boot() -> ! {
     // Init ordering (C1S1-INIT-07), do not reorder without hardware testing:
     // 1. GPIO16 (PSRAM CS#) is parked high first, before anything can touch
     //    the SPI bus; self-guarded by eFuse package version.
-    // 2. BBPLL: CPU 240 MHz / APB 80 MHz. This must precede the UART0
+    // 2. APP CPU (Core 1) is held in reset and clock-gated, and brownout
+    //    reset + Wi-Fi/RF isolation are asserted BEFORE the 240 MHz BBPLL
+    //    ramp, any DPORT read, or 40 MHz SPI flash attach.
+    // 3. BBPLL: CPU 240 MHz / APB 80 MHz. This must precede the UART0
     //    divider update in `prepare_boot_image` (`configure_ticks_apb(.., 80)`
     //    computes the 115200 baud divider for an 80 MHz APB; programming it
     //    while APB still ran from the 40 MHz XTAL would halve the baud rate).
-    // 3. Flash attach (40 MHz DIO) runs after the PLL switch because the SPI
+    // 4. Flash attach (40 MHz DIO) runs after the PLL switch because the SPI
     //    clock divider is derived from the 80 MHz APB. It re-asserts GPIO16
     //    before touching SPI1.
-    // 4. Watchdogs are (re)armed inside `prepare_boot_image`, after the PLL
+    // 5. Watchdogs are (re)armed inside `prepare_boot_image`, after the PLL
     //    switch: the RTC WDT runs from the RTC slow clock (unaffected by the
     //    PLL), and arming it after the PLL/flash-attach delays keeps the full
     //    timeout budget for partition/otadata/image work. It is fed again
@@ -380,12 +392,37 @@ pub fn run_xtensa_boot() -> ! {
     init_gpio16_xtensa();
 
     let mut gpio = XtensaGpioMmio;
-    let mut wdt = XtensaWdtMmio;
+    let (mut wdt, wdt_ok) = match XtensaWdtMmio::take() {
+        Some(wdt) => (wdt, true),
+        None => (
+            // JUSTIFICATION: Fault-reset path requires a WDT MMIO handle to
+            // record `BOOT_FAIL_HW_INIT` and trigger reset if the singleton
+            // was already claimed.
+            // SAFETY: Single-core PRO CPU with interrupts masked; when
+            // `wdt_ok == false`, execution immediately diverges into
+            // `fatal_reset_xtensa`.
+            unsafe { XtensaWdtMmio::steal() },
+            false,
+        ),
+    };
+    if wdt_ok {
+        hold_app_cpu_in_reset(&mut wdt);
+        configure_brownout_and_isolation(&mut wdt);
+    }
+
     let mut clk = XtensaClockMmio;
-    let (Some(mut flash), Some(mut cache), Some(mut ram), Some(mut dport)) = (
+    // JUSTIFICATION: Loading verified application RAM/RTC segments requires
+    // exclusive ownership of `XtensaRamSink`.
+    // SAFETY: `linkall.x` confines bootloader code, stack, `.data`, and `.bss`
+    // to `0x4007_8000..0x4008_0000` and `0x3FFF_0030..0x3FFF_7FF0`, strictly
+    // disjoint from allowlisted application DRAM0/IRAM0 and RTC load spans,
+    // and `hold_app_cpu_in_reset` holds APP CPU in reset.
+    let ram_opt = unsafe { XtensaRamSink::take() };
+    let (true, Some(mut flash), Some(mut cache), Some(mut ram), Some(mut dport)) = (
+        wdt_ok,
         RomFlash::take(),
         RomCache::take(),
-        XtensaRamSink::take(),
+        ram_opt,
         XtensaDportMask::take(),
     ) else {
         record_boot_stage(&mut wdt, BOOT_FAIL_HW_INIT);
@@ -447,9 +484,7 @@ mod tests {
     use crate::rom_boundary::FLASH_SECTOR_SIZE;
     use crate::rom_boundary::MIN_WRITABLE_FLASH_OFFSET;
     use crate::rom_boundary::MIN_WRITABLE_FLASH_SECTOR;
-    use crate::wdt::BOOT_BREADCRUMB_REG;
-    use crate::wdt::RTC_CNTL_OPTIONS0_REG;
-    use crate::wdt::RTC_CNTL_WDTFEED_REG;
+    use crate::wdt::WdtReg;
     use crate::wdt::RTC_CNTL_WDT_FEED;
 
     const OTADATA_OFFSET: u32 = 0x9000;
@@ -538,23 +573,23 @@ mod tests {
     }
 
     impl WdtMmio for MockWdt {
-        fn read_u32(&self, addr: u32) -> u32 {
-            if addr == BOOT_BREADCRUMB_REG {
+        fn read_u32(&self, reg: WdtReg) -> u32 {
+            if reg == WdtReg::RtcCntlStore0 {
                 self.last_stage
             } else {
                 0
             }
         }
 
-        fn write_u32(&mut self, addr: u32, val: u32) {
+        fn write_u32(&mut self, reg: WdtReg, val: u32) {
             self.writes += 1;
-            if addr == RTC_CNTL_WDTFEED_REG && val == RTC_CNTL_WDT_FEED {
+            if reg == WdtReg::RtcCntlWdtFeed && val == RTC_CNTL_WDT_FEED {
                 self.feeds += 1;
                 if self.saw_otadata_ok() {
                     self.feeds_after_otadata += 1;
                 }
             }
-            if addr == BOOT_BREADCRUMB_REG {
+            if reg == WdtReg::RtcCntlStore0 {
                 self.last_stage = val;
                 if self.stages_len < self.stages.len() {
                     self.stages[self.stages_len] = val;
@@ -977,6 +1012,10 @@ mod tests {
     }
 
     impl<const N: usize> FlashIo for SparseFlash<N> {
+        fn capacity_bytes(&self) -> u32 {
+            self.chip_size
+        }
+
         fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
             validate_rom_read_bounds(offset, buf.len(), self.chip_size)?;
             if let Some((start, end)) = self.fail_reads {
@@ -1528,7 +1567,7 @@ mod tests {
         let mut m = Mocks::new();
         assert!(matches!(
             m.boot(&mut flash),
-            Err(BootError::OtaSelect(OtaSelectError::Flash(
+            Err(BootError::OtaSelect(OtaSelectError::WriteFailed(
                 FlashError::EraseFailed
             )))
         ));
@@ -1546,6 +1585,10 @@ mod tests {
     }
 
     impl<const N: usize> FlashIo for FlakyFlash<'_, N> {
+        fn capacity_bytes(&self) -> u32 {
+            self.inner.capacity_bytes()
+        }
+
         fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
             let in_window = offset >= self.fail_at
                 && offset.checked_sub(self.fail_at).is_some_and(|d| d < 0x100);
@@ -1780,16 +1823,16 @@ mod tests {
         }
 
         impl WdtMmio for ResetOrderWdt<'_> {
-            fn read_u32(&self, addr: u32) -> u32 {
-                if addr == RTC_CNTL_OPTIONS0_REG {
+            fn read_u32(&self, reg: WdtReg) -> u32 {
+                if reg == WdtReg::RtcCntlOptions0 {
                     self.options0
                 } else {
                     0
                 }
             }
 
-            fn write_u32(&mut self, addr: u32, val: u32) {
-                if addr == RTC_CNTL_OPTIONS0_REG {
+            fn write_u32(&mut self, reg: WdtReg, val: u32) {
+                if reg == WdtReg::RtcCntlOptions0 {
                     self.options0 = val;
                     if (val & (1 << 31)) != 0 {
                         self.reset_triggered.set(true);
@@ -1898,5 +1941,229 @@ mod tests {
         // Valid aligned write and erase at MIN_WRITABLE_FLASH_OFFSET succeed.
         assert_eq!(flash.write(MIN_WRITABLE_FLASH_OFFSET, &[0x55; 4]), Ok(()));
         assert_eq!(flash.erase_sector(MIN_WRITABLE_FLASH_SECTOR), Ok(()));
+    }
+
+    #[test]
+    fn integrity_mismatch_aborts_boot_instead_of_in_place_fallback() {
+        // Flash returns intact bytes during verify_app_image, then mutates one
+        // payload byte on the subsequent load_ram_and_map_mmu read (TOCTOU).
+        struct TamperOnSecondReadFlash<'a, const N: usize> {
+            inner: &'a mut SparseFlash<N>,
+            target_offset: u32,
+            hits: usize,
+        }
+
+        impl<const N: usize> FlashIo for TamperOnSecondReadFlash<'_, N> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                self.inner.read(offset, buf)?;
+                let end = offset.saturating_add(buf.len() as u32);
+                if self.target_offset >= offset && self.target_offset < end {
+                    self.hits += 1;
+                    if self.hits >= 2 {
+                        let idx = (self.target_offset - offset) as usize;
+                        buf[idx] ^= 0xFF;
+                    }
+                }
+                Ok(())
+            }
+
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+        }
+
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::Valid).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        let (img1, len1) = build_app_image(0x4008_2000, 0xB2);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+
+        // Segment 0 is DROM (32 B at +24+8), Segment 1 is RAM (32 B at +24+8+32+8 = +72).
+        let mut tamper_flash = TamperOnSecondReadFlash {
+            inner: &mut flash,
+            target_offset: OTA0_OFFSET + 72,
+            hits: 0,
+        };
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut tamper_flash), Err(BootError::IntegrityFault));
+        assert_eq!(
+            m.wdt.last_stage,
+            candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, 0)
+        );
+    }
+
+    #[test]
+    fn active_valid_corrupt_guards_pending_verify_and_new_alternate_slots() {
+        fn write_two_ota_and_factory<const N: usize>(flash: &mut SparseFlash<N>) {
+            let mut raw = [0xFFu8; 160];
+            let e_otadata = make_part_entry(
+                PART_TYPE_DATA,
+                PART_SUBTYPE_DATA_OTA,
+                OTADATA_OFFSET,
+                OTADATA_SIZE,
+            );
+            let e_ota0 =
+                make_part_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, OTA0_OFFSET, OTA0_SIZE);
+            let e_ota1 = make_part_entry(
+                PART_TYPE_APP,
+                PART_SUBTYPE_OTA_MIN + 1,
+                OTA1_OFFSET,
+                OTA1_SIZE,
+            );
+            let e_factory = make_part_entry(
+                PART_TYPE_APP,
+                PART_SUBTYPE_FACTORY,
+                FACTORY_OFFSET,
+                FACTORY_SIZE,
+            );
+            raw[0..32].copy_from_slice(&e_otadata);
+            raw[32..64].copy_from_slice(&e_ota0);
+            raw[64..96].copy_from_slice(&e_ota1);
+            raw[96..128].copy_from_slice(&e_factory);
+            let md5 = encode_md5_entry(&raw[..128]);
+            raw[128..160].copy_from_slice(&md5);
+            flash.write_raw(PARTITION_TABLE_OFFSET, &raw);
+        }
+
+        // Case 1: active slot 1 is Valid (corrupt image), alternate slot 0 is
+        // PendingVerify. Boot must skip PendingVerify slot 0 and boot factory.
+        let mut flash = SparseFlash::<8>::new();
+        write_two_ota_and_factory(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::Valid).to_bytes(),
+        );
+        flash.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::PendingVerify).to_bytes(),
+        );
+        let (mut bad1, len1) = build_app_image(0x4008_2000, 0xB2);
+        bad1.bytes[40] ^= 0xFF;
+        let (good0, len0) = build_app_image(0x4008_1000, 0xA1);
+        let (good_factory, len_f) = build_app_image(0x4008_3000, 0xC3);
+        flash.write_raw(OTA1_OFFSET, &bad1.bytes[..len1]);
+        flash.write_raw(OTA0_OFFSET, &good0.bytes[..len0]);
+        flash.write_raw(FACTORY_OFFSET, &good_factory.bytes[..len_f]);
+
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_3000));
+
+        // Case 2: active slot 1 is Valid (corrupt image), alternate slot 0 is
+        // New. Boot falls through to slot 0 and commits New -> PendingVerify.
+        let mut flash2 = SparseFlash::<8>::new();
+        write_two_ota_and_factory(&mut flash2);
+        flash2.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::Valid).to_bytes(),
+        );
+        flash2.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        flash2.write_raw(OTA1_OFFSET, &bad1.bytes[..len1]);
+        flash2.write_raw(OTA0_OFFSET, &good0.bytes[..len0]);
+        flash2.write_raw(FACTORY_OFFSET, &good_factory.bytes[..len_f]);
+
+        let mut m2 = Mocks::new();
+        assert_eq!(m2.boot(&mut flash2), Ok(0x4008_1000));
+        assert_eq!(
+            read_otadata_entry(&mut flash2, OTADATA_OFFSET + 0x1000).state(),
+            OtaImgState::PendingVerify
+        );
+    }
+
+    #[test]
+    fn otadata_non_erase_write_error_sets_flag_while_read_oob_does_not() {
+        struct OobOnEraseFlash<'a, const N: usize> {
+            inner: &'a mut SparseFlash<N>,
+        }
+        impl<const N: usize> FlashIo for OobOnEraseFlash<'_, N> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                self.inner.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn erase_sector(&mut self, _sector: u32) -> Result<(), FlashError> {
+                Err(FlashError::OutOfBounds)
+            }
+        }
+
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::PendingVerify).to_bytes(),
+        );
+        flash.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::PendingVerify).to_bytes(),
+        );
+        let mut oob_flash = OobOnEraseFlash { inner: &mut flash };
+        let mut m = Mocks::new();
+        assert_eq!(
+            m.boot(&mut oob_flash),
+            Err(BootError::OtaSelect(OtaSelectError::WriteFailed(
+                FlashError::OutOfBounds
+            )))
+        );
+        assert_eq!(
+            m.wdt.last_stage,
+            BOOT_FAIL_OTADATA | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+    }
+
+    #[test]
+    fn run_xtensa_boot_holds_app_cpu_and_brownout_before_pll_and_flash() {
+        assert_eq!(
+            BOOT_FAIL_PANIC & 0xFFFF_0000,
+            BOOT_BREADCRUMB_TAG,
+            "BOOT_FAIL_PANIC must carry BOOT_BREADCRUMB_TAG"
+        );
+        assert_ne!(BOOT_FAIL_PANIC & BOOT_BREADCRUMB_FAILURE, 0);
+        assert_ne!(BOOT_FAIL_PANIC, BOOT_FAIL_NO_BOOTABLE_IMAGE);
+
+        let prod_src = include_str!("boot.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("boot.rs production source");
+        let xtensa_boot = prod_src
+            .split("pub fn run_xtensa_boot() -> !")
+            .nth(1)
+            .expect("run_xtensa_boot must exist");
+        let app_reset_pos = xtensa_boot
+            .find("hold_app_cpu_in_reset(&mut wdt)")
+            .expect("hold_app_cpu_in_reset must run in run_xtensa_boot");
+        let brownout_pos = xtensa_boot
+            .find("configure_brownout_and_isolation(&mut wdt)")
+            .expect("configure_brownout_and_isolation must run in run_xtensa_boot");
+        let rom_flash_pos = xtensa_boot
+            .find("RomFlash::take()")
+            .expect("RomFlash::take must exist");
+        let bbpll_pos = xtensa_boot
+            .find("configure_bbpll_240m_apb_80m()")
+            .expect("configure_bbpll_240m_apb_80m must exist");
+        let attach_pos = xtensa_boot
+            .find("attach_flash_4mb_dio()")
+            .expect("attach_flash_4mb_dio must exist");
+        assert!(app_reset_pos < rom_flash_pos);
+        assert!(brownout_pos < bbpll_pos);
+        assert!(bbpll_pos < attach_pos);
     }
 }

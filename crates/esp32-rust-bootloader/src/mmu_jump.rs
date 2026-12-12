@@ -26,6 +26,7 @@ use crate::image_verify::SOC_IROM_HIGH;
 use crate::image_verify::SOC_IROM_LOW;
 use crate::rom_boundary::AlignedBounce64;
 use crate::rom_boundary::CacheControl;
+use crate::rom_boundary::CpuId;
 use crate::rom_boundary::FlashError;
 use crate::rom_boundary::FlashIo;
 
@@ -135,6 +136,23 @@ impl From<FlashError> for BootJumpError {
     }
 }
 
+/// Returns `true` if half-open byte intervals `[a_start, a_start + a_len)` and
+/// `[b_start, b_start + b_len)` overlap, failing closed (`true`) on address
+/// arithmetic overflow.
+#[inline]
+#[must_use]
+pub const fn spans_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: usize) -> bool {
+    if a_len == 0 || b_len == 0 {
+        return false;
+    }
+    let Some(a_end) = a_start.checked_add(a_len) else {
+        return true;
+    };
+    let Some(b_end) = b_start.checked_add(b_len) else {
+        return true;
+    };
+    a_start < b_end && b_start < a_end
+}
 /// Validates a destination RAM write span against 4-byte alignment,
 /// non-null/non-wrap arithmetic, and the ESP32 application SRAM allowlist
 /// (application DRAM0/IRAM0, or one RTC fast/slow memory window).
@@ -279,9 +297,9 @@ fn verify_image_entry_for_load(image: &VerifiedImage) -> Result<(), BootJumpErro
 /// Resets both PRO and APP Flash MMU tables to invalid entries, bracketing
 /// the APP MMU reset with `DPORT_APP_CACHE_MMU_IA_CLR`.
 fn reset_mmu_tables<C: CacheControl, D: CacheMaskControl>(cache: &mut C, dport: &mut D) {
-    cache.mmu_init(0);
+    cache.mmu_init(CpuId::Pro);
     dport.set_app_mmu_ia_clr(true);
-    cache.mmu_init(1);
+    cache.mmu_init(CpuId::App);
     dport.set_app_mmu_ia_clr(false);
 }
 
@@ -329,57 +347,115 @@ fn prevalidate_and_plan_mmu<R: RamSink>(
     Ok((mmu_plans, plan_count))
 }
 
-/// Copies RAM and (on non-deep-sleep boots) RTC segments from flash into RAM
-/// and checks the streamed [`LoadableDigest`] against `image`.
+/// 16,384 * 64 B = 1 MiB, strictly above all valid ESP32 SRAM/RTC spans.
+const MAX_RAM_LOAD_CHUNKS: usize = 16_384;
+
+/// Best-effort zero-scrub of every RAM/RTC span written before a failed load
+/// or MMU programming step so unverified or partial bytes never remain resident
+/// across candidate fallthrough.
+fn scrub_written_spans<R: RamSink>(ram: &mut R, spans: &[(u32, u32)], count: usize) {
+    let zeros = AlignedBounce64::new();
+    for &(start, len) in spans.iter().take(count) {
+        let mut remaining = len;
+        let mut curr = start;
+        for _ in 0..MAX_RAM_LOAD_CHUNKS {
+            if remaining == 0 {
+                break;
+            }
+            let chunk_len = core::cmp::min(remaining as usize, zeros.bytes.len());
+            let _ = ram.write_ram(curr, &zeros.bytes[..chunk_len]);
+            remaining -= chunk_len as u32;
+            if remaining > 0 {
+                let Some(next) = curr.checked_add(chunk_len as u32) else {
+                    break;
+                };
+                curr = next;
+            }
+        }
+    }
+}
+
+/// Copies RAM and (on non-deep-sleep boots) RTC segments from flash into RAM,
+/// records every written span in `written_spans[..*written_count]`, and checks
+/// the streamed [`LoadableDigest`] against `image`.
+///
+/// On any error after a write occurs, scrubs all recorded spans to zero before
+/// returning `Err`.
 fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
     flash: &mut F,
     ram: &mut R,
     image: &VerifiedImage,
     preserve_rtc: bool,
+    written_spans: &mut [(u32, u32); MAX_SEGMENTS],
+    written_count: &mut usize,
 ) -> Result<(), BootJumpError> {
-    // 16,384 * 64 B = 1 MiB, strictly above all valid ESP32 SRAM/RTC spans.
-    const MAX_RAM_LOAD_CHUNKS: usize = 16_384;
+    *written_count = 0;
 
     let mut bounce = AlignedBounce64::new();
     let mut loaded_digest = LoadableDigest::new();
-    for seg in image.segments().iter().flatten() {
-        let write = match seg.kind() {
-            SegmentKind::RamLoad => true,
-            SegmentKind::RtcLoad => !preserve_rtc,
-            SegmentKind::DromMap | SegmentKind::IromMap | SegmentKind::RtcSkip => continue,
-        };
-        loaded_digest.begin_segment(seg.load_addr(), seg.data_len());
-        let mut remaining = seg.data_len();
-        let mut curr_flash = seg.flash_offset();
-        let mut curr_dst = seg.load_addr();
-        for _ in 0..MAX_RAM_LOAD_CHUNKS {
-            if remaining == 0 {
-                break;
+    let res: Result<(), BootJumpError> = (|| {
+        for seg in image.segments().iter().flatten() {
+            let write = match seg.kind() {
+                SegmentKind::RamLoad => true,
+                SegmentKind::RtcLoad => !preserve_rtc,
+                SegmentKind::DromMap | SegmentKind::IromMap | SegmentKind::RtcSkip => continue,
+            };
+            loaded_digest.begin_segment(seg.load_addr(), seg.data_len());
+            let mut remaining = seg.data_len();
+            let mut curr_flash = seg.flash_offset();
+            let mut curr_dst = seg.load_addr();
+            let span_slot = if write && remaining > 0 {
+                if *written_count >= written_spans.len() {
+                    return Err(BootJumpError::InvalidRamWrite);
+                }
+                let slot = *written_count;
+                written_spans[slot] = (seg.load_addr(), 0);
+                *written_count += 1;
+                Some(slot)
+            } else {
+                None
+            };
+            for _ in 0..MAX_RAM_LOAD_CHUNKS {
+                if remaining == 0 {
+                    break;
+                }
+                let chunk_len = core::cmp::min(remaining as usize, bounce.bytes.len());
+                flash.read(curr_flash, &mut bounce.bytes[..chunk_len])?;
+                // Hash exactly the buffer that is (or would be) written.
+                loaded_digest.update(&bounce.bytes[..chunk_len]);
+                if write {
+                    ram.write_ram(curr_dst, &bounce.bytes[..chunk_len])?;
+                    if let Some(slot) = span_slot {
+                        written_spans[slot].1 = written_spans[slot]
+                            .1
+                            .checked_add(chunk_len as u32)
+                            .ok_or(BootJumpError::InvalidRamWrite)?;
+                    }
+                }
+                remaining -= chunk_len as u32;
+                if remaining > 0 {
+                    curr_flash = curr_flash
+                        .checked_add(chunk_len as u32)
+                        .ok_or(BootJumpError::InvalidRamWrite)?;
+                    curr_dst = curr_dst
+                        .checked_add(chunk_len as u32)
+                        .ok_or(BootJumpError::InvalidRamWrite)?;
+                }
             }
-            let chunk_len = core::cmp::min(remaining as usize, bounce.bytes.len());
-            flash.read(curr_flash, &mut bounce.bytes[..chunk_len])?;
-            // Hash exactly the buffer that is (or would be) written.
-            loaded_digest.update(&bounce.bytes[..chunk_len]);
-            if write {
-                ram.write_ram(curr_dst, &bounce.bytes[..chunk_len])?;
-            }
-            remaining -= chunk_len as u32;
-            if remaining > 0 {
-                curr_flash = curr_flash
-                    .checked_add(chunk_len as u32)
-                    .ok_or(BootJumpError::InvalidRamWrite)?;
-                curr_dst = curr_dst
-                    .checked_add(chunk_len as u32)
-                    .ok_or(BootJumpError::InvalidRamWrite)?;
+            if remaining != 0 {
+                return Err(BootJumpError::InvalidRamWrite);
             }
         }
-        if remaining != 0 {
-            return Err(BootJumpError::InvalidRamWrite);
-        }
-    }
 
-    if loaded_digest.finalize() != *image.loadable_digest() {
-        return Err(BootJumpError::IntegrityMismatch);
+        if loaded_digest.finalize() != *image.loadable_digest() {
+            return Err(BootJumpError::IntegrityMismatch);
+        }
+        Ok(())
+    })();
+
+    if let Err(err) = res {
+        scrub_written_spans(ram, written_spans, *written_count);
+        return Err(err);
     }
     Ok(())
 }
@@ -407,9 +483,17 @@ fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
             break;
         }
         if let Some(plan) = *slot {
-            if !cache.mmu_map_pages(0, plan.vaddr_aligned, plan.paddr_aligned, plan.page_count)
-                || !cache.mmu_map_pages(1, plan.vaddr_aligned, plan.paddr_aligned, plan.page_count)
-            {
+            if !cache.mmu_map_pages(
+                CpuId::Pro,
+                plan.vaddr_aligned,
+                plan.paddr_aligned,
+                plan.page_count,
+            ) || !cache.mmu_map_pages(
+                CpuId::App,
+                plan.vaddr_aligned,
+                plan.paddr_aligned,
+                plan.page_count,
+            ) {
                 reset_mmu_tables(cache, dport);
                 return Err(BootJumpError::MmuMapFailed);
             }
@@ -425,9 +509,10 @@ fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
 /// Pre-validates entry bounds, chip revision, RAM write spans, and all MMU
 /// plans before mutating cache, RAM, or MMU state. Disables flash cache prior
 /// to SPI flash reads and flushes APP CPU cache after MMU programming.
-/// If any MMU mapping fails, resets both PRO and APP MMU tables before
-/// returning [`BootJumpError::MmuMapFailed`] so no partial or asymmetric
-/// mappings remain programmed.
+/// On any failure after the first RAM/RTC write (flash error, digest mismatch,
+/// or MMU mapping failure), all written RAM/RTC spans are zero-scrubbed before
+/// returning `Err`; if any MMU mapping fails, both PRO and APP MMU tables are
+/// also reset to invalid entries.
 ///
 /// RTC segments ([`SegmentKind::RtcLoad`]) are written unless
 /// [`RamSink::preserve_rtc_memory`] reports a deep-sleep wake.
@@ -435,11 +520,12 @@ fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
 /// Every RAM/RTC payload chunk is fed into a [`LoadableDigest`] from the same
 /// buffer that is written to RAM; if the result differs from
 /// [`VerifiedImage::loadable_digest`] (computed during the full-image SHA-256
-/// pass) the load fails with [`BootJumpError::IntegrityMismatch`] before any
-/// MMU programming, so the bytes left in RAM of a booted image are exactly
-/// bytes covered by the verified hash. Flash-mapped IROM/DROM pages are read
-/// live through the cache and remain inherently unprotected against later
-/// flash changes without flash encryption.
+/// pass) the load scrubs all written RAM/RTC bytes and fails with
+/// [`BootJumpError::IntegrityMismatch`] before any MMU programming, so the
+/// bytes left in RAM of a booted image are exactly bytes covered by the
+/// verified hash. Flash-mapped IROM/DROM pages are read live through the cache
+/// and remain inherently unprotected against later flash changes without flash
+/// encryption.
 pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMaskControl>(
     flash: &mut F,
     cache: &mut C,
@@ -451,12 +537,24 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
     let preserve_rtc = ram.preserve_rtc_memory();
 
     cache.disable_and_flush();
-    load_ram_segments_and_verify(flash, ram, image, preserve_rtc)?;
-    program_mmu_plans(cache, dport, &mmu_plans, plan_count)?;
+    let mut written_spans = [(0u32, 0u32); MAX_SEGMENTS];
+    let mut written_count = 0usize;
+    load_ram_segments_and_verify(
+        flash,
+        ram,
+        image,
+        preserve_rtc,
+        &mut written_spans,
+        &mut written_count,
+    )?;
+    if let Err(err) = program_mmu_plans(cache, dport, &mmu_plans, plan_count) {
+        scrub_written_spans(ram, &written_spans, written_count);
+        return Err(err);
+    }
 
-    cache.flush_cache(1);
+    cache.flush_cache(CpuId::App);
     dport.unmask_flash_cache();
-    cache.enable_cache(0);
+    cache.enable_cache(CpuId::Pro);
     cache.flush_uart0();
 
     #[cfg(target_arch = "xtensa")]
@@ -627,8 +725,18 @@ impl XtensaRamSink {
     /// Claims exclusive ownership of the Xtensa RAM sink singleton.
     ///
     /// Returns `None` if the singleton has already been claimed.
+    ///
+    /// # Safety
+    ///
+    /// The caller must guarantee that bootloader code, stack, `.data`/`.bss`,
+    /// and all live Rust references lie strictly outside the ESP32 application
+    /// DRAM0/IRAM0 and RTC fast/slow memory ranges accepted by
+    /// [`validate_ram_write_span`] (enforced by `linkall.x`, which confines the
+    /// bootloader to `0x4007_8000..0x4008_0000` and `0x3FFF_0030..0x3FFF_7FF0`),
+    /// and that APP CPU (Core 1) is held in reset so no concurrent core
+    /// accesses those spans.
     #[must_use]
-    pub fn take() -> Option<Self> {
+    pub unsafe fn take() -> Option<Self> {
         if XTENSA_RAM_SINK_TAKEN
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
@@ -647,12 +755,24 @@ impl RamSink for XtensaRamSink {
         if bytes.is_empty() {
             return Ok(());
         }
+        if spans_overlap(
+            addr as usize,
+            bytes.len(),
+            bytes.as_ptr() as usize,
+            bytes.len(),
+        ) {
+            return Err(BootJumpError::InvalidRamWrite);
+        }
         let aligned_word = (addr as usize) as *mut u32;
         // JUSTIFICATION: Aligned segment payload writes require 32-bit
-        // volatile store sequences on Xtensa SRAM.
+        // volatile store sequences on Xtensa SRAM and RTC memory.
         // SAFETY: `validate_ram_write_span` verified `addr != 0`, 4-byte
         // alignment of both `addr` and `bytes.len()`, no `u32` wrap, and
-        // strict membership in allowlisted application DRAM0/IRAM0.
+        // strict membership in allowlisted application DRAM0, IRAM0, or RTC
+        // fast/slow memory spans; `spans_overlap` verified `[addr, addr + len)`
+        // does not overlap `bytes`; and `unsafe fn XtensaRamSink::take`
+        // established that bootloader code, stack, and live Rust references
+        // lie strictly outside those spans with APP CPU held in reset.
         unsafe {
             write_ram_words_32(aligned_word, bytes);
         }
@@ -749,31 +869,66 @@ impl CacheMaskControl for XtensaDportMask {
     }
 }
 
-/// Hands off control to the application entry point after emitting an Xtensa
-/// `memw` + `isync` instruction synchronization barrier.
+/// Xtensa `PS` handoff value: `PS.WOE = 1` (bit 18), `PS.UM = 1` (bit 5),
+/// `PS.INTLEVEL = 15` (bits `3:0`), with `PS.EXCM = 0`, `PS.CALLINC = 0`, and
+/// `PS.OWB = 0`.
+#[cfg(target_arch = "xtensa")]
+const XTENSA_HANDOFF_PS: u32 = (1 << 18) | (1 << 5) | 0x0F;
+
+/// Hands off control to the application entry point after masking interrupts,
+/// discarding all bootloader register-window frames in `WINDOWSTART`, setting
+/// a clean Windowed ABI `PS`, and emitting `memw; isync; rsync` barriers.
 ///
 /// # Safety
 ///
 /// The entry address must point to a valid Xtensa Windowed ABI entry point
-/// inside a verified executable segment.
-// JUSTIFICATION: Target handoff requires direct machine jump to entry point.
+/// inside a verified executable segment whose RAM/MMU state has been prepared.
+// JUSTIFICATION: Target handoff requires direct machine jump to entry point
+// with architectural interrupt masking and register-window cleanup.
 // SAFETY: Entry address is validated both during image verification and
-// against `is_valid_executable_addr` immediately before transmuting.
+// against `is_valid_executable_addr` immediately before branching.
 #[cfg(target_arch = "xtensa")]
-#[allow(clippy::empty_loop)]
 pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
     if !is_valid_executable_addr(entry_addr) {
-        let mut wdt = crate::wdt::XtensaWdtMmio;
-        crate::wdt::trigger_sw_reset(&mut wdt);
-        loop {}
+        // JUSTIFICATION: Diverging fault reset on invalid entry address.
+        // SAFETY: Single-core PRO CPU with interrupts masked; execution
+        // diverges immediately inside `sw_reset_and_halt`.
+        let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
+        crate::wdt::sw_reset_and_halt(&mut wdt);
     }
-    xtensa_instruction_sync_barrier();
-    // JUSTIFICATION: Target handoff requires transmuting the verified entry
-    // address into a diverging extern "C" function pointer.
+    // JUSTIFICATION: Replacing a windowed `callx4` with a diverging inline
+    // assembly handoff masks interrupts, clears `WINDOWSTART` to
+    // `1 << WINDOWBASE` so no bootloader caller frame can ever spill into
+    // `0x3FFF_5FF0..0x3FFF_7FF0`, clears `PS.EXCM`/`PS.CALLINC` with
+    // `PS.WOE = 1`, zeroes `a0`, synchronizes instruction/data/SR pipelines,
+    // and jumps directly via `jx`.
     // SAFETY: `entry_addr` is verified non-zero and inside executable ESP32
-    // IRAM0/IROM, and caller guarantees valid Xtensa Windowed ABI code there.
-    let entry_fn: extern "C" fn() -> ! = unsafe { core::mem::transmute(entry_addr as usize) };
-    entry_fn()
+    // IRAM0/IROM, caller guarantees valid Xtensa Windowed ABI code there,
+    // operands are pinned to `a8`/`a9` (untouched by the setup instructions),
+    // and `options(noreturn)` guarantees modified architectural registers are
+    // never observed by compiled Rust code in `jump_to_entry`.
+    unsafe {
+        core::arch::asm!(
+            "rsil a0, 15",
+            "movi a0, 0",
+            "wsr.intenable a0",
+            "wsr.ps a9",
+            "rsync",
+            "rsr.windowbase a0",
+            "ssl a0",
+            "movi a0, 1",
+            "sll a0, a0",
+            "wsr.windowstart a0",
+            "movi a0, 0",
+            "memw",
+            "isync",
+            "rsync",
+            "jx a8",
+            in("a8") entry_addr as usize,
+            in("a9") XTENSA_HANDOFF_PS,
+            options(noreturn),
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1013,16 +1168,16 @@ mod tests {
             self.disabled_and_flushed = true;
         }
 
-        fn mmu_init(&mut self, cpu: u32) {
+        fn mmu_init(&mut self, cpu: CpuId) {
             if self.mmu_init_count < self.mmu_inits.len() {
-                self.mmu_inits[self.mmu_init_count] = cpu;
+                self.mmu_inits[self.mmu_init_count] = cpu.as_u32();
                 self.mmu_init_count += 1;
             }
         }
 
-        fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+        fn mmu_map_pages(&mut self, cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
             if self.map_calls < self.mapped_cpus.len() {
-                self.mapped_cpus[self.map_calls] = cpu;
+                self.mapped_cpus[self.map_calls] = cpu.as_u32();
                 self.mapped_vaddr[self.map_calls] = vaddr;
                 self.mapped_paddr[self.map_calls] = paddr;
                 self.mapped_pages[self.map_calls] = page_count;
@@ -1031,15 +1186,15 @@ mod tests {
             true
         }
 
-        fn flush_cache(&mut self, cpu: u32) {
+        fn flush_cache(&mut self, cpu: CpuId) {
             if self.flush_count < self.flushed_cpus.len() {
-                self.flushed_cpus[self.flush_count] = cpu;
+                self.flushed_cpus[self.flush_count] = cpu.as_u32();
                 self.flush_count += 1;
             }
         }
 
-        fn enable_cache(&mut self, cpu: u32) {
-            self.enabled_cpu = Some(cpu);
+        fn enable_cache(&mut self, cpu: CpuId) {
+            self.enabled_cpu = Some(cpu.as_u32());
         }
 
         fn flush_uart0(&mut self) {
@@ -1503,38 +1658,37 @@ mod tests {
             self.disabled_and_flushed = true;
         }
 
-        fn mmu_init(&mut self, cpu: u32) {
+        fn mmu_init(&mut self, cpu: CpuId) {
+            let cpu_u32 = cpu.as_u32();
             if self.mmu_init_count < self.mmu_inits.len() {
-                self.mmu_inits[self.mmu_init_count] = cpu;
+                self.mmu_inits[self.mmu_init_count] = cpu_u32;
                 self.mmu_init_count += 1;
             }
-            if let Some(idx) = usize::try_from(cpu).ok().filter(|&i| i < 2) {
-                self.active_maps[idx] = [None; 8];
-                self.active_map_counts[idx] = 0;
-            }
+            let idx = cpu_u32 as usize;
+            self.active_maps[idx] = [None; 8];
+            self.active_map_counts[idx] = 0;
         }
 
-        fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+        fn mmu_map_pages(&mut self, cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
             let call_idx = self.map_calls;
             self.map_calls += 1;
-            if let Some(idx) = usize::try_from(cpu).ok().filter(|&i| i < 2) {
-                let slot = self.active_map_counts[idx];
-                if slot < self.active_maps[idx].len() {
-                    // Model partial hardware writes even when the failing call
-                    // returns false so tests verify rollback clears both CPUs.
-                    self.active_maps[idx][slot] = Some((vaddr, paddr, page_count));
-                    self.active_map_counts[idx] += 1;
-                }
+            let idx = cpu.as_u32() as usize;
+            let slot = self.active_map_counts[idx];
+            if slot < self.active_maps[idx].len() {
+                // Model partial hardware writes even when the failing call
+                // returns false so tests verify rollback clears both CPUs.
+                self.active_maps[idx][slot] = Some((vaddr, paddr, page_count));
+                self.active_map_counts[idx] += 1;
             }
             call_idx != self.fail_on_call
         }
 
-        fn flush_cache(&mut self, _cpu: u32) {
+        fn flush_cache(&mut self, _cpu: CpuId) {
             self.flush_count += 1;
         }
 
-        fn enable_cache(&mut self, cpu: u32) {
-            self.enabled_cpu = Some(cpu);
+        fn enable_cache(&mut self, cpu: CpuId) {
+            self.enabled_cpu = Some(cpu.as_u32());
         }
 
         fn flush_uart0(&mut self) {
@@ -1696,5 +1850,192 @@ mod tests {
             let bytes = core::slice::from_raw_parts((&word as *const u32).cast::<u8>(), 2);
             let _ = write_partial_word_le((&word as *const u32).cast_mut(), 0, bytes);
         }
+    }
+
+    struct AddressableRamSink {
+        ram_base: u32,
+        ram: [u8; 256],
+        rtc_base: u32,
+        rtc: [u8; 64],
+        preserve_rtc: bool,
+        rtc_write_count: usize,
+    }
+
+    impl AddressableRamSink {
+        fn new(ram_base: u32, rtc_base: u32, preserve_rtc: bool) -> Self {
+            Self {
+                ram_base,
+                ram: [0xCC; 256],
+                rtc_base,
+                rtc: [0xDD; 64],
+                preserve_rtc,
+                rtc_write_count: 0,
+            }
+        }
+    }
+
+    impl RamSink for AddressableRamSink {
+        fn write_ram(&mut self, addr: u32, bytes: &[u8]) -> Result<(), BootJumpError> {
+            validate_ram_write_span(addr, bytes.len())?;
+            if addr >= self.ram_base {
+                let off = (addr - self.ram_base) as usize;
+                if off + bytes.len() <= self.ram.len() {
+                    self.ram[off..off + bytes.len()].copy_from_slice(bytes);
+                    return Ok(());
+                }
+            }
+            if addr >= self.rtc_base {
+                let off = (addr - self.rtc_base) as usize;
+                if off + bytes.len() <= self.rtc.len() {
+                    self.rtc[off..off + bytes.len()].copy_from_slice(bytes);
+                    self.rtc_write_count += 1;
+                    return Ok(());
+                }
+            }
+            Err(BootJumpError::InvalidRamWrite)
+        }
+
+        fn preserve_rtc_memory(&self) -> bool {
+            self.preserve_rtc
+        }
+    }
+
+    #[test]
+    fn test_load_ram_scrubs_ram_and_rtc_on_integrity_mismatch_flash_err_and_mmu_fail() {
+        const IRAM_ADDR: u32 = 0x4008_0000;
+        const RTC_ADDR: u32 = SOC_RTC_SLOW_LOW;
+
+        // 1. IntegrityMismatch scrubs both RAM and RTC spans written before mismatch.
+        let (mut flash, verified) =
+            verified_flash_image(&[(IRAM_ADDR, &[0xA5u8; 64]), (RTC_ADDR, &[0x5Au8; 32])]);
+        // Tamper one byte in the first RAM segment after verification.
+        let ram_off = verified.segments()[0].expect("ram seg").flash_offset();
+        flash.write_raw(ram_off, &[0xFF]).expect("tamper");
+        let mut cache = RecordingCache::default();
+        let mut ram = AddressableRamSink::new(IRAM_ADDR, RTC_ADDR, false);
+        let mut dport = TestCacheMask::new();
+        let err = load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &verified)
+            .expect_err("tampered payload must fail");
+        assert_eq!(err, BootJumpError::IntegrityMismatch);
+        assert!(
+            ram.ram[..64].iter().all(|&b| b == 0),
+            "RAM must be scrubbed"
+        );
+        assert!(
+            ram.rtc[..32].iter().all(|&b| b == 0),
+            "RTC must be scrubbed"
+        );
+        assert_eq!(ram.ram[64], 0xCC, "unwritten RAM canary untouched");
+        assert_eq!(ram.rtc[32], 0xDD, "unwritten RTC canary untouched");
+
+        // 2. Deep-sleep wake (preserve_rtc = true) never writes or scrubs RTC on failure.
+        let mut cache_ds = RecordingCache::default();
+        let mut ram_ds = AddressableRamSink::new(IRAM_ADDR, RTC_ADDR, true);
+        let mut dport_ds = TestCacheMask::new();
+        let err_ds = load_ram_and_map_mmu(
+            &mut flash,
+            &mut cache_ds,
+            &mut ram_ds,
+            &mut dport_ds,
+            &verified,
+        )
+        .expect_err("tampered payload must fail on deep sleep too");
+        assert_eq!(err_ds, BootJumpError::IntegrityMismatch);
+        assert!(ram_ds.ram[..64].iter().all(|&b| b == 0));
+        assert_eq!(ram_ds.rtc_write_count, 0);
+        assert!(ram_ds.rtc[..32].iter().all(|&b| b == 0xDD));
+
+        // 3. Mid-load FlashError::ReadFailed scrubs already-written RAM bytes.
+        struct MidFailFlash {
+            inner: MockFlash<2>,
+            reads_left: usize,
+        }
+        impl FlashIo for MidFailFlash {
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                if self.reads_left == 0 {
+                    return Err(FlashError::ReadFailed);
+                }
+                self.reads_left -= 1;
+                self.inner.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+        }
+        let (clean_flash, verified_two_chunks) =
+            verified_flash_image(&[(IRAM_ADDR, &[0x77u8; 128])]);
+        let mut mid_flash = MidFailFlash {
+            inner: clean_flash,
+            reads_left: 1,
+        };
+        let mut cache_mid = RecordingCache::default();
+        let mut ram_mid = AddressableRamSink::new(IRAM_ADDR, RTC_ADDR, false);
+        let mut dport_mid = TestCacheMask::new();
+        let err_mid = load_ram_and_map_mmu(
+            &mut mid_flash,
+            &mut cache_mid,
+            &mut ram_mid,
+            &mut dport_mid,
+            &verified_two_chunks,
+        )
+        .expect_err("mid-load read error");
+        assert_eq!(err_mid, BootJumpError::Flash(FlashError::ReadFailed));
+        assert!(ram_mid.ram[..64].iter().all(|&b| b == 0));
+        assert_eq!(ram_mid.ram[64], 0xCC);
+
+        // 4. MMU mapping failure scrubs previously loaded RAM bytes.
+        let (mut mmu_flash, verified_mmu) =
+            verified_flash_image(&[(IRAM_ADDR, &[0x33u8; 64]), (0x3F40_0068, &[0x44u8; 16])]);
+        let mut failing_cache = FailingMmuCache::failing_at(0);
+        let mut ram_mmu = AddressableRamSink::new(IRAM_ADDR, RTC_ADDR, false);
+        let mut dport_mmu = TestCacheMask::new();
+        let err_mmu = load_ram_and_map_mmu(
+            &mut mmu_flash,
+            &mut failing_cache,
+            &mut ram_mmu,
+            &mut dport_mmu,
+            &verified_mmu,
+        )
+        .expect_err("mmu map failure");
+        assert_eq!(err_mmu, BootJumpError::MmuMapFailed);
+        assert!(ram_mmu.ram[..64].iter().all(|&b| b == 0));
+        assert_eq!(ram_mmu.ram[64], 0xCC);
+    }
+
+    #[test]
+    fn test_spans_overlap_detects_overlap_disjoint_and_overflow() {
+        assert!(!spans_overlap(0x1000, 0, 0x1000, 16));
+        assert!(!spans_overlap(0x1000, 16, 0x1010, 16));
+        assert!(!spans_overlap(0x1010, 16, 0x1000, 16));
+        assert!(spans_overlap(0x1000, 16, 0x100F, 4));
+        assert!(spans_overlap(0x1004, 8, 0x1000, 16));
+        assert!(spans_overlap(usize::MAX - 4, 8, 0x1000, 4));
+        assert!(spans_overlap(0x1000, 4, usize::MAX - 4, 8));
+    }
+
+    #[test]
+    fn test_jump_to_entry_uses_clean_asm_handoff_without_windowed_call() {
+        let prod_src = include_str!("mmu_jump.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("mmu_jump.rs must have production source");
+        let jump_fn = prod_src
+            .split("pub unsafe fn jump_to_entry(entry_addr: u32) -> !")
+            .nth(1)
+            .expect("jump_to_entry must exist");
+        assert!(jump_fn.contains("rsil a0, 15"));
+        assert!(jump_fn.contains("wsr.intenable a0"));
+        assert!(jump_fn.contains("wsr.ps a9"));
+        assert!(jump_fn.contains("wsr.windowstart a0"));
+        assert!(jump_fn.contains("movi a0, 0"));
+        assert!(jump_fn.contains("memw"));
+        assert!(jump_fn.contains("isync"));
+        assert!(jump_fn.contains("rsync"));
+        assert!(jump_fn.contains("jx a8"));
+        assert!(!jump_fn.contains("core::mem::transmute"));
+        assert!(!prod_src.contains("#[allow("));
     }
 }

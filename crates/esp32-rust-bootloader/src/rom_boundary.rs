@@ -1,8 +1,8 @@
 //! Mask ROM flash and cache boundary abstraction.
 //!
 //! Provides hardware-independent interfaces ([`FlashIo`], [`CacheControl`])
-//! along with `#![no_std]` [`MockFlash`] for unit/Miri testing and
-//! Xtensa Mask ROM implementations ([`RomFlash`], [`RomCache`]).
+//! along with `#![no_std]` test doubles (`MockFlash`, `MockCache`, gated under
+//! `#[cfg(test)]`) and Xtensa Mask ROM implementations (`RomFlash`, `RomCache`).
 
 // JUSTIFICATION: Hardware Mask ROM bindings for ESP32 Xtensa target require
 // unsafe FFI.
@@ -101,6 +101,14 @@ impl Default for AlignedBounce64 {
 
 /// SPI flash read/write/erase contract.
 pub trait FlashIo {
+    /// Returns the physical SPI flash capacity in bytes.
+    ///
+    /// Defaults to [`crate::partitions::FLASH_SIZE_BYTES`] (4 MiB) for minimal
+    /// test doubles that do not model a custom flash chip size.
+    fn capacity_bytes(&self) -> u32 {
+        crate::partitions::FLASH_SIZE_BYTES
+    }
+
     /// Reads bytes from `offset` into `buf`.
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError>;
 
@@ -335,17 +343,17 @@ pub trait CacheControl {
     /// Disables and flushes cache across PRO and APP CPUs.
     fn disable_and_flush(&mut self);
 
-    /// Initializes the Flash MMU table for the specified CPU (`0` or `1`).
-    fn mmu_init(&mut self, cpu: u32);
+    /// Initializes the Flash MMU table for the specified CPU.
+    fn mmu_init(&mut self, cpu: CpuId);
 
     /// Maps virtual address to physical flash pages in 64 KiB increments.
-    fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool;
+    fn mmu_map_pages(&mut self, cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool;
 
-    /// Flushes cache lines for the specified CPU (`0` or `1`).
-    fn flush_cache(&mut self, cpu: u32);
+    /// Flushes cache lines for the specified CPU.
+    fn flush_cache(&mut self, cpu: CpuId);
 
-    /// Re-enables cache for the specified CPU (`0` or `1`).
-    fn enable_cache(&mut self, cpu: u32);
+    /// Re-enables cache for the specified CPU.
+    fn enable_cache(&mut self, cpu: CpuId);
 
     /// Drains any pending UART0 transmission FIFO.
     fn flush_uart0(&mut self);
@@ -585,16 +593,28 @@ where
 }
 
 /// Pure `#![no_std]` in-memory mock flash for unit tests and Miri verification.
+#[cfg(test)]
 pub struct MockFlash<const SLOTS: usize> {
     sectors: [[u8; FLASH_SECTOR_SIZE]; SLOTS],
+    capacity_bytes: u32,
 }
 
+#[cfg(test)]
 impl<const SLOTS: usize> MockFlash<SLOTS> {
-    /// Creates an erased [`MockFlash`] with all sectors initialized to `0xFF`.
+    /// Creates an erased [`MockFlash`] with all sectors initialized to `0xFF`
+    /// and a default 4 MiB logical capacity.
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_capacity_bytes(crate::partitions::FLASH_SIZE_BYTES)
+    }
+
+    /// Creates an erased [`MockFlash`] reporting `capacity_bytes` from
+    /// [`FlashIo::capacity_bytes`].
+    #[must_use]
+    pub const fn with_capacity_bytes(capacity_bytes: u32) -> Self {
         Self {
             sectors: [[0xFFu8; FLASH_SECTOR_SIZE]; SLOTS],
+            capacity_bytes,
         }
     }
 
@@ -620,13 +640,19 @@ impl<const SLOTS: usize> MockFlash<SLOTS> {
     }
 }
 
+#[cfg(test)]
 impl<const SLOTS: usize> Default for MockFlash<SLOTS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
+#[cfg(test)]
 impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
+    fn capacity_bytes(&self) -> u32 {
+        self.capacity_bytes
+    }
+
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
         let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
         let start = offset as usize;
@@ -670,9 +696,11 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
 }
 
 /// In-memory mock cache controller for unit tests and simulation.
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MockCache;
 
+#[cfg(test)]
 impl MockCache {
     /// Creates a new [`MockCache`].
     #[must_use]
@@ -681,18 +709,26 @@ impl MockCache {
     }
 }
 
+#[cfg(test)]
 impl CacheControl for MockCache {
     fn disable_and_flush(&mut self) {}
 
-    fn mmu_init(&mut self, _cpu: u32) {}
+    fn mmu_init(&mut self, _cpu: CpuId) {}
 
-    fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
-        validate_rom_mmu_map_pages(cpu, vaddr, paddr, page_count, ROM_MMU_MAX_FLASH_BYTES).is_ok()
+    fn mmu_map_pages(&mut self, cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+        validate_rom_mmu_map_pages(
+            cpu.as_u32(),
+            vaddr,
+            paddr,
+            page_count,
+            ROM_MMU_MAX_FLASH_BYTES,
+        )
+        .is_ok()
     }
 
-    fn flush_cache(&mut self, _cpu: u32) {}
+    fn flush_cache(&mut self, _cpu: CpuId) {}
 
-    fn enable_cache(&mut self, _cpu: u32) {}
+    fn enable_cache(&mut self, _cpu: CpuId) {}
 
     fn flush_uart0(&mut self) {}
 
@@ -794,9 +830,11 @@ fn rom_flash_chip_size() -> u32 {
 fn spi_ext2_is_busy() -> bool {
     // JUSTIFICATION: Polling SPI1/SPI0 state-machine idle bits replaces
     // unbounded Mask ROM `esp_rom_spiflash_wait_idle`.
-    // SAFETY: `SPI1_EXT2_REG` and `SPI0_EXT2_REG` are valid 4-byte aligned
-    // ESP32 SPI peripheral MMIO registers.
+    // SAFETY: `SPI1_EXT2_REG` is a valid 4-byte aligned ESP32 SPI peripheral
+    // MMIO register.
     let spi1 = unsafe { core::ptr::read_volatile(SPI1_EXT2_REG as *const u32) };
+    // SAFETY: `SPI0_EXT2_REG` is a valid 4-byte aligned ESP32 SPI peripheral
+    // MMIO register.
     let spi0 = unsafe { core::ptr::read_volatile(SPI0_EXT2_REG as *const u32) };
     ((spi1 | spi0) & SPI_EXT2_ST_MASK) != 0
 }
@@ -830,7 +868,12 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
             }
         },
         || {
-            let mut wdt = XtensaWdtMmio;
+            // JUSTIFICATION: Long flash erase/write polls must periodically
+            // feed the RTC WDT while `RomFlash` owns the SPI1 bus.
+            // SAFETY: Single-core PRO CPU with interrupts masked and APP CPU
+            // held in reset; caller is blocked inside `FlashIo` so no other
+            // `XtensaWdtMmio` RMW or `WDTWPROTECT` sequence is active.
+            let mut wdt = unsafe { XtensaWdtMmio::steal() };
             rtc_wdt_feed(&mut wdt);
         },
     )
@@ -1116,6 +1159,10 @@ fn rom_spi1_erase_sector(sector: u32) -> (Result<(), FlashError>, FlashCacheRest
 
 #[cfg(target_arch = "xtensa")]
 impl FlashIo for RomFlash {
+    fn capacity_bytes(&self) -> u32 {
+        rom_flash_chip_size()
+    }
+
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::ReadFailed);
@@ -1183,27 +1230,21 @@ impl CacheControl for RomCache {
         }
     }
 
-    fn mmu_init(&mut self, cpu: u32) {
-        let Some(cpu_id) = CpuId::try_from_u32(cpu) else {
-            return;
-        };
+    fn mmu_init(&mut self, cpu: CpuId) {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
         // JUSTIFICATION: ESP32 Mask ROM MMU table reset for the target CPU.
-        // SAFETY: `cpu_id` is validated to be 0 (PRO) or 1 (APP) under lock.
+        // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
         unsafe {
-            mmu_init(cpu_id.as_u32());
+            mmu_init(cpu.as_u32());
         }
     }
 
-    fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+    fn mmu_map_pages(&mut self, cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
         const ROM_MMU_PAGE_SIZE_KIB: i32 = 64;
-        let Some(cpu_id) = CpuId::try_from_u32(cpu) else {
-            return false;
-        };
         let chip_size = rom_flash_chip_size();
-        if validate_rom_mmu_map_pages(cpu, vaddr, paddr, page_count, chip_size).is_err() {
+        if validate_rom_mmu_map_pages(cpu.as_u32(), vaddr, paddr, page_count, chip_size).is_err() {
             return false;
         }
         let Ok(num) = i32::try_from(page_count) else {
@@ -1212,7 +1253,7 @@ impl CacheControl for RomCache {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return false;
         };
-        let cpu_raw = cpu_id.as_i32();
+        let cpu_raw = cpu.as_i32();
         // JUSTIFICATION: ESP32 Mask ROM MMU configuration to map virtual
         // address to physical flash address.
         // SAFETY: `cpu_raw` is validated (0 or 1), `pid` is 0, `psize` is
@@ -1225,32 +1266,26 @@ impl CacheControl for RomCache {
         ret == 0
     }
 
-    fn flush_cache(&mut self, cpu: u32) {
-        let Some(cpu_id) = CpuId::try_from_u32(cpu) else {
-            return;
-        };
+    fn flush_cache(&mut self, cpu: CpuId) {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
         // JUSTIFICATION: ESP32 Mask ROM cache flush after MMU update.
-        // SAFETY: `cpu_id` is validated to be 0 (PRO) or 1 (APP) under lock.
+        // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
         unsafe {
-            Cache_Flush_rom(cpu_id.as_u32());
+            Cache_Flush_rom(cpu.as_u32());
         }
     }
 
-    fn enable_cache(&mut self, cpu: u32) {
-        let Some(cpu_id) = CpuId::try_from_u32(cpu) else {
-            return;
-        };
+    fn enable_cache(&mut self, cpu: CpuId) {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
         // JUSTIFICATION: ESP32 Mask ROM cache enable after MMU re-mapping.
-        // SAFETY: `cpu_id` is validated to be 0 (PRO) or 1 (APP) under lock.
+        // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
         unsafe {
-            Cache_Flush_rom(cpu_id.as_u32());
-            Cache_Read_Enable_rom(cpu_id.as_u32());
+            Cache_Flush_rom(cpu.as_u32());
+            Cache_Read_Enable_rom(cpu.as_u32());
         }
     }
 
@@ -1388,13 +1423,12 @@ mod tests {
     fn test_mock_cache() {
         let mut cache = MockCache::new();
         cache.disable_and_flush();
-        cache.mmu_init(0);
-        cache.mmu_init(1);
-        assert!(cache.mmu_map_pages(0, 0x3F40_0000, 0x20000, 1));
-        assert!(cache.mmu_map_pages(1, 0x3F40_0000, 0x20000, 1));
-        assert!(!cache.mmu_map_pages(2, 0x3F40_0000, 0x20000, 1));
-        cache.flush_cache(1);
-        cache.enable_cache(0);
+        cache.mmu_init(CpuId::Pro);
+        cache.mmu_init(CpuId::App);
+        assert!(cache.mmu_map_pages(CpuId::Pro, 0x3F40_0000, 0x20000, 1));
+        assert!(cache.mmu_map_pages(CpuId::App, 0x3F40_0000, 0x20000, 1));
+        cache.flush_cache(CpuId::App);
+        cache.enable_cache(CpuId::Pro);
         cache.flush_uart0();
         cache.delay_us(10);
     }
@@ -1792,12 +1826,12 @@ mod tests {
 
         // MockCache enforces the same MMU bounds contract.
         let mut cache = MockCache::new();
-        assert!(cache.mmu_map_pages(0, 0x400D_0000, 0x1_0000, 4));
-        assert!(!cache.mmu_map_pages(0, 0x3F40_1000, 0x0, 1));
-        assert!(!cache.mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 0));
-        assert!(!cache.mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, (i32::MAX as u32) + 1));
-        assert!(!cache.mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 65));
-        assert!(!cache.mmu_map_pages(0, ROM_MMU_DROM0_START, 0x100_0000, 1));
+        assert!(cache.mmu_map_pages(CpuId::Pro, 0x400D_0000, 0x1_0000, 4));
+        assert!(!cache.mmu_map_pages(CpuId::Pro, 0x3F40_1000, 0x0, 1));
+        assert!(!cache.mmu_map_pages(CpuId::Pro, ROM_MMU_DROM0_START, 0x0, 0));
+        assert!(!cache.mmu_map_pages(CpuId::Pro, ROM_MMU_DROM0_START, 0x0, (i32::MAX as u32) + 1));
+        assert!(!cache.mmu_map_pages(CpuId::Pro, ROM_MMU_DROM0_START, 0x0, 65));
+        assert!(!cache.mmu_map_pages(CpuId::Pro, ROM_MMU_DROM0_START, 0x100_0000, 1));
     }
 
     #[test]

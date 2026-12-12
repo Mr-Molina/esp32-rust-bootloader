@@ -12,10 +12,11 @@
 //!   ESP-IDF default (MD5 enabled; do not pass `--disable-md5sum` to
 //!   `gen_esp32part.py`). The digest detects corruption only; it is unkeyed
 //!   and provides no authenticity.
-//! * **Flash size assumption.** Partition bounds are checked against a fixed
-//!   [`FLASH_SIZE_BYTES`] (4 MiB, ESP32-WROVER), not the flash size field of
-//!   the bootloader image header. Larger parts can only use the first 4 MiB;
-//!   on smaller parts, entries beyond the physical flash are not detected here.
+//! * **Dynamic flash capacity.** Partition bounds are validated against
+//!   [`FlashIo::capacity_bytes`] (capped to [`MAX_ROM_FLASH_SIZE`], 16 MiB),
+//!   deriving physical flash size from `g_rom_flashchip.chip_size` on Xtensa
+//!   instead of assuming a fixed 4 MiB module. [`FLASH_SIZE_BYTES`] remains
+//!   the default 4 MiB capacity for minimal test doubles.
 //! * **Uniqueness.** Only app partitions (factory, `ota_0..ota_15`, test, and
 //!   any other app subtype) and the `otadata` data partition must be unique
 //!   per `(type, subtype)`, as the bootloader selects them by subtype.
@@ -27,7 +28,7 @@
 //!   bounds every read by the partition size, so an app partition too small
 //!   for its image fails only that candidate, not the whole table.
 
-use crate::rom_boundary::{AlignedBounce64, FlashError, FlashIo};
+use crate::rom_boundary::{AlignedBounce64, FlashError, FlashIo, MAX_ROM_FLASH_SIZE};
 
 /// Flash offset of the primary partition table (`0x8000`).
 pub const PARTITION_TABLE_OFFSET: u32 = 0x8000;
@@ -413,6 +414,10 @@ pub fn encode_md5_entry(entries_bytes: &[u8]) -> [u8; 32] {
 /// invariants, and requires a valid `0xEBEB` MD5 trailer with 14-byte `0xFF`
 /// padding (see the module-level compatibility notes).
 pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayout, PartitionError> {
+    let flash_capacity = flash.capacity_bytes();
+    if flash_capacity == 0 || flash_capacity > MAX_ROM_FLASH_SIZE {
+        return Err(PartitionError::InvalidTable);
+    }
     let mut bounce = AlignedBounce64::new();
     let mut md5 = Md5Hasher::new();
     let mut layout = PartitionLayout::empty();
@@ -469,7 +474,7 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
         let end = offset
             .checked_add(size)
             .ok_or(PartitionError::InvalidTable)?;
-        if end > FLASH_SIZE_BYTES {
+        if end > flash_capacity {
             return Err(PartitionError::InvalidTable);
         }
 
@@ -1089,5 +1094,49 @@ mod tests {
         let wrap_digest = h_wrap.finalize();
         assert_eq!(wrap_digest, h_ref.finalize());
         assert_ne!(wrap_digest, h_sat.finalize());
+    }
+
+    #[test]
+    fn parse_partition_table_respects_dynamic_flash_capacity() {
+        let mut raw = [0xFFu8; 64];
+        let ota_3m = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x20_0000, 0x10_0000);
+        raw[0..32].copy_from_slice(&ota_3m);
+        let md5_3m = encode_md5_entry(&raw[..32]);
+        raw[32..64].copy_from_slice(&md5_3m);
+
+        // 2 MiB flash rejects a partition ending at 3 MiB.
+        let mut flash_2m = MockFlash::<9>::with_capacity_bytes(2 * 1024 * 1024);
+        flash_2m
+            .write_raw(PARTITION_TABLE_OFFSET, &raw)
+            .expect("write 2m");
+        assert_eq!(
+            parse_partition_table(&mut flash_2m),
+            Err(PartitionError::InvalidTable)
+        );
+
+        // 8 MiB flash accepts a partition above 4 MiB (ending at 6 MiB).
+        let mut raw_8m = [0xFFu8; 64];
+        let ota_6m = make_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, 0x50_0000, 0x10_0000);
+        raw_8m[0..32].copy_from_slice(&ota_6m);
+        let md5_8m = encode_md5_entry(&raw_8m[..32]);
+        raw_8m[32..64].copy_from_slice(&md5_8m);
+        let mut flash_8m = MockFlash::<9>::with_capacity_bytes(8 * 1024 * 1024);
+        flash_8m
+            .write_raw(PARTITION_TABLE_OFFSET, &raw_8m)
+            .expect("write 8m");
+        let layout = parse_partition_table(&mut flash_8m).expect("8 MiB partition valid");
+        assert_eq!(layout.ota_slots[0].map(|s| s.offset), Some(0x50_0000));
+
+        // Zero or >16 MiB flash capacity fails closed.
+        for bad_cap in [0u32, MAX_ROM_FLASH_SIZE + 0x1000] {
+            let mut bad_flash = MockFlash::<9>::with_capacity_bytes(bad_cap);
+            bad_flash
+                .write_raw(PARTITION_TABLE_OFFSET, &raw)
+                .expect("write bad");
+            assert_eq!(
+                parse_partition_table(&mut bad_flash),
+                Err(PartitionError::InvalidTable)
+            );
+        }
     }
 }

@@ -1,6 +1,7 @@
 //! Pure-Rust 2nd-stage bootloader for ESP32-WROVER.
 
 #![no_std]
+#![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 pub mod boot;
 pub mod clock_spi_psram;
@@ -14,7 +15,7 @@ pub mod wdt;
 
 #[cfg(target_arch = "xtensa")]
 pub use boot::run_xtensa_boot;
-pub use boot::{prepare_boot_image, BootError};
+pub use boot::{prepare_boot_image, BootError, BOOT_FAIL_PANIC};
 #[cfg(target_arch = "xtensa")]
 pub use clock_spi_psram::{attach_flash_4mb_dio, XtensaClockMmio};
 pub use clock_spi_psram::{configure_ticks, uart0_clkdiv_for_115200, ClockMmio};
@@ -39,14 +40,16 @@ pub use partitions::{
     PartitionLayout, PartitionSpan,
 };
 pub use rom_boundary::{
-    AlignedBounce64, AlignedSectorBuf, CacheControl, FlashError, FlashIo, MockCache, MockFlash,
-    FLASH_SECTOR_SIZE,
+    AlignedBounce64, AlignedSectorBuf, CacheControl, CpuId, FlashError, FlashIo, FLASH_SECTOR_SIZE,
 };
+#[cfg(test)]
+pub use rom_boundary::{MockCache, MockFlash};
 #[cfg(target_arch = "xtensa")]
 pub use rom_boundary::{RomCache, RomFlash};
 #[cfg(target_arch = "xtensa")]
 pub use wdt::XtensaWdtMmio;
 pub use wdt::{
-    configure_watchdogs_and_isolation, record_boot_stage, rtc_wdt_feed, trigger_sw_reset, WdtMmio,
-    BOOT_BREADCRUMB_REG,
+    configure_brownout_and_isolation, configure_watchdogs, configure_watchdogs_and_isolation,
+    hold_app_cpu_in_reset, record_boot_stage, rtc_wdt_feed, sw_reset_and_halt, trigger_sw_reset,
+    WdtMmio, WdtReg, BOOT_BREADCRUMB_REG,
 };

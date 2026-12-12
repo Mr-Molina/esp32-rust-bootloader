@@ -1196,44 +1196,53 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
 /// # Errors
 /// Returns an error message if parsing fails, input file cannot be read,
 /// ELF conversion fails, or output file cannot be written.
-pub fn run(args: &[String]) -> Result<(), String> {
-    let mut input_path: Option<String> = None;
-    let mut output_path: Option<String> = None;
+pub fn run(args: &[OsString]) -> Result<(), String> {
+    let mut input_path: Option<PathBuf> = None;
+    let mut output_path: Option<PathBuf> = None;
     let mut entry_override: Option<u32> = None;
 
     let mut i = 0;
     while i < args.len() {
-        match args[i].as_str() {
+        let Some(flag) = args[i].to_str() else {
+            return Err(format!(
+                "Invalid non-UTF-8 option '{}' for wrap-esp-image-elf",
+                args[i].to_string_lossy()
+            ));
+        };
+        match flag {
             "--input" | "-i" => {
                 i += 1;
-                if i < args.len() {
-                    input_path = Some(args[i].clone());
-                } else {
-                    return Err("Missing argument for --input".to_string());
-                }
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing argument for --input".to_string())?;
+                input_path = Some(PathBuf::from(val));
             }
             "--output" | "-o" => {
                 i += 1;
-                if i < args.len() {
-                    output_path = Some(args[i].clone());
-                } else {
-                    return Err("Missing argument for --output".to_string());
-                }
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing argument for --output".to_string())?;
+                output_path = Some(PathBuf::from(val));
             }
             "--entry" | "-e" => {
                 i += 1;
-                if i < args.len() {
-                    let hex_str = args[i].trim();
-                    let clean = hex_str
-                        .strip_prefix("0x")
-                        .or_else(|| hex_str.strip_prefix("0X"))
-                        .unwrap_or(hex_str);
-                    let val = u32::from_str_radix(clean, 16)
-                        .map_err(|e| format!("Invalid hex entry address '{hex_str}': {e}"))?;
-                    entry_override = Some(val);
-                } else {
-                    return Err("Missing argument for --entry".to_string());
-                }
+                let raw = args
+                    .get(i)
+                    .ok_or_else(|| "Missing argument for --entry".to_string())?;
+                let hex_raw = raw.to_str().ok_or_else(|| {
+                    format!(
+                        "Invalid non-UTF-8 hex entry address '{}'",
+                        raw.to_string_lossy()
+                    )
+                })?;
+                let hex_str = hex_raw.trim();
+                let clean = hex_str
+                    .strip_prefix("0x")
+                    .or_else(|| hex_str.strip_prefix("0X"))
+                    .unwrap_or(hex_str);
+                let val = u32::from_str_radix(clean, 16)
+                    .map_err(|e| format!("Invalid hex entry address '{hex_str}': {e}"))?;
+                entry_override = Some(val);
             }
             "--help" | "-h" => {
                 println!(
@@ -1253,18 +1262,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let output =
         output_path.ok_or_else(|| "Missing required --output <ELF> argument".to_string())?;
 
-    let image_bytes =
-        fs::read(&input).map_err(|e| format!("Failed to read input image '{input}': {e}"))?;
+    let image_bytes = fs::read(&input)
+        .map_err(|e| format!("Failed to read input image '{}': {e}", input.display()))?;
 
     let elf_bytes = wrap_esp_image_to_elf(&image_bytes, entry_override)?;
 
     fs::write(&output, &elf_bytes)
-        .map_err(|e| format!("Failed to write output ELF '{output}': {e}"))?;
+        .map_err(|e| format!("Failed to write output ELF '{}': {e}", output.display()))?;
 
     println!(
         "Successfully wrapped '{}' into '{}' ({} bytes, entry {:#010x})",
-        input,
-        output,
+        input.display(),
+        output.display(),
         elf_bytes.len(),
         entry_override.unwrap_or_else(|| {
             if image_bytes.len() >= 8 {
@@ -1454,7 +1463,8 @@ fn validate_shdr_table(hdr: &Elf32Header, file_len: usize) -> Result<(), String>
     Ok(())
 }
 
-/// A file-backed `PT_LOAD` segment of an ELF32 executable.
+/// A loadable `PT_LOAD` segment of an ELF32 executable, including `NOLOAD`
+/// segments (`p_filesz == 0 && p_memsz > 0`, which carry an empty `data` slice).
 #[derive(Debug, Clone, Copy)]
 struct PtLoad<'a> {
     index: usize,
@@ -1505,18 +1515,22 @@ fn collect_pt_load_segments<'a>(
                 "PT_LOAD[{idx}] [{p_vaddr:#010x}..+{p_memsz:#x}) wraps past 32-bit address space"
             ));
         }
-        if p_filesz == 0 {
+        if p_filesz == 0 && p_memsz == 0 {
             continue;
         }
-        let seg_end = p_offset
-            .checked_add(p_filesz)
-            .ok_or_else(|| format!("PT_LOAD[{idx}] offset+filesz overflow"))?;
-        let data = elf_bytes.get(p_offset..seg_end).ok_or_else(|| {
-            format!(
-                "PT_LOAD[{idx}] slice [{p_offset}..{seg_end}] exceeds ELF len {}",
-                elf_bytes.len()
-            )
-        })?;
+        let data = if p_filesz == 0 {
+            &[]
+        } else {
+            let seg_end = p_offset
+                .checked_add(p_filesz)
+                .ok_or_else(|| format!("PT_LOAD[{idx}] offset+filesz overflow"))?;
+            elf_bytes.get(p_offset..seg_end).ok_or_else(|| {
+                format!(
+                    "PT_LOAD[{idx}] slice [{p_offset}..{seg_end}] exceeds ELF len {}",
+                    elf_bytes.len()
+                )
+            })?
+        };
         segments.push(PtLoad {
             index: idx,
             vaddr: p_vaddr,
@@ -1560,8 +1574,11 @@ fn validate_non_overlapping_pt_load(segments: &[PtLoad<'_>]) -> Result<(), Strin
 
 /// ESP32 2nd-stage bootloader IRAM window (`iram_seg` in the crate's `build.rs`).
 pub const BOOTLOADER_IRAM: std::ops::Range<u32> = 0x4007_8000..0x4008_0000;
-/// ESP32 2nd-stage bootloader DRAM window (`dram_seg` in the crate's `build.rs`).
-pub const BOOTLOADER_DRAM: std::ops::Range<u32> = 0x3FFF_0000..0x3FFF_8000;
+/// Lowest DRAM address reserved for the bootloader stack (`_stack_bottom` in `build.rs`).
+pub const BOOTLOADER_STACK_BOTTOM: u32 = 0x3FFF_5FF0;
+/// ESP32 2nd-stage bootloader DRAM window (`dram_seg` in the crate's `build.rs`:
+/// reserves `0x3FFF_0000..0x3FFF_0030` below and the stack `0x3FFF_5FF0..0x3FFF_8000` above).
+pub const BOOTLOADER_DRAM: std::ops::Range<u32> = 0x3FFF_0030..BOOTLOADER_STACK_BOTTOM;
 
 fn padded_len(len: usize) -> Result<usize, String> {
     len.checked_next_multiple_of(4)
@@ -1637,14 +1654,15 @@ fn validate_bootloader_layout(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<(
 }
 
 fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Vec<u8>, String> {
-    if segments.is_empty() || segments.len() > 16 {
+    let emitted: Vec<&PtLoad<'_>> = segments.iter().filter(|s| !s.data.is_empty()).collect();
+    if emitted.is_empty() || emitted.len() > 16 {
         return Err(format!(
             "Invalid PT_LOAD segment count {} (must be 1..=16)",
-            segments.len()
+            emitted.len()
         ));
     }
     let seg_count_u8 =
-        u8::try_from(segments.len()).map_err(|_| "Segment count overflow".to_string())?;
+        u8::try_from(emitted.len()).map_err(|_| "Segment count overflow".to_string())?;
 
     let mut out = vec![
         ESP_IMAGE_HEADER_MAGIC,
@@ -1663,7 +1681,7 @@ fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Ve
     out.push(1); // hash_appended = 1
 
     let mut xor_chk = ESP_CHECKSUM_SEED;
-    for seg in segments {
+    for seg in emitted {
         let aligned = padded_len(seg.data.len())?;
         let pad = aligned - seg.data.len();
         let padded =
@@ -1715,10 +1733,10 @@ pub fn pack_esp_bootloader_bin(elf_bytes: &[u8]) -> Result<Vec<u8>, String> {
     validate_shdr_table(&hdr, elf_bytes.len())?;
 
     let segments = collect_pt_load_segments(elf_bytes, &hdr)?;
-    if segments.is_empty() || segments.len() > 16 {
+    let emitted_count = segments.iter().filter(|s| !s.data.is_empty()).count();
+    if emitted_count == 0 || emitted_count > 16 {
         return Err(format!(
-            "Invalid PT_LOAD segment count {} (must be 1..=16)",
-            segments.len()
+            "Invalid PT_LOAD segment count {emitted_count} (must be 1..=16)"
         ));
     }
     validate_bootloader_layout(hdr.e_entry, &segments)?;
@@ -1979,13 +1997,19 @@ struct BuildBootloaderArgs {
     out_override: Option<PathBuf>,
 }
 
-fn parse_build_bootloader_args(args: &[String]) -> Result<Option<BuildBootloaderArgs>, String> {
+fn parse_build_bootloader_args(args: &[OsString]) -> Result<Option<BuildBootloaderArgs>, String> {
     let mut elf_override: Option<PathBuf> = None;
     let mut out_override: Option<PathBuf> = None;
     let mut i = 0;
 
     while i < args.len() {
-        match args[i].as_str() {
+        let Some(flag) = args[i].to_str() else {
+            return Err(format!(
+                "Invalid non-UTF-8 option '{}' for build-bootloader",
+                args[i].to_string_lossy()
+            ));
+        };
+        match flag {
             "--elf" => {
                 i += 1;
                 let val = args
@@ -2282,7 +2306,7 @@ fn write_file_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
 /// Returns an error if CLI arguments are invalid, `cargo +esp build` fails or
 /// reports no unique artifact, the ELF contains `GCC:`, the GPIO 16 store is
 /// not provable, packing/layout validation fails, or the size is out of bounds.
-pub fn run_build_bootloader(args: &[String]) -> Result<(), String> {
+pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
     let Some(parsed) = parse_build_bootloader_args(args)? else {
         return Ok(());
     };
@@ -3755,15 +3779,16 @@ mod tests {
 
     #[test]
     fn elf_override_skips_build() {
-        let parsed = parse_build_bootloader_args(&["--elf".to_string(), "x.elf".to_string()])
-            .expect("parse")
-            .expect("args");
+        let parsed =
+            parse_build_bootloader_args(&[OsString::from("--elf"), OsString::from("x.elf")])
+                .expect("parse")
+                .expect("args");
         assert_eq!(parsed.elf_override, Some(PathBuf::from("x.elf")));
         // A nonexistent prebuilt ELF must fail at read time, never by running
         // cargo; the message names the prebuilt path.
         let err = run_build_bootloader(&[
-            "--elf".to_string(),
-            "/nonexistent/definitely-missing.elf".to_string(),
+            OsString::from("--elf"),
+            OsString::from("/nonexistent/definitely-missing.elf"),
         ])
         .expect_err("missing file");
         assert!(err.contains("prebuilt"), "{err}");
@@ -4358,5 +4383,243 @@ mod tests {
         assert_eq!(segment_slice(&seg, 0xFFFF_FFF0, 17), None);
         assert_eq!(read_loaded_u32(&[seg], 0xFFFF_FFFD), None);
         assert_eq!(read_loaded_u32(&[seg], 0xFFFF_FFFC), Some(0xAAAA_AAAA));
+    }
+
+    /// Builds a minimal ELF32 with explicit `(vaddr, flags, filesz, memsz)` `PT_LOAD`
+    /// program headers (supporting `NOLOAD` segments where `filesz == 0 && memsz > 0`).
+    fn layout_elf_with_memsz(entry: u32, segs: &[(u32, u32, usize, u32)]) -> Vec<u8> {
+        let phnum = segs.len();
+        let mut elf = vec![0u8; ELF_EHDR_SIZE + phnum * ELF_PHDR_SIZE];
+        let mut seg_offs = Vec::with_capacity(phnum);
+        for &(_, _, filesz, _) in segs {
+            while !elf.len().is_multiple_of(4) {
+                elf.push(0);
+            }
+            seg_offs.push(elf.len());
+            elf.resize(elf.len() + filesz, 0xA5);
+        }
+        let shstrtab = b"\0.shstrtab\0";
+        let shstr_off = elf.len();
+        elf.extend_from_slice(shstrtab);
+        while !elf.len().is_multiple_of(4) {
+            elf.push(0);
+        }
+        let shoff = elf.len();
+
+        elf[0..4].copy_from_slice(b"\x7fELF");
+        elf[4] = ELFCLASS32;
+        elf[5] = ELFDATA2LSB;
+        elf[6] = EV_CURRENT;
+        elf[16..18].copy_from_slice(&ET_EXEC.to_le_bytes());
+        elf[18..20].copy_from_slice(&EM_XTENSA.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        elf[24..28].copy_from_slice(&entry.to_le_bytes());
+        elf[28..32].copy_from_slice(&(ELF_EHDR_SIZE as u32).to_le_bytes());
+        elf[32..36].copy_from_slice(&(shoff as u32).to_le_bytes());
+        elf[40..42].copy_from_slice(&(ELF_EHDR_SIZE as u16).to_le_bytes());
+        elf[42..44].copy_from_slice(&(ELF_PHDR_SIZE as u16).to_le_bytes());
+        elf[44..46].copy_from_slice(&(phnum as u16).to_le_bytes());
+        elf[46..48].copy_from_slice(&(ELF_SHDR_SIZE as u16).to_le_bytes());
+        elf[48..50].copy_from_slice(&2u16.to_le_bytes());
+        elf[50..52].copy_from_slice(&1u16.to_le_bytes());
+
+        for (i, &(vaddr, flags, filesz, memsz)) in segs.iter().enumerate() {
+            let ph = ELF_EHDR_SIZE + i * ELF_PHDR_SIZE;
+            elf[ph..ph + 4].copy_from_slice(&PT_LOAD.to_le_bytes());
+            elf[ph + 4..ph + 8].copy_from_slice(&(seg_offs[i] as u32).to_le_bytes());
+            elf[ph + 8..ph + 12].copy_from_slice(&vaddr.to_le_bytes());
+            elf[ph + 12..ph + 16].copy_from_slice(&vaddr.to_le_bytes());
+            elf[ph + 16..ph + 20].copy_from_slice(&(filesz as u32).to_le_bytes());
+            elf[ph + 20..ph + 24].copy_from_slice(&memsz.to_le_bytes());
+            elf[ph + 24..ph + 28].copy_from_slice(&flags.to_le_bytes());
+            elf[ph + 28..ph + 32].copy_from_slice(&4u32.to_le_bytes());
+        }
+
+        elf.extend_from_slice(&[0u8; ELF_SHDR_SIZE]);
+        elf.extend_from_slice(&1u32.to_le_bytes());
+        elf.extend_from_slice(&SHT_STRTAB.to_le_bytes());
+        elf.extend_from_slice(&[0u8; 8]);
+        elf.extend_from_slice(&(shstr_off as u32).to_le_bytes());
+        elf.extend_from_slice(&(shstrtab.len() as u32).to_le_bytes());
+        elf.extend_from_slice(&[0u8; 16]);
+        elf
+    }
+
+    #[test]
+    fn packer_validates_noload_segments_and_enforces_dram_stack_and_floor_bounds() {
+        // Valid IRAM + DRAM data + NOLOAD .bss ending exactly at BOOTLOADER_STACK_BOTTOM
+        // (plus a zero-sized dummy PT_LOAD that is ignored).
+        let valid_noload = layout_elf_with_memsz(
+            0x4007_8000,
+            &[
+                (0x4007_8000, PF_R | PF_X, 64, 64),
+                (0x3FFF_0030, PF_R | PF_W, 16, 16),
+                (0x3FFF_0040, PF_R | PF_W, 0, BOOTLOADER_STACK_BOTTOM - 0x3FFF_0040),
+                (0x3FFF_0030, PF_R | PF_W, 0, 0),
+            ],
+        );
+        let bin = pack_esp_bootloader_bin(&valid_noload).expect("valid NOLOAD .bss must pack");
+        // Only the 2 file-backed segments are emitted to the 0xE9 image.
+        assert_eq!(bin[1], 2);
+        assert!(wrap_esp_image_to_elf(&bin, None).is_ok());
+
+        // NOLOAD .bss crossing BOOTLOADER_STACK_BOTTOM (0x3FFF_5FF0) must fail.
+        let noload_stack = layout_elf_with_memsz(
+            0x4007_8000,
+            &[
+                (0x4007_8000, PF_R | PF_X, 16, 16),
+                (0x3FFF_5FE0, PF_R | PF_W, 0, 0x20),
+            ],
+        );
+        let err = pack_esp_bootloader_bin(&noload_stack).expect_err("NOLOAD in stack must fail");
+        assert!(err.contains("outside"), "{err}");
+
+        // File-backed DRAM crossing BOOTLOADER_STACK_BOTTOM must also fail.
+        let data_stack = layout_elf_with_memsz(
+            0x4007_8000,
+            &[
+                (0x4007_8000, PF_R | PF_X, 16, 16),
+                (0x3FFF_5FE8, PF_R | PF_W, 12, 12),
+            ],
+        );
+        let err = pack_esp_bootloader_bin(&data_stack).expect_err("DRAM data in stack must fail");
+        assert!(err.contains("outside"), "{err}");
+
+        // NOLOAD .bss or DRAM data below reserved 0x3FFF_0030 floor must fail.
+        let noload_below_floor = layout_elf_with_memsz(
+            0x4007_8000,
+            &[
+                (0x4007_8000, PF_R | PF_X, 16, 16),
+                (0x3FFF_0000, PF_R | PF_W, 0, 0x30),
+            ],
+        );
+        let err =
+            pack_esp_bootloader_bin(&noload_below_floor).expect_err("NOLOAD below floor must fail");
+        assert!(err.contains("outside"), "{err}");
+
+        let data_below_floor = layout_elf_with_memsz(
+            0x4007_8000,
+            &[
+                (0x4007_8000, PF_R | PF_X, 16, 16),
+                (0x3FFF_0000, PF_R | PF_W, 16, 16),
+            ],
+        );
+        let err =
+            pack_esp_bootloader_bin(&data_below_floor).expect_err("DRAM below floor must fail");
+        assert!(err.contains("outside"), "{err}");
+
+        // Unaligned NOLOAD .bss must fail.
+        let noload_unaligned = layout_elf_with_memsz(
+            0x4007_8000,
+            &[
+                (0x4007_8000, PF_R | PF_X, 16, 16),
+                (0x3FFF_0031, PF_R | PF_W, 0, 16),
+            ],
+        );
+        let err =
+            pack_esp_bootloader_bin(&noload_unaligned).expect_err("unaligned NOLOAD must fail");
+        assert!(err.contains("aligned"), "{err}");
+
+        // NOLOAD .bss overlapping padded file-backed DRAM segment must fail.
+        let noload_overlap = layout_elf_with_memsz(
+            0x4007_8000,
+            &[
+                (0x4007_8000, PF_R | PF_X, 16, 16),
+                (0x3FFF_0030, PF_R | PF_W, 6, 6),
+                (0x3FFF_0034, PF_R | PF_W, 0, 16),
+            ],
+        );
+        let err =
+            pack_esp_bootloader_bin(&noload_overlap).expect_err("overlapping NOLOAD must fail");
+        assert!(err.contains("overlap"), "{err}");
+
+        // ELF with only a NOLOAD PT_LOAD (0 file-backed segments) must fail.
+        let only_noload =
+            layout_elf_with_memsz(0x4007_8000, &[(0x3FFF_0030, PF_R | PF_W, 0, 16)]);
+        let err = pack_esp_bootloader_bin(&only_noload).expect_err("zero emitted segments");
+        assert!(err.contains("Invalid PT_LOAD segment count 0"), "{err}");
+    }
+
+    #[test]
+    fn bootloader_dram_window_matches_build_rs_linker_script() {
+        let build_rs_path = workspace_root()
+            .expect("workspace root")
+            .join("crates")
+            .join("esp32-rust-bootloader")
+            .join("build.rs");
+        let build_rs = fs::read_to_string(&build_rs_path).expect("read build.rs");
+        assert!(build_rs.contains("iram_seg (RX)  : ORIGIN = 0x40078000, LENGTH = 0x8000"));
+        assert!(build_rs.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0"));
+        assert!(build_rs.contains("_stack_top = 0x3FFF7FF0;"));
+        assert!(build_rs.contains("_stack_size = 0x2000;"));
+        assert_eq!(BOOTLOADER_IRAM, 0x4007_8000..0x4008_0000);
+        assert_eq!(BOOTLOADER_STACK_BOTTOM, 0x3FFF_7FF0 - 0x2000);
+        assert_eq!(BOOTLOADER_DRAM, 0x3FFF_0030..(0x3FFF_0030 + 0x5FC0));
+        assert_eq!(BOOTLOADER_DRAM.end, BOOTLOADER_STACK_BOTTOM);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cli_handles_non_utf8_os_paths_and_flags_without_panicking() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let non_utf8_flag = OsString::from_vec(vec![b'-', b'-', 0xFF]);
+        let err = parse_build_bootloader_args(std::slice::from_ref(&non_utf8_flag))
+            .err()
+            .expect("non-UTF-8 build-bootloader flag must return Err");
+        assert!(err.contains("non-UTF-8"), "{err}");
+
+        let err = run(std::slice::from_ref(&non_utf8_flag))
+            .expect_err("non-UTF-8 wrap-esp-image-elf flag must return Err");
+        assert!(err.contains("non-UTF-8"), "{err}");
+
+        let err = run(&[
+            OsString::from("--input"),
+            OsString::from("in.bin"),
+            OsString::from("--output"),
+            OsString::from("out.elf"),
+            OsString::from("--entry"),
+            OsString::from_vec(vec![b'0', b'x', 0xFF]),
+        ])
+        .expect_err("non-UTF-8 --entry must return Err");
+        assert!(err.contains("non-UTF-8"), "{err}");
+
+        let tmp = TestTempDir::new("xtask-non-utf8");
+        let mut in_os = tmp.path().as_os_str().to_os_string();
+        in_os.push("/in-");
+        in_os.push(OsString::from_vec(vec![0xFF, b'.', b'b', b'i', b'n']));
+        let mut out_os = tmp.path().as_os_str().to_os_string();
+        out_os.push("/out-");
+        out_os.push(OsString::from_vec(vec![0xFE, b'.', b'e', b'l', b'f']));
+
+        let parsed = parse_build_bootloader_args(&[
+            OsString::from("--elf"),
+            in_os.clone(),
+            OsString::from("--out"),
+            out_os.clone(),
+        ])
+        .expect("parse non-UTF-8 paths")
+        .expect("args");
+        assert_eq!(parsed.elf_override, Some(PathBuf::from(&in_os)));
+        assert_eq!(parsed.out_override, Some(PathBuf::from(&out_os)));
+
+        let img = build_raw_esp_image(0x4007_8000, 1, &[(0x4007_8000, &[0x11, 0x22, 0x33, 0x44])]);
+        fs::write(Path::new(&in_os), &img).expect("write non-UTF-8 input");
+        run(&[
+            OsString::from("--input"),
+            in_os.clone(),
+            OsString::from("--output"),
+            out_os.clone(),
+        ])
+        .expect("wrap-esp-image-elf must support non-UTF-8 OS paths");
+        let wrapped = fs::read(Path::new(&out_os)).expect("read non-UTF-8 output");
+        assert_eq!(&wrapped[0..4], b"\x7fELF");
+
+        let missing_err = run_build_bootloader(&[
+            OsString::from("--elf"),
+            OsString::from_vec(b"/nonexistent/elf-\xff.elf".to_vec()),
+        ])
+        .expect_err("missing non-UTF-8 prebuilt ELF must fail cleanly");
+        assert!(missing_err.contains("prebuilt"), "{missing_err}");
     }
 }

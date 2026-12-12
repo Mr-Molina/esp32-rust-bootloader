@@ -4,8 +4,29 @@
 //! timer group 0 watchdog, isolating the Wi-Fi/RF power domain, and enabling
 //! hardware brownout reset.
 
-/// RTC CNTL options0 register for software reset (`soc/rtc_cntl_reg.h`).
+/// DPORT APP CPU reset control register (`soc/dport_reg.h`).
+pub const DPORT_APPCPU_CTRL_A_REG: u32 = 0x3FF0_002C;
+
+/// DPORT APP CPU clock-gate control register (`soc/dport_reg.h`).
+pub const DPORT_APPCPU_CTRL_B_REG: u32 = 0x3FF0_0030;
+
+/// `DPORT_APPCPU_RESETTING` bit (bit 0) in `DPORT_APPCPU_CTRL_A_REG`.
+pub const DPORT_APPCPU_RESETTING: u32 = 1 << 0;
+
+/// `DPORT_APPCPU_CLKGATE_EN` bit (bit 0) in `DPORT_APPCPU_CTRL_B_REG`.
+pub const DPORT_APPCPU_CLKGATE_EN: u32 = 1 << 0;
+
+/// RTC CNTL options0 register for software reset and CPU stall C0 (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_OPTIONS0_REG: u32 = 0x3FF4_8000;
+
+/// RTC CNTL software CPU stall register C1 (`soc/rtc_cntl_reg.h`).
+pub const RTC_CNTL_SW_CPU_STALL_REG: u32 = 0x3FF4_80AC;
+
+/// `RTC_CNTL_SW_STALL_APPCPU_C0` field mask (bits `[1:0]`) in `RTC_CNTL_OPTIONS0_REG`.
+pub const RTC_CNTL_SW_STALL_APPCPU_C0_MASK: u32 = 0x3;
+
+/// `RTC_CNTL_SW_STALL_APPCPU_C1` field mask (bits `[25:20]`) in `RTC_CNTL_SW_CPU_STALL_REG`.
+pub const RTC_CNTL_SW_STALL_APPCPU_C1_MASK: u32 = 0x3F << 20;
 
 /// RTC CNTL digital power control register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_DIG_PWC_REG: u32 = 0x3FF4_8084;
@@ -172,44 +193,167 @@ pub const RTC_WDT_BOOT_CFG0: u32 = RTC_CNTL_WDT_EN
     | RTC_CNTL_WDT_PROCPU_RESET_EN
     | RTC_CNTL_WDT_APPCPU_RESET_EN;
 
-/// Abstract MMIO read/write access for Watchdog and RTC registers.
-pub trait WdtMmio {
-    /// Reads a 32-bit value from the specified MMIO register address.
-    fn read_u32(&self, addr: u32) -> u32;
-
-    /// Writes a 32-bit value to the specified MMIO register address.
-    fn write_u32(&mut self, addr: u32, val: u32);
+/// Verified 4-byte-aligned ESP32 MMIO registers accessed by the bootloader
+/// watchdog, brownout, RF isolation, and APP CPU reset routines.
+///
+/// Explicitly excludes ROM/ESP-IDF-reserved `RTC_CNTL_STORE1..7`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WdtReg {
+    /// DPORT APP CPU reset control register (`0x3FF0_002C`).
+    DportAppCpuCtrlA = DPORT_APPCPU_CTRL_A_REG,
+    /// DPORT APP CPU clock-gate control register (`0x3FF0_0030`).
+    DportAppCpuCtrlB = DPORT_APPCPU_CTRL_B_REG,
+    /// RTC CNTL options0 register (`0x3FF4_8000`).
+    RtcCntlOptions0 = RTC_CNTL_OPTIONS0_REG,
+    /// RTC CNTL store0 retention register (`0x3FF4_804C`, [`BOOT_BREADCRUMB_REG`]).
+    RtcCntlStore0 = RTC_CNTL_STORE0_REG,
+    /// RTC CNTL digital power control register (`0x3FF4_8084`).
+    RtcCntlDigPwc = RTC_CNTL_DIG_PWC_REG,
+    /// RTC CNTL digital isolation register (`0x3FF4_8088`).
+    RtcCntlDigIso = RTC_CNTL_DIG_ISO_REG,
+    /// RTC CNTL watchdog configuration register 0 (`0x3FF4_808C`).
+    RtcCntlWdtConfig0 = RTC_CNTL_WDTCONFIG0_REG,
+    /// RTC CNTL watchdog configuration register 1 (`0x3FF4_8090`).
+    RtcCntlWdtConfig1 = RTC_CNTL_WDTCONFIG1_REG,
+    /// RTC CNTL watchdog feed register (`0x3FF4_80A0`).
+    RtcCntlWdtFeed = RTC_CNTL_WDTFEED_REG,
+    /// RTC CNTL watchdog write-protection register (`0x3FF4_80A4`).
+    RtcCntlWdtWprotect = RTC_CNTL_WDTWPROTECT_REG,
+    /// RTC CNTL software CPU stall register (`0x3FF4_80AC`).
+    RtcCntlSwCpuStall = RTC_CNTL_SW_CPU_STALL_REG,
+    /// RTC CNTL brownout detector configuration register (`0x3FF4_80D4`).
+    RtcCntlBrownOut = RTC_CNTL_BROWN_OUT_REG,
+    /// Timer Group 0 watchdog configuration register 0 (`0x3FF5_F048`).
+    Timg0WdtConfig0 = TIMG0_WDTCONFIG0_REG,
+    /// Timer Group 0 watchdog write-protection register (`0x3FF5_F064`).
+    Timg0WdtWprotect = TIMG0_WDTWPROTECT_REG,
 }
 
-/// Configures watchdogs, Wi-Fi domain isolation, and brownout detection for
-/// early boot.
-pub fn configure_watchdogs_and_isolation<M: WdtMmio>(mmio: &mut M) {
+impl WdtReg {
+    /// Returns the verified 4-byte-aligned physical MMIO address for this
+    /// register.
+    #[must_use]
+    #[inline]
+    pub const fn addr(self) -> u32 {
+        self as u32
+    }
+}
+
+const _: () = {
+    const ALL_REGS: [WdtReg; 14] = [
+        WdtReg::DportAppCpuCtrlA,
+        WdtReg::DportAppCpuCtrlB,
+        WdtReg::RtcCntlOptions0,
+        WdtReg::RtcCntlStore0,
+        WdtReg::RtcCntlDigPwc,
+        WdtReg::RtcCntlDigIso,
+        WdtReg::RtcCntlWdtConfig0,
+        WdtReg::RtcCntlWdtConfig1,
+        WdtReg::RtcCntlWdtFeed,
+        WdtReg::RtcCntlWdtWprotect,
+        WdtReg::RtcCntlSwCpuStall,
+        WdtReg::RtcCntlBrownOut,
+        WdtReg::Timg0WdtConfig0,
+        WdtReg::Timg0WdtWprotect,
+    ];
+    const RESERVED_STORES: [u32; 7] = [
+        RTC_CNTL_STORE1_REG,
+        RTC_CNTL_STORE2_REG,
+        RTC_CNTL_STORE3_REG,
+        RTC_CNTL_STORE4_REG,
+        RTC_CNTL_STORE5_REG,
+        RTC_CNTL_STORE6_REG,
+        RTC_CNTL_STORE7_REG,
+    ];
+    let mut i = 0;
+    while i < ALL_REGS.len() {
+        let addr = ALL_REGS[i].addr();
+        assert!(addr != 0 && (addr & 0x3) == 0);
+        let mut r = 0;
+        while r < RESERVED_STORES.len() {
+            assert!(addr != RESERVED_STORES[r]);
+            r += 1;
+        }
+        i += 1;
+    }
+};
+
+/// Abstract MMIO read/write access for verified Watchdog, RTC, and APP CPU
+/// reset registers.
+pub trait WdtMmio {
+    /// Reads a 32-bit value from the specified verified MMIO register.
+    fn read_u32(&self, reg: WdtReg) -> u32;
+
+    /// Writes a 32-bit value to the specified verified MMIO register.
+    fn write_u32(&mut self, reg: WdtReg, val: u32);
+}
+
+/// Holds APP CPU (Core 1) in reset, gates its clock, and clears any stale RTC
+/// software stall bits to enforce single-core isolation before DPORT, SPI, or
+/// shared-RAM mutations.
+///
+/// Direct writes to `DPORT_APPCPU_CTRL_A_REG` and `DPORT_APPCPU_CTRL_B_REG`
+/// avoid any DPORT read while Core 1 could still be running (ESP32 ECO 3.10).
+pub fn hold_app_cpu_in_reset<M: WdtMmio>(mmio: &mut M) {
+    mmio.write_u32(WdtReg::DportAppCpuCtrlA, DPORT_APPCPU_RESETTING);
+    mmio.write_u32(WdtReg::DportAppCpuCtrlB, 0);
+
+    let opt = mmio.read_u32(WdtReg::RtcCntlOptions0);
+    mmio.write_u32(
+        WdtReg::RtcCntlOptions0,
+        opt & !RTC_CNTL_SW_STALL_APPCPU_C0_MASK,
+    );
+
+    let stall = mmio.read_u32(WdtReg::RtcCntlSwCpuStall);
+    mmio.write_u32(
+        WdtReg::RtcCntlSwCpuStall,
+        stall & !RTC_CNTL_SW_STALL_APPCPU_C1_MASK,
+    );
+}
+
+/// Isolates and powers down the Wi-Fi/RF modem domain and enables the hardware
+/// brownout detector.
+///
+/// Called in early boot before the 240 MHz BBPLL ramp and 40 MHz SPI flash
+/// attach so peak early-boot current surges are protected against voltage droop.
+pub fn configure_brownout_and_isolation<M: WdtMmio>(mmio: &mut M) {
+    let iso = mmio.read_u32(WdtReg::RtcCntlDigIso);
+    mmio.write_u32(WdtReg::RtcCntlDigIso, (iso & !(1 << 29)) | (1 << 28));
+
+    let pwc = mmio.read_u32(WdtReg::RtcCntlDigPwc);
+    mmio.write_u32(WdtReg::RtcCntlDigPwc, (pwc & !(1 << 18)) | (1 << 17));
+
+    mmio.write_u32(WdtReg::RtcCntlBrownOut, BROWN_OUT_BOOT_CFG);
+}
+
+/// Disables Timer Group 0 MWDT and arms the RTC watchdog (~9 s stage-0 system
+/// reset).
+pub fn configure_watchdogs<M: WdtMmio>(mmio: &mut M) {
     // 1. Disable Timer Group 0 MWDT.
-    mmio.write_u32(TIMG0_WDTWPROTECT_REG, RTC_WDT_WKEY);
-    mmio.write_u32(TIMG0_WDTCONFIG0_REG, 0);
-    mmio.write_u32(TIMG0_WDTWPROTECT_REG, 0);
+    mmio.write_u32(WdtReg::Timg0WdtWprotect, RTC_WDT_WKEY);
+    mmio.write_u32(WdtReg::Timg0WdtConfig0, 0);
+    mmio.write_u32(WdtReg::Timg0WdtWprotect, 0);
 
     // 2. Arm RTC Watchdog for ~9 second timeout (system reset on expiry).
     // Disable first and feed before enabling so a stale counter or stage from
     // ROM flash-boot or a prior CPU-only reset cannot trigger an immediate
     // reset between WDTCONFIG0 and WDTFEED.
-    mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY);
-    mmio.write_u32(RTC_CNTL_WDTCONFIG0_REG, 0);
-    mmio.write_u32(RTC_CNTL_WDTCONFIG1_REG, RTC_WDT_BOOT_STG0_TICKS);
-    mmio.write_u32(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
-    mmio.write_u32(RTC_CNTL_WDTCONFIG0_REG, RTC_WDT_BOOT_CFG0);
-    mmio.write_u32(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
-    mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, 0);
+    mmio.write_u32(WdtReg::RtcCntlWdtWprotect, RTC_WDT_WKEY);
+    mmio.write_u32(WdtReg::RtcCntlWdtConfig0, 0);
+    mmio.write_u32(WdtReg::RtcCntlWdtConfig1, RTC_WDT_BOOT_STG0_TICKS);
+    mmio.write_u32(WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED);
+    mmio.write_u32(WdtReg::RtcCntlWdtConfig0, RTC_WDT_BOOT_CFG0);
+    mmio.write_u32(WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED);
+    mmio.write_u32(WdtReg::RtcCntlWdtWprotect, 0);
+}
 
-    // 3. Isolate and power down Wi-Fi/RF modem domain.
-    let iso = mmio.read_u32(RTC_CNTL_DIG_ISO_REG);
-    mmio.write_u32(RTC_CNTL_DIG_ISO_REG, (iso & !(1 << 29)) | (1 << 28));
-
-    let pwc = mmio.read_u32(RTC_CNTL_DIG_PWC_REG);
-    mmio.write_u32(RTC_CNTL_DIG_PWC_REG, (pwc & !(1 << 18)) | (1 << 17));
-
-    // 4. Configure brownout detector.
-    mmio.write_u32(RTC_CNTL_BROWN_OUT_REG, BROWN_OUT_BOOT_CFG);
+/// Configures APP CPU reset isolation, watchdogs, Wi-Fi domain isolation, and
+/// brownout detection for early boot.
+pub fn configure_watchdogs_and_isolation<M: WdtMmio>(mmio: &mut M) {
+    hold_app_cpu_in_reset(mmio);
+    configure_watchdogs(mmio);
+    configure_brownout_and_isolation(mmio);
 }
 
 /// Feeds (restarts) the RTC watchdog stage-0 timer.
@@ -218,15 +362,15 @@ pub fn configure_watchdogs_and_isolation<M: WdtMmio>(mmio: &mut M) {
 /// relocks. Call between candidate image verifications so each candidate gets
 /// a full [`RTC_WDT_BOOT_TIMEOUT_MS`] budget.
 pub fn rtc_wdt_feed<M: WdtMmio>(mmio: &mut M) {
-    mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY);
-    mmio.write_u32(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
-    mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, 0);
+    mmio.write_u32(WdtReg::RtcCntlWdtWprotect, RTC_WDT_WKEY);
+    mmio.write_u32(WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED);
+    mmio.write_u32(WdtReg::RtcCntlWdtWprotect, 0);
 }
 
 /// Records a boot stage breadcrumb into [`BOOT_BREADCRUMB_REG`]
 /// (`RTC_CNTL_STORE0_REG`).
 pub fn record_boot_stage<M: WdtMmio>(mmio: &mut M, stage: u32) {
-    mmio.write_u32(BOOT_BREADCRUMB_REG, stage);
+    mmio.write_u32(WdtReg::RtcCntlStore0, stage);
 }
 
 /// Emits an immediate software system reset write to `RTC_CNTL_OPTIONS0_REG`.
@@ -238,8 +382,8 @@ pub fn record_boot_stage<M: WdtMmio>(mmio: &mut M, stage: u32) {
 /// **MUST** diverge immediately after calling this function, or prefer
 /// [`sw_reset_and_halt`] to enforce halting automatically.
 pub fn trigger_sw_reset<M: WdtMmio>(mmio: &mut M) {
-    let opt = mmio.read_u32(RTC_CNTL_OPTIONS0_REG);
-    mmio.write_u32(RTC_CNTL_OPTIONS0_REG, opt | RTC_CNTL_SW_SYS_RST);
+    let opt = mmio.read_u32(WdtReg::RtcCntlOptions0);
+    mmio.write_u32(WdtReg::RtcCntlOptions0, opt | RTC_CNTL_SW_SYS_RST);
 }
 
 /// Triggers an immediate software system reset via `RTC_CNTL_OPTIONS0_REG` and
@@ -257,23 +401,75 @@ pub fn sw_reset_and_halt<M: WdtMmio>(mmio: &mut M) -> ! {
 }
 
 #[cfg(target_arch = "xtensa")]
-/// Real hardware MMIO accessor for Xtensa Wdt and RTC registers.
-pub struct XtensaWdtMmio;
+use core::marker::PhantomData;
+#[cfg(target_arch = "xtensa")]
+use core::sync::atomic::{AtomicBool, Ordering};
+
+#[cfg(target_arch = "xtensa")]
+static XTENSA_WDT_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(target_arch = "xtensa")]
+/// Real hardware MMIO singleton accessor for Xtensa WDT, RTC, and APP CPU
+/// reset registers (`!Send + !Sync`).
+#[derive(Debug)]
+pub struct XtensaWdtMmio {
+    _private: (),
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+#[cfg(target_arch = "xtensa")]
+impl XtensaWdtMmio {
+    /// Claims exclusive ownership of the Xtensa WDT/RTC MMIO singleton.
+    ///
+    /// Returns `None` if the singleton has already been claimed.
+    #[must_use]
+    pub fn take() -> Option<Self> {
+        if XTENSA_WDT_MMIO_TAKEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(Self {
+                _private: (),
+                _not_send_sync: PhantomData,
+            })
+        } else {
+            None
+        }
+    }
+
+    /// Creates an unsynchronized handle to the WDT/RTC MMIO registers.
+    ///
+    /// # Safety
+    ///
+    /// Strictly for diverging panic/fault reset paths or non-reentrant
+    /// single-core masked-interrupt WDT feed paths where no concurrent
+    /// read-modify-write or `WDTWPROTECT` unlock sequence is active on another
+    /// `XtensaWdtMmio` handle.
+    #[must_use]
+    pub unsafe fn steal() -> Self {
+        Self {
+            _private: (),
+            _not_send_sync: PhantomData,
+        }
+    }
+}
 
 #[cfg(target_arch = "xtensa")]
 impl WdtMmio for XtensaWdtMmio {
     #[inline]
-    fn read_u32(&self, addr: u32) -> u32 {
+    fn read_u32(&self, reg: WdtReg) -> u32 {
         // JUSTIFICATION: Reading hardware MMIO registers on physical Xtensa SoC.
-        // SAFETY: Address must be a valid 4-byte aligned ESP32 MMIO register.
-        unsafe { core::ptr::read_volatile(addr as *const u32) }
+        // SAFETY: `WdtReg` is a closed enum whose variants are verified at
+        // compile time to be non-null, 4-byte-aligned ESP32 MMIO registers.
+        unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
     }
 
     #[inline]
-    fn write_u32(&mut self, addr: u32, val: u32) {
+    fn write_u32(&mut self, reg: WdtReg, val: u32) {
         // JUSTIFICATION: Writing hardware MMIO registers on physical Xtensa SoC.
-        // SAFETY: Address must be a valid 4-byte aligned ESP32 MMIO register.
-        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+        // SAFETY: `WdtReg` is a closed enum whose variants are verified at
+        // compile time to be non-null, 4-byte-aligned ESP32 MMIO registers.
+        unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
     }
 }
 
@@ -283,13 +479,15 @@ mod tests {
 
     const ISO_UNRELATED_BITS: u32 = 0x8000_0055;
     const PWC_UNRELATED_BITS: u32 = 0x0010_00AA;
-    const OPT_UNRELATED_BITS: u32 = 0x0000_005A;
+    const OPT_UNRELATED_BITS: u32 = 0x0000_0058;
+    const STALL_UNRELATED_BITS: u32 = 0xC000_0015;
 
     struct MockWdtMmio {
         iso_val: u32,
         pwc_val: u32,
         opt_val: u32,
-        log: [(u32, u32); 16],
+        stall_val: u32,
+        log: [(WdtReg, u32); 20],
         log_len: usize,
     }
 
@@ -298,32 +496,69 @@ mod tests {
             Self {
                 iso_val: ISO_UNRELATED_BITS | (1 << 29), // WIFI_FORCE_NOISO initially set
                 pwc_val: PWC_UNRELATED_BITS | (1 << 18), // WIFI_FORCE_PU initially set
-                opt_val: OPT_UNRELATED_BITS,
-                log: [(0, 0); 16],
+                opt_val: OPT_UNRELATED_BITS | 0x2,       // stale APPCPU_C0 stall bits set
+                stall_val: STALL_UNRELATED_BITS | (0x21 << 20), // stale APPCPU_C1 stall bits set
+                log: [(WdtReg::RtcCntlStore0, 0); 20],
                 log_len: 0,
             }
         }
     }
 
     impl WdtMmio for MockWdtMmio {
-        fn read_u32(&self, addr: u32) -> u32 {
-            match addr {
-                RTC_CNTL_DIG_ISO_REG => self.iso_val,
-                RTC_CNTL_DIG_PWC_REG => self.pwc_val,
-                RTC_CNTL_OPTIONS0_REG => self.opt_val,
+        fn read_u32(&self, reg: WdtReg) -> u32 {
+            match reg {
+                WdtReg::RtcCntlDigIso => self.iso_val,
+                WdtReg::RtcCntlDigPwc => self.pwc_val,
+                WdtReg::RtcCntlOptions0 => self.opt_val,
+                WdtReg::RtcCntlSwCpuStall => self.stall_val,
                 _ => 0,
             }
         }
 
-        fn write_u32(&mut self, addr: u32, val: u32) {
+        fn write_u32(&mut self, reg: WdtReg, val: u32) {
             assert!(
                 self.log_len < self.log.len(),
                 "MockWdtMmio write log overflowed capacity ({})",
                 self.log.len()
             );
-            self.log[self.log_len] = (addr, val);
+            self.log[self.log_len] = (reg, val);
             self.log_len += 1;
         }
+    }
+
+    #[test]
+    fn test_hold_app_cpu_in_reset_sequence() {
+        let mut mock = MockWdtMmio::new();
+        hold_app_cpu_in_reset(&mut mock);
+
+        assert_eq!(mock.log_len, 4);
+        assert_eq!(
+            mock.log[0],
+            (WdtReg::DportAppCpuCtrlA, DPORT_APPCPU_RESETTING)
+        );
+        assert_eq!(mock.log[1], (WdtReg::DportAppCpuCtrlB, 0));
+        assert_eq!(mock.log[2], (WdtReg::RtcCntlOptions0, OPT_UNRELATED_BITS));
+        assert_eq!(
+            mock.log[3],
+            (WdtReg::RtcCntlSwCpuStall, STALL_UNRELATED_BITS)
+        );
+    }
+
+    #[test]
+    fn test_configure_brownout_and_isolation_standalone() {
+        let mut mock = MockWdtMmio::new();
+        configure_brownout_and_isolation(&mut mock);
+
+        assert_eq!(mock.log_len, 3);
+        assert_eq!(
+            mock.log[0],
+            (WdtReg::RtcCntlDigIso, ISO_UNRELATED_BITS | (1 << 28))
+        );
+        assert_eq!(
+            mock.log[1],
+            (WdtReg::RtcCntlDigPwc, PWC_UNRELATED_BITS | (1 << 17))
+        );
+        assert_eq!(mock.log[2], (WdtReg::RtcCntlBrownOut, BROWN_OUT_BOOT_CFG));
     }
 
     #[test]
@@ -331,37 +566,49 @@ mod tests {
         let mut mock = MockWdtMmio::new();
         configure_watchdogs_and_isolation(&mut mock);
 
+        // Verify APP CPU reset, clock gate, and stall cleanup run first.
+        assert_eq!(
+            mock.log[0],
+            (WdtReg::DportAppCpuCtrlA, DPORT_APPCPU_RESETTING)
+        );
+        assert_eq!(mock.log[1], (WdtReg::DportAppCpuCtrlB, 0));
+        assert_eq!(mock.log[2], (WdtReg::RtcCntlOptions0, OPT_UNRELATED_BITS));
+        assert_eq!(
+            mock.log[3],
+            (WdtReg::RtcCntlSwCpuStall, STALL_UNRELATED_BITS)
+        );
+
         // Verify MWDT unlock, disable, lock.
-        assert_eq!(mock.log[0], (TIMG0_WDTWPROTECT_REG, RTC_WDT_WKEY));
-        assert_eq!(mock.log[1], (TIMG0_WDTCONFIG0_REG, 0));
-        assert_eq!(mock.log[2], (TIMG0_WDTWPROTECT_REG, 0));
+        assert_eq!(mock.log[4], (WdtReg::Timg0WdtWprotect, RTC_WDT_WKEY));
+        assert_eq!(mock.log[5], (WdtReg::Timg0WdtConfig0, 0));
+        assert_eq!(mock.log[6], (WdtReg::Timg0WdtWprotect, 0));
 
         // Verify RTC WDT arming sequence: unlock, disable, configure stage-0
         // timeout, feed stale counter/stage, enable, re-feed, and relock.
-        assert_eq!(mock.log[3], (RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY));
-        assert_eq!(mock.log[4], (RTC_CNTL_WDTCONFIG0_REG, 0));
+        assert_eq!(mock.log[7], (WdtReg::RtcCntlWdtWprotect, RTC_WDT_WKEY));
+        assert_eq!(mock.log[8], (WdtReg::RtcCntlWdtConfig0, 0));
         assert_eq!(
-            mock.log[5],
-            (RTC_CNTL_WDTCONFIG1_REG, RTC_WDT_BOOT_STG0_TICKS)
+            mock.log[9],
+            (WdtReg::RtcCntlWdtConfig1, RTC_WDT_BOOT_STG0_TICKS)
         );
-        assert_eq!(mock.log[6], (RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED));
-        assert_eq!(mock.log[7], (RTC_CNTL_WDTCONFIG0_REG, RTC_WDT_BOOT_CFG0));
-        assert_eq!(mock.log[8], (RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED));
-        assert_eq!(mock.log[9], (RTC_CNTL_WDTWPROTECT_REG, 0));
+        assert_eq!(mock.log[10], (WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED));
+        assert_eq!(mock.log[11], (WdtReg::RtcCntlWdtConfig0, RTC_WDT_BOOT_CFG0));
+        assert_eq!(mock.log[12], (WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED));
+        assert_eq!(mock.log[13], (WdtReg::RtcCntlWdtWprotect, 0));
 
         // Verify Wi-Fi isolation and power down preserve unrelated register bits.
         assert_eq!(
-            mock.log[10],
-            (RTC_CNTL_DIG_ISO_REG, ISO_UNRELATED_BITS | (1 << 28))
+            mock.log[14],
+            (WdtReg::RtcCntlDigIso, ISO_UNRELATED_BITS | (1 << 28))
         );
         assert_eq!(
-            mock.log[11],
-            (RTC_CNTL_DIG_PWC_REG, PWC_UNRELATED_BITS | (1 << 17))
+            mock.log[15],
+            (WdtReg::RtcCntlDigPwc, PWC_UNRELATED_BITS | (1 << 17))
         );
 
         // Verify Brownout detector.
-        assert_eq!(mock.log[12], (RTC_CNTL_BROWN_OUT_REG, BROWN_OUT_BOOT_CFG));
-        assert_eq!(mock.log_len, 13);
+        assert_eq!(mock.log[16], (WdtReg::RtcCntlBrownOut, BROWN_OUT_BOOT_CFG));
+        assert_eq!(mock.log_len, 17);
     }
 
     #[test]
@@ -378,16 +625,16 @@ mod tests {
         }
 
         impl WdtMmio for StaleRtcWdtMock {
-            fn read_u32(&self, _addr: u32) -> u32 {
+            fn read_u32(&self, _reg: WdtReg) -> u32 {
                 0
             }
 
-            fn write_u32(&mut self, addr: u32, val: u32) {
-                match addr {
-                    RTC_CNTL_WDTWPROTECT_REG => {
+            fn write_u32(&mut self, reg: WdtReg, val: u32) {
+                match reg {
+                    WdtReg::RtcCntlWdtWprotect => {
                         self.unlocked = val == RTC_WDT_WKEY;
                     }
-                    RTC_CNTL_WDTCONFIG0_REG if self.unlocked => {
+                    WdtReg::RtcCntlWdtConfig0 if self.unlocked => {
                         self.cfg0 = val;
                         let enabled = (val & RTC_CNTL_WDT_EN) != 0;
                         let stg0_action = (val >> RTC_CNTL_WDT_STG0_S) & 0x7;
@@ -398,14 +645,14 @@ mod tests {
                             self.spurious_reset = true;
                         }
                     }
-                    RTC_CNTL_WDTCONFIG1_REG if self.unlocked => {
+                    WdtReg::RtcCntlWdtConfig1 if self.unlocked => {
                         self.stg0_hold = val;
                         let enabled = (self.cfg0 & (RTC_CNTL_WDT_EN | (1 << 10))) != 0;
                         if enabled && (self.stage > 0 || self.counter >= self.stg0_hold) {
                             self.spurious_reset = true;
                         }
                     }
-                    RTC_CNTL_WDTFEED_REG if self.unlocked && (val & RTC_CNTL_WDT_FEED) != 0 => {
+                    WdtReg::RtcCntlWdtFeed if self.unlocked && (val & RTC_CNTL_WDT_FEED) != 0 => {
                         self.counter = 0;
                         self.stage = 0;
                     }
@@ -438,15 +685,15 @@ mod tests {
         let mut mock = MockWdtMmio::new();
         record_boot_stage(&mut mock, 0x42);
         assert_eq!(mock.log_len, 1);
-        assert_eq!(mock.log[0], (BOOT_BREADCRUMB_REG, 0x42));
+        assert_eq!(mock.log[0], (WdtReg::RtcCntlStore0, 0x42));
 
         trigger_sw_reset(&mut mock);
         assert_eq!(mock.log_len, 2);
         assert_eq!(
             mock.log[1],
             (
-                RTC_CNTL_OPTIONS0_REG,
-                OPT_UNRELATED_BITS | RTC_CNTL_SW_SYS_RST
+                WdtReg::RtcCntlOptions0,
+                OPT_UNRELATED_BITS | 0x2 | RTC_CNTL_SW_SYS_RST
             )
         );
 
@@ -459,7 +706,7 @@ mod tests {
     fn test_mock_wdt_mmio_panics_on_log_overflow() {
         let mut mock = MockWdtMmio::new();
         for i in 0..=mock.log.len() {
-            mock.write_u32(BOOT_BREADCRUMB_REG, i as u32);
+            mock.write_u32(WdtReg::RtcCntlStore0, i as u32);
         }
     }
 
@@ -526,9 +773,9 @@ mod tests {
         let mut mock = MockWdtMmio::new();
         rtc_wdt_feed(&mut mock);
         assert_eq!(mock.log_len, 3);
-        assert_eq!(mock.log[0], (RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY));
-        assert_eq!(mock.log[1], (RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED));
-        assert_eq!(mock.log[2], (RTC_CNTL_WDTWPROTECT_REG, 0));
+        assert_eq!(mock.log[0], (WdtReg::RtcCntlWdtWprotect, RTC_WDT_WKEY));
+        assert_eq!(mock.log[1], (WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED));
+        assert_eq!(mock.log[2], (WdtReg::RtcCntlWdtWprotect, 0));
     }
 
     #[test]

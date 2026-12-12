@@ -269,6 +269,12 @@ fn validate_linker_script(script: &str) -> Result<(), BuildError> {
         BuildError::MissingDramFloorAssert,
     )?;
     ensure(
+        script.contains("_stack_top = 0x3FFF7FF0;")
+            && script.contains("_stack_size = 0x2000;")
+            && script.contains("_stack_bottom = _stack_top - _stack_size;"),
+        BuildError::MissingStackBoundAssert,
+    )?;
+    ensure(
         script.contains("ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom"),
         BuildError::MissingStackBoundAssert,
     )?;
@@ -396,6 +402,12 @@ mod tests {
         );
         assert_eq!(
             validate_linker_script(&without_stack),
+            Err(BuildError::MissingStackBoundAssert)
+        );
+
+        let altered_stack = LINKER_SCRIPT.replace("_stack_size = 0x2000;", "_stack_size = 0x1000;");
+        assert_eq!(
+            validate_linker_script(&altered_stack),
             Err(BuildError::MissingStackBoundAssert)
         );
     }
