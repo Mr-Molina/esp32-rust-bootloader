@@ -252,30 +252,46 @@ const fn small_sigma1(x: u32) -> u32 {
     x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
 }
 
-/// Pure `#![no_std]` streaming SHA-256 state machine.
+/// Pure `#![no_std]` streaming SHA-256 state machine for `u32`-bounded
+/// SPI flash images.
+///
+/// Per FIPS 180-4, cumulative input length must remain strictly below `2^61`
+/// bytes (`2^64 - 1` bits). If that limit is exceeded, [`Self::try_finalize`]
+/// returns `None` instead of wrapping the 64-bit bit-length suffix.
 #[derive(Debug, Clone)]
-pub struct Sha256 {
+pub(crate) struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
     block_len: usize,
-    total_len: u64,
+    total_bits: Option<u64>,
 }
 
 impl Sha256 {
     /// Creates a new SHA-256 instance with standard initial state.
     #[must_use]
-    pub const fn new() -> Self {
+    pub(crate) const fn new() -> Self {
         Self {
             state: H0,
             block: [0u8; 64],
             block_len: 0,
-            total_len: 0,
+            total_bits: Some(0),
         }
     }
 
     /// Feeds arbitrary data bytes into the hasher.
-    pub fn update(&mut self, data: &[u8]) {
-        self.total_len = self.total_len.saturating_add(data.len() as u64);
+    ///
+    /// Cumulative input across all calls must stay strictly below `2^61` bytes
+    /// (FIPS 180-4 maximum bit length `2^64 - 1`). Exceeding that bound latches
+    /// an internal overflow state so [`Self::try_finalize`] returns `None`.
+    pub(crate) fn update(&mut self, data: &[u8]) {
+        self.total_bits = self.total_bits.and_then(|prev| {
+            (data.len() as u64)
+                .checked_mul(8)
+                .and_then(|delta| prev.checked_add(delta))
+        });
+        if self.total_bits.is_none() {
+            return;
+        }
         let mut offset = 0;
         while offset < data.len() {
             let available = 64 - self.block_len;
@@ -291,10 +307,11 @@ impl Sha256 {
         }
     }
 
-    /// Finalizes the SHA-256 calculation and returns the 32-byte digest.
+    /// Finalizes the SHA-256 calculation and returns the 32-byte digest, or
+    /// `None` if cumulative input length reached or exceeded `2^61` bytes.
     #[must_use]
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len.wrapping_mul(8);
+    pub(crate) fn try_finalize(mut self) -> Option<[u8; 32]> {
+        let bit_len = self.total_bits?;
         self.block[self.block_len] = 0x80;
         self.block_len += 1;
         if self.block_len > 56 {
@@ -314,7 +331,14 @@ impl Sha256 {
         for (i, word) in self.state.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
         }
-        out
+        Some(out)
+    }
+
+    /// Finalizes the SHA-256 calculation for `u32`-bounded inputs (`< 2^61`
+    /// bytes) and returns the 32-byte digest.
+    #[must_use]
+    pub(crate) fn finalize(self) -> [u8; 32] {
+        self.try_finalize().unwrap_or([0u8; 32])
     }
 
     fn process_block(&mut self) {
@@ -655,8 +679,12 @@ const fn span_within(start: u32, end: u32, low: u32, high: u32) -> bool {
 
 #[inline]
 const fn span_overlaps(start: u32, end: u32, low: u32, high: u32) -> bool {
-    if start == end {
+    if start == end && low == high {
+        start == low
+    } else if start == end {
         start >= low && start < high
+    } else if low == high {
+        low >= start && low < end
     } else {
         start < high && end > low
     }
@@ -763,16 +791,16 @@ fn classify_and_check_overlap(
 }
 
 #[inline]
-const fn mmu_page_vspan(load_addr: u32, data_len: u32) -> Option<(u64, u64)> {
+const fn mmu_page_vspan(load_addr: u32, data_len: u32) -> (u64, u64) {
     const PAGE_SIZE: u64 = 0x1_0000;
     const PAGE_MASK: u64 = PAGE_SIZE - 1;
     let v_aligned = (load_addr as u64) & !PAGE_MASK;
     if data_len == 0 {
-        return Some((v_aligned, v_aligned));
+        return (v_aligned, v_aligned);
     }
     let off = (load_addr as u64) & PAGE_MASK;
     let pages = (off + (data_len as u64) + PAGE_MASK) >> 16;
-    Some((v_aligned, v_aligned + pages * PAGE_SIZE))
+    (v_aligned, v_aligned + pages * PAGE_SIZE)
 }
 
 /// Maps an RTC FAST address on the instruction bus (`0x400C_0000..`) onto
@@ -797,7 +825,16 @@ fn check_segment_pairwise_overlap(
         .checked_add(candidate.data_len)
         .ok_or(ImageVerifyError::OutOfBounds)?;
 
+    // Zero-length segments copy zero bytes and map zero MMU pages, so they
+    // cannot clobber RAM, RTC memory, or MMU slots regardless of segment order.
+    if candidate.data_len == 0 {
+        return Ok(());
+    }
+
     for prev in existing.iter().flatten() {
+        if prev.data_len == 0 {
+            continue;
+        }
         match (prev.kind, candidate.kind) {
             (SegmentKind::RamLoad, SegmentKind::RamLoad) => {
                 let prev_end = prev
@@ -827,13 +864,10 @@ fn check_segment_pairwise_overlap(
                 SegmentKind::DromMap | SegmentKind::IromMap,
                 SegmentKind::DromMap | SegmentKind::IromMap,
             ) => {
-                if let (Some((a_lo, a_hi)), Some((b_lo, b_hi))) = (
-                    mmu_page_vspan(prev.load_addr, prev.data_len),
-                    mmu_page_vspan(candidate.load_addr, candidate.data_len),
-                ) {
-                    if a_lo < b_hi && b_lo < a_hi {
-                        return Err(ImageVerifyError::SegmentOverlap);
-                    }
+                let (a_lo, a_hi) = mmu_page_vspan(prev.load_addr, prev.data_len);
+                let (b_lo, b_hi) = mmu_page_vspan(candidate.load_addr, candidate.data_len);
+                if a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi {
+                    return Err(ImageVerifyError::SegmentOverlap);
                 }
             }
             _ => {}
@@ -846,6 +880,9 @@ fn entry_in_verified_executable_segment(
     entry_addr: u32,
     segments: &[Option<VerifiedSegment>; MAX_SEGMENTS],
 ) -> bool {
+    /// Shortest Xtensa LX6 instruction encoding (16-bit narrow instruction).
+    const MIN_XTENSA_INSN_BYTES: u32 = 2;
+
     if !is_valid_executable_addr(entry_addr) {
         return false;
     }
@@ -859,7 +896,9 @@ fn entry_in_verified_executable_segment(
             continue;
         }
         if let Some(seg_end) = seg.load_addr.checked_add(seg.data_len) {
-            if entry_addr >= seg.load_addr && entry_addr < seg_end {
+            if entry_addr >= seg.load_addr
+                && seg_end.saturating_sub(entry_addr) >= MIN_XTENSA_INSN_BYTES
+            {
                 return true;
             }
         }
@@ -878,6 +917,9 @@ pub fn verify_app_image<F: FlashIo>(
     if part_size < 24 {
         return Err(ImageVerifyError::OutOfBounds);
     }
+    let part_end = part_offset
+        .checked_add(part_size)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
 
     let mut bounce = AlignedBounce64::new();
     flash.read(part_offset, &mut bounce.bytes[..24])?;
@@ -1058,40 +1100,42 @@ pub fn verify_app_image<F: FlashIo>(
         .ok_or(ImageVerifyError::OutOfBounds)?;
     flash.read(hash_flash_addr, &mut bounce.bytes[..32])?;
     let expected_hash = &bounce.bytes[..32];
-    let computed_hash = sha256.finalize();
+    let computed_hash = sha256.try_finalize().ok_or(ImageVerifyError::OutOfBounds)?;
     if computed_hash != expected_hash {
         return Err(ImageVerifyError::HashMismatch);
     }
     rel_cursor = hash_end;
 
+    let image_end_offset = part_offset
+        .checked_add(rel_cursor)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+
     // Reject non-erased trailing unverified bytes immediately following the
-    // SHA-256 trailer up to the end of the sector holding the trailer
-    // (clamped to `part_size`). ESP-IDF does not inspect these bytes at all;
-    // this stricter check is kept for the partially used last sector only.
-    // A trailer that ends exactly on a 4 KiB boundary leaves nothing to
-    // check: the following sector is not part of the image (it may hold e.g.
-    // an `espsecure` signature block) and must not be required to be erased.
+    // SHA-256 trailer up to the end of the physical 4 KiB flash sector holding
+    // the trailer (clamped to `part_end`). ESP-IDF does not inspect these bytes
+    // at all; this stricter check is kept for the partially used last sector
+    // only. A trailer that ends exactly on a physical 4 KiB boundary leaves
+    // nothing to check: the following sector is not part of the image (it may
+    // hold e.g. an `espsecure` signature block) and must not be required to be
+    // erased.
     const SECTOR_BYTES: u32 = 4096;
-    if rel_cursor < part_size && (rel_cursor & (SECTOR_BYTES - 1)) != 0 {
-        let next_sector_boundary = rel_cursor
+    if image_end_offset < part_end && (image_end_offset & (SECTOR_BYTES - 1)) != 0 {
+        let next_sector_boundary = image_end_offset
             .checked_add(SECTOR_BYTES)
-            .map_or(part_size, |v| (v & !(SECTOR_BYTES - 1)).min(part_size));
-        let mut tail_cursor = rel_cursor;
-        while tail_cursor < next_sector_boundary {
+            .map_or(part_end, |v| (v & !(SECTOR_BYTES - 1)).min(part_end));
+        let mut tail_addr = image_end_offset;
+        while tail_addr < next_sector_boundary {
             let chunk_len = core::cmp::min(
-                (next_sector_boundary - tail_cursor) as usize,
+                (next_sector_boundary - tail_addr) as usize,
                 bounce.bytes.len(),
             );
-            let tail_addr = part_offset
-                .checked_add(tail_cursor)
-                .ok_or(ImageVerifyError::OutOfBounds)?;
             flash.read(tail_addr, &mut bounce.bytes[..chunk_len])?;
             for &b in &bounce.bytes[..chunk_len] {
                 if b != 0xFF {
                     return Err(ImageVerifyError::TrailingBytes);
                 }
             }
-            tail_cursor = tail_cursor
+            tail_addr = tail_addr
                 .checked_add(chunk_len as u32)
                 .ok_or(ImageVerifyError::OutOfBounds)?;
         }
@@ -1100,10 +1144,6 @@ pub fn verify_app_image<F: FlashIo>(
     if !entry_in_verified_executable_segment(entry_addr, &segments) {
         return Err(ImageVerifyError::InvalidEntryAddress);
     }
-
-    let image_end_offset = part_offset
-        .checked_add(rel_cursor)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
 
     Ok(VerifiedImage {
         entry_addr,
@@ -1982,5 +2022,205 @@ mod tests {
             .expect("write next sector");
         let verified = verify_app_image(&mut flash, 0, 8192).expect("aligned trailer accepted");
         assert_eq!(verified.image_end_offset(), 4096);
+    }
+
+    #[test]
+    fn test_span_overlaps_is_symmetric_for_empty_intervals() {
+        let cases = [
+            ((0x3FFB_0000, 0x3FFB_0000), (0x3FFB_0000, 0x3FFB_0100), true),
+            ((0x3FFB_0004, 0x3FFB_0004), (0x3FFB_0000, 0x3FFB_0100), true),
+            (
+                (0x3FFB_0100, 0x3FFB_0100),
+                (0x3FFB_0000, 0x3FFB_0100),
+                false,
+            ),
+            ((0x3FFB_0000, 0x3FFB_0000), (0x3FFB_0000, 0x3FFB_0000), true),
+            (
+                (0x3FFB_0000, 0x3FFB_0000),
+                (0x3FFB_0004, 0x3FFB_0004),
+                false,
+            ),
+        ];
+        for ((a0, a1), (b0, b1), expected) in cases {
+            assert_eq!(span_overlaps(a0, a1, b0, b1), expected);
+            assert_eq!(span_overlaps(b0, b1, a0, a1), expected);
+        }
+    }
+
+    #[test]
+    fn test_zero_length_segments_pairwise_overlap_is_symmetric() {
+        let ram_non_empty =
+            VerifiedSegment::new_for_test(32, 0x3FFB_0000, 0x100, SegmentKind::RamLoad);
+        let ram_empty_start =
+            VerifiedSegment::new_for_test(32, 0x3FFB_0000, 0, SegmentKind::RamLoad);
+        let ram_empty_mid = VerifiedSegment::new_for_test(32, 0x3FFB_0004, 0, SegmentKind::RamLoad);
+
+        assert_eq!(
+            check_segment_pairwise_overlap(&[Some(ram_non_empty)], &ram_empty_start),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_pairwise_overlap(&[Some(ram_empty_start)], &ram_non_empty),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_pairwise_overlap(&[Some(ram_non_empty)], &ram_empty_mid),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_pairwise_overlap(&[Some(ram_empty_mid)], &ram_non_empty),
+            Ok(())
+        );
+
+        let rtc_non_empty =
+            VerifiedSegment::new_for_test(32, SOC_RTC_DRAM_LOW, 0x100, SegmentKind::RtcLoad);
+        let rtc_empty_alias =
+            VerifiedSegment::new_for_test(32, SOC_RTC_IRAM_LOW, 0, SegmentKind::RtcLoad);
+        assert_eq!(
+            check_segment_pairwise_overlap(&[Some(rtc_non_empty)], &rtc_empty_alias),
+            Ok(())
+        );
+        assert_eq!(
+            check_segment_pairwise_overlap(&[Some(rtc_empty_alias)], &rtc_non_empty),
+            Ok(())
+        );
+
+        let drom_two_pages =
+            VerifiedSegment::new_for_test(0, 0x3F40_0000, 0x2_0000, SegmentKind::DromMap);
+        let drom_empty_p0 = VerifiedSegment::new_for_test(0, 0x3F40_0000, 0, SegmentKind::DromMap);
+        let drom_empty_p1 = VerifiedSegment::new_for_test(0, 0x3F41_0000, 0, SegmentKind::DromMap);
+        for empty in [drom_empty_p0, drom_empty_p1] {
+            assert_eq!(
+                check_segment_pairwise_overlap(&[Some(drom_two_pages)], &empty),
+                Ok(())
+            );
+            assert_eq!(
+                check_segment_pairwise_overlap(&[Some(empty)], &drom_two_pages),
+                Ok(())
+            );
+        }
+        // Non-empty DROM page conflict still fails symmetrically.
+        let drom_p1 = VerifiedSegment::new_for_test(0, 0x3F41_0000, 0x100, SegmentKind::DromMap);
+        assert_eq!(
+            check_segment_pairwise_overlap(&[Some(drom_two_pages)], &drom_p1),
+            Err(ImageVerifyError::SegmentOverlap)
+        );
+        assert_eq!(
+            check_segment_pairwise_overlap(&[Some(drom_p1)], &drom_two_pages),
+            Err(ImageVerifyError::SegmentOverlap)
+        );
+    }
+
+    #[test]
+    fn test_sha256_detects_bit_length_overflow() {
+        let mut hasher = Sha256::new();
+        hasher.total_bits = Some(u64::MAX - 8);
+        hasher.update(&[0xAA, 0xBB]);
+        assert!(hasher.try_finalize().is_none());
+    }
+
+    #[test]
+    fn test_entry_addr_requires_at_least_two_bytes_inside_exec_segment() {
+        let iram_payload = [0x22u8; 64];
+        let seg_start = 0x4008_0000u32;
+        let seg_end = seg_start + iram_payload.len() as u32;
+
+        // entry_addr == seg_end - 1 leaves only 1 byte inside the segment: rejected.
+        let (img_bad, len_bad) = build_test_image(seg_end - 1, true, &[(seg_start, &iram_payload)]);
+        let mut flash_bad = MockFlash::<2>::new();
+        flash_bad.write_raw(0, &img_bad[..len_bad]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash_bad, 0, 8192),
+            Err(ImageVerifyError::InvalidEntryAddress)
+        );
+
+        // entry_addr == seg_end - 2 leaves a full 16-bit narrow Xtensa instruction: accepted.
+        let (img_ok, len_ok) = build_test_image(seg_end - 2, true, &[(seg_start, &iram_payload)]);
+        let mut flash_ok = MockFlash::<2>::new();
+        flash_ok.write_raw(0, &img_ok[..len_ok]).expect("write");
+        let verified = verify_app_image(&mut flash_ok, 0, 8192).expect("seg_end - 2 accepted");
+        assert_eq!(verified.entry_addr(), seg_end - 2);
+    }
+
+    #[test]
+    fn test_verify_app_image_rejects_part_offset_plus_size_overflow_upfront() {
+        struct PanicOnReadFlash;
+        impl FlashIo for PanicOnReadFlash {
+            fn read(&mut self, _offset: u32, _buf: &mut [u8]) -> Result<(), FlashError> {
+                panic!("flash.read must not be called when part_offset + part_size overflows");
+            }
+            fn erase_sector(&mut self, _sector: u32) -> Result<(), FlashError> {
+                Err(FlashError::OutOfBounds)
+            }
+            fn write(&mut self, _offset: u32, _data: &[u8]) -> Result<(), FlashError> {
+                Err(FlashError::OutOfBounds)
+            }
+        }
+
+        let mut flash = PanicOnReadFlash;
+        assert_eq!(
+            verify_app_image(&mut flash, u32::MAX - 16, 64),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+        assert_eq!(
+            verify_app_image(&mut flash, u32::MAX - 64, 128),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+    }
+
+    #[test]
+    fn test_trailing_sector_check_uses_physical_flash_sector_boundary() {
+        // Case 1: unaligned part_offset = 256, image length = 3840 -> physical
+        // image_end_offset = 4096 (exact physical 4 KiB sector boundary).
+        // 24 (hdr) + 8 (seg hdr) + 3760 (payload) = 3792 -> pad to 3808, + 32 SHA-256 = 3840.
+        let payload_exact = [0x22u8; 3760];
+        let (img_exact, len_exact) =
+            build_test_image(0x4008_0000, true, &[(0x4008_0000, &payload_exact)]);
+        assert_eq!(len_exact, 3840);
+        let mut flash = MockFlash::<3>::new();
+        flash
+            .write_raw(256, &img_exact[..len_exact])
+            .expect("write image");
+        // Non-erased data at physical offset 4096 lies in the next sector and
+        // must be allowed even though rel_cursor (3840) is not 4 KiB aligned.
+        flash
+            .write_raw(4096, &[0xAA; 16])
+            .expect("write next physical sector");
+        let verified =
+            verify_app_image(&mut flash, 256, 8192).expect("physical sector boundary respected");
+        assert_eq!(verified.image_end_offset(), 4096);
+
+        // Case 2: unaligned part_offset = 256, image length = 4096 -> physical
+        // image_end_offset = 4352 (inside physical sector 1: 4096..8192).
+        // Non-erased bytes before physical offset 8192 must be rejected even
+        // though rel_cursor (4096) is a multiple of 4096.
+        let payload_rel_aligned = [0x22u8; 4016];
+        let (img_rel, len_rel) =
+            build_test_image(0x4008_0000, true, &[(0x4008_0000, &payload_rel_aligned)]);
+        assert_eq!(len_rel, 4096);
+        let mut flash_mid = MockFlash::<3>::new();
+        flash_mid
+            .write_raw(256, &img_rel[..len_rel])
+            .expect("write image");
+        flash_mid
+            .write_raw(8191, &[0x55])
+            .expect("write trailing byte inside physical sector 1");
+        assert_eq!(
+            verify_app_image(&mut flash_mid, 256, 8192),
+            Err(ImageVerifyError::TrailingBytes)
+        );
+
+        // Same image with erased physical sector 1 tail and non-erased byte at
+        // physical offset 8192 (start of physical sector 2) is accepted.
+        let mut flash_ok = MockFlash::<3>::new();
+        flash_ok
+            .write_raw(256, &img_rel[..len_rel])
+            .expect("write image");
+        flash_ok
+            .write_raw(8192, &[0x55])
+            .expect("write byte in physical sector 2");
+        let verified_ok =
+            verify_app_image(&mut flash_ok, 256, 8192).expect("physical sector 2 ignored");
+        assert_eq!(verified_ok.image_end_offset(), 4352);
     }
 }

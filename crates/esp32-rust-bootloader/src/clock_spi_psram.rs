@@ -39,7 +39,15 @@ pub const UART0_STATUS_REG: u32 = 0x3FF4_001C;
 pub const UART0_TX_BUSY_MASK: u32 = 0x0FFF_0000;
 
 /// Maximum poll iterations when draining UART0 TX before clock switches.
-const UART0_TX_DRAIN_MAX_POLLS: u32 = 100_000;
+///
+/// Draining a full 128-byte ESP32 UART0 TX FIFO at 115,200 baud (10 bits/byte)
+/// requires ~11.1 ms. At 240 MHz CPU / 80 MHz APB (~50-100 ns per APB read),
+/// 500,000 polls guarantees a worst-case wait exceeding 25 ms (> 15 ms margin)
+/// while remaining strictly bounded.
+const UART0_TX_DRAIN_MAX_POLLS: u32 = 500_000;
+
+/// Maximum 8-bit divisor value supported by `SYSCON_*_TICK_CONF_REG[7:0]`.
+pub const SYSCON_TICK_DIV_MAX: u32 = 0xFF;
 
 /// SPI0 control register (`soc/spi_reg.h`).
 pub const SPI0_CTRL_REG: u32 = 0x3FF4_3008;
@@ -131,13 +139,16 @@ pub const RTC_DIG_DBIAS_WAK_MASK: u32 = 0x7 << 11;
 /// Digital voltage DBIAS setting for 1.25V operation.
 pub const DIG_DBIAS_1V25: u32 = 7;
 
-/// Shift offset for SOC clock selection in `RTC_CNTL_REG`.
+/// Shift offset for SOC clock selection in `RTC_CNTL_CLK_CONF_REG`.
 pub const RTC_SOC_CLK_SEL_SHIFT: u32 = 27;
 
-/// Mask for SOC clock selection in `RTC_CNTL_REG`.
+/// Mask for SOC clock selection in `RTC_CNTL_CLK_CONF_REG`.
 pub const RTC_SOC_CLK_SEL_MASK: u32 = 0x3 << 27;
 
-/// SOC clock source selection setting for PLL.
+/// SOC clock source selection setting for XTAL in `RTC_CNTL_CLK_CONF_REG`.
+pub const RTC_SOC_CLK_XTAL: u32 = 0;
+
+/// SOC clock source selection setting for PLL in `RTC_CNTL_CLK_CONF_REG`.
 pub const RTC_SOC_CLK_PLL: u32 = 1;
 
 /// Mask for CPU period selection in `DPORT_CPU_PER_CONF_REG`.
@@ -160,6 +171,21 @@ pub const IO_MUX_FUN_DRV_MASK: u32 = 0x3 << 10;
 
 /// User command execution trigger bit in `SPI1_CMD_REG`.
 pub const SPI_USR_BIT: u32 = 1 << 18;
+
+/// Mask covering all hardware-cleared command trigger bits `[31:18]` in
+/// `SPI1_CMD_REG` (`soc/spi_reg.h`).
+pub const SPI_CMD_ACTIVE_MASK: u32 = 0xFFFC_0000;
+
+/// Mask covering the SPI finite-state machine status field `SPI_ST` (`[2:0]`)
+/// in `SPI1_EXT2_REG` (`soc/spi_reg.h`); `0` denotes idle.
+pub const SPI_EXT2_ST_MASK: u32 = 0x7;
+
+/// Minimum supported JEDEC flash capacity exponent (`0x16` -> 4 MiB).
+pub const JEDEC_MIN_CAP_EXP: u32 = 0x16;
+
+/// Maximum supported JEDEC flash capacity exponent for ESP32 24-bit SPI NOR
+/// addressing (`0x18` -> 16 MiB).
+pub const JEDEC_MAX_CAP_EXP: u32 = 0x18;
 
 /// Enable user command phase bit in `SPI1_USER_REG`.
 pub const SPI_USR_COMMAND_BIT: u32 = 1 << 31;
@@ -255,6 +281,31 @@ pub struct RomSpiflashChip {
     pub status_mask: u32,
 }
 
+/// Typed error returned by SPI1 RDID probing and flash attachment routines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ClockSpiError {
+    /// Caller supplied a zero poll budget.
+    InvalidPollBound,
+    /// SPI1 command trigger or FSM failed to report idle within the poll bound.
+    SpiBusyTimeout,
+    /// Decoded 24-bit JEDEC RDID failed validation.
+    InvalidRdid,
+    /// JEDEC capacity byte is outside ESP32's supported 4 MiB..=16 MiB range.
+    UnsupportedFlashSize,
+    /// Mask ROM SPI flash helper returned a non-zero error status.
+    RomSpiError,
+}
+
+/// Result of checking and optionally switching the SOC clock from PLL to XTAL.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct XtalSwitchResult {
+    /// `true` if `RTC_SOC_CLK_SEL` was `RTC_SOC_CLK_PLL` and switched to XTAL.
+    pub switched_from_pll: bool,
+    /// `true` if UART0 TX drained within the bounded poll budget (or no switch
+    /// was needed).
+    pub uart_drained: bool,
+}
+
 /// Abstract MMIO read/write access for Clock and SPI registers.
 pub trait ClockMmio {
     /// Reads a 32-bit value from the specified MMIO register address.
@@ -334,6 +385,7 @@ pub const fn is_allowed_clock_mmio_reg(addr: u32) -> bool {
 /// Polls `UART0_STATUS_REG` until the TX FIFO and transmitter FSM report idle.
 ///
 /// Bounded to [`UART0_TX_DRAIN_MAX_POLLS`] iterations to avoid infinite hangs.
+#[must_use]
 pub fn drain_uart0_tx_mmio<M: ClockMmio>(mmio: &M) -> bool {
     let mut i = 0;
     while i < UART0_TX_DRAIN_MAX_POLLS {
@@ -346,9 +398,30 @@ pub fn drain_uart0_tx_mmio<M: ClockMmio>(mmio: &M) -> bool {
 }
 
 /// Returns `true` if a byte-swapped 24-bit JEDEC RDID value is valid.
+///
+/// Rejects all-zeros (`0`), all-ones (`0x00FF_FFFF`), and any value with
+/// non-zero bits in upper byte `[31:24]`.
 #[must_use]
 pub const fn is_valid_rdid(rdid: u32) -> bool {
-    rdid != 0 && rdid != 0x00FF_FFFF
+    rdid != 0 && rdid < 0x00FF_FFFF
+}
+
+/// Decodes flash chip size in bytes from a byte-swapped 24-bit JEDEC RDID
+/// (`0x00MM_TTCC`).
+///
+/// Returns `Some(1u32 << cap_exp)` for supported ESP32 24-bit SPI NOR
+/// capacities in `4 MiB..=16 MiB` (`cap_exp` in `0x16..=0x18`), and `None`
+/// for invalid RDIDs, `< 4 MiB` chips, or `> 16 MiB` capacities.
+#[must_use]
+pub const fn decode_jedec_flash_size(rdid: u32) -> Option<u32> {
+    if !is_valid_rdid(rdid) {
+        return None;
+    }
+    let cap_exp = rdid & 0xFF;
+    if cap_exp < JEDEC_MIN_CAP_EXP || cap_exp > JEDEC_MAX_CAP_EXP {
+        return None;
+    }
+    Some(1u32 << cap_exp)
 }
 
 /// Extracts the 4-bit ESP32 chip package version from `EFUSE_BLK0_RDATA3_REG`.
@@ -362,11 +435,52 @@ pub const fn decode_efuse_pkg_ver(rdata3: u32) -> u32 {
     low3 | (bit3 << 3)
 }
 
-/// Returns the `SYSCON_*_TICK_CONF` REF_TICK divisor (`clk_mhz - 1`) that
-/// derives a 1 MHz REF_TICK from a `clk_mhz` source clock; `0` for `0`.
+/// Returns `true` if `pkg_ver` is a known external-flash ESP32 package
+/// (D0WDQ6 `0`, D0WDQ5 `1`, or D0WDR2-V3 `7`), consistent with
+/// [`crate::gpio16::gpio16_is_psram_cs`].
+///
+/// Embedded-flash packages (`2`, `4`, `5`, `6`) and reserved or unknown
+/// encodings (`3`, `8..=15`) return `false` so flash pins are left untouched.
+#[must_use]
+pub const fn is_external_flash_pkg(pkg_ver: u32) -> bool {
+    matches!(pkg_ver, 0 | 1 | 7)
+}
+
+/// Returns `true` if SPI flash signals traverse the ESP32 GPIO matrix rather
+/// than direct IO_MUX.
+///
+/// - `spiconfig == 0` on known external-flash packages (`0 | 1 | 7`): `true`.
+/// - `spiconfig == 0` on embedded-flash or unknown packages: `false`.
+/// - `spiconfig == 1` (HSPI direct IO_MUX): `false`.
+/// - `spiconfig > 1` (custom eFuse GPIO-matrix pin assignment): `true`.
+#[must_use]
+pub const fn flash_uses_gpio_matrix(spiconfig: u32, pkg_ver: u32) -> bool {
+    if spiconfig == 0 {
+        is_external_flash_pkg(pkg_ver)
+    } else {
+        spiconfig > 1
+    }
+}
+
+/// Returns the additional dummy cycle length for 40 MHz SPI flash reads
+/// (`ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M` when routed via the GPIO matrix,
+/// `0` on direct IO_MUX).
+#[must_use]
+pub const fn flash_40m_dummy_len_plus(uses_gpio_matrix: bool) -> u8 {
+    if uses_gpio_matrix {
+        ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M
+    } else {
+        0
+    }
+}
+
+/// Returns the 8-bit `SYSCON_*_TICK_CONF` REF_TICK divisor (`clk_mhz - 1`)
+/// that derives a 1 MHz REF_TICK from a `clk_mhz` source clock, clamped to
+/// `0..=0xFF` (`0` for `0`, `0xFF` for `> 256`).
 #[must_use]
 pub const fn ref_tick_divisor(clk_mhz: u32) -> u32 {
     match clk_mhz.checked_sub(1) {
+        Some(div) if div > SYSCON_TICK_DIV_MAX => SYSCON_TICK_DIV_MAX,
         Some(div) => div,
         None => 0,
     }
@@ -378,47 +492,64 @@ pub const fn ref_tick_divisor(clk_mhz: u32) -> u32 {
 /// `xtal_mhz` is the XTAL (current APB) frequency; `pll_apb_mhz` is the APB
 /// frequency once the CPU runs from PLL (80 MHz on ESP32), **not** the raw
 /// PLL VCO frequency (320/480 MHz). E.g. `(40, 80)` writes divisors 39 / 79.
-pub fn configure_ticks<M: ClockMmio>(mmio: &mut M, xtal_mhz: u32, pll_apb_mhz: u32) {
-    let _ = drain_uart0_tx_mmio(mmio);
-    mmio.write_u32(SYSCON_XTAL_TICK_CONF_REG, ref_tick_divisor(xtal_mhz));
-    mmio.write_u32(SYSCON_PLL_TICK_CONF_REG, ref_tick_divisor(pll_apb_mhz));
-    let apb_hz = xtal_mhz.saturating_mul(1_000_000);
-    let clkdiv = uart0_clkdiv_for_115200(apb_hz);
-    mmio.write_u32(UART0_CLKDIV_REG, clkdiv);
+/// Skips writing `UART0_CLKDIV_REG` if the computed divider is `0`.
+/// Returns `true` if UART0 TX drained before updating the clock registers.
+pub fn configure_ticks<M: ClockMmio>(mmio: &mut M, xtal_mhz: u32, pll_apb_mhz: u32) -> bool {
+    configure_ticks_apb(mmio, xtal_mhz, pll_apb_mhz, xtal_mhz)
 }
 
 /// Configures REF_TICK divisors and UART0 divider from APB frequency.
 ///
 /// `pll_apb_mhz` is the APB frequency when clocked from PLL (80 MHz), used for
 /// the PLL REF_TICK divisor; `apb_mhz` is the current APB frequency used for
-/// the UART0 baud divider.
+/// the UART0 baud divider. Divisors are clamped and masked to bits `[7:0]`.
+/// Skips writing `UART0_CLKDIV_REG` if the computed divider is `0`.
+/// Returns `true` if UART0 TX drained before updating the clock registers.
 pub fn configure_ticks_apb<M: ClockMmio>(
     mmio: &mut M,
     xtal_mhz: u32,
     pll_apb_mhz: u32,
     apb_mhz: u32,
-) {
-    let _ = drain_uart0_tx_mmio(mmio);
-    mmio.write_u32(SYSCON_XTAL_TICK_CONF_REG, ref_tick_divisor(xtal_mhz));
-    mmio.write_u32(SYSCON_PLL_TICK_CONF_REG, ref_tick_divisor(pll_apb_mhz));
+) -> bool {
+    let drained = drain_uart0_tx_mmio(mmio);
+    mmio.write_u32(
+        SYSCON_XTAL_TICK_CONF_REG,
+        ref_tick_divisor(xtal_mhz) & SYSCON_TICK_DIV_MAX,
+    );
+    mmio.write_u32(
+        SYSCON_PLL_TICK_CONF_REG,
+        ref_tick_divisor(pll_apb_mhz) & SYSCON_TICK_DIV_MAX,
+    );
     let apb_hz = apb_mhz.saturating_mul(1_000_000);
     let clkdiv = uart0_clkdiv_for_115200(apb_hz);
-    mmio.write_u32(UART0_CLKDIV_REG, clkdiv);
+    if clkdiv != 0 {
+        mmio.write_u32(UART0_CLKDIV_REG, clkdiv);
+    }
+    drained
 }
 
 /// Configures both `SPI0` (cache) and `SPI1` (Mask ROM flash operations) MMIO
 /// read mode, address/dummy lengths, and CS timing for 40 MHz DIO flash
 /// operation without resetting flash pin attachments.
-pub fn configure_spi_flash_40m_dio_mmio<M: ClockMmio>(mmio: &mut M) {
+///
+/// When `uses_gpio_matrix` is `true`, adds `ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M`
+/// (`+1` dummy cycle) to compensate for GPIO-matrix MISO routing delay; when
+/// `false` (direct IO_MUX / embedded-flash packages), uses `0` extra dummy
+/// cycles.
+pub fn configure_spi_flash_40m_dio_mmio_with_routing<M: ClockMmio>(
+    mmio: &mut M,
+    uses_gpio_matrix: bool,
+) {
     let ctrl_clear_mask = SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL;
     let ctrl_set_mask = SPI_FASTRD_MODE | SPI_FREAD_DIO;
     let user1_mask = SPI_USR_ADDR_BITLEN_MASK | SPI_USR_DUMMY_CYCLELEN_MASK;
+    let dummy_plus = u32::from(flash_40m_dummy_len_plus(uses_gpio_matrix));
 
     let spi0_ctrl = mmio.read_u32(SPI0_CTRL_REG);
     let spi0_ctrl_next = (spi0_ctrl & !ctrl_clear_mask) | ctrl_set_mask;
     mmio.write_u32(SPI0_CTRL_REG, spi0_ctrl_next);
 
-    let spi0_dio_dummy = SPI0_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
+    let spi0_dio_dummy = SPI0_R_DIO_DUMMY_CYCLELEN + dummy_plus;
     let spi0_user1 = mmio.read_u32(SPI0_USER1_REG);
     let spi0_user1_next = (spi0_user1 & !user1_mask)
         | (SPI0_R_DIO_ADDR_BITSLEN << SPI_USR_ADDR_BITLEN_SHIFT)
@@ -438,7 +569,7 @@ pub fn configure_spi_flash_40m_dio_mmio<M: ClockMmio>(mmio: &mut M) {
     let spi1_ctrl_next = (spi1_ctrl & !ctrl_clear_mask) | ctrl_set_mask;
     mmio.write_u32(SPI1_CTRL_REG, spi1_ctrl_next);
 
-    let spi1_dio_dummy = SPI1_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
+    let spi1_dio_dummy = SPI1_R_DIO_DUMMY_CYCLELEN + dummy_plus;
     let spi1_user1 = mmio.read_u32(SPI1_USER1_REG);
     let spi1_user1_next = (spi1_user1 & !user1_mask)
         | (SPI1_R_DIO_ADDR_BITSLEN << SPI_USR_ADDR_BITLEN_SHIFT)
@@ -453,6 +584,15 @@ pub fn configure_spi_flash_40m_dio_mmio<M: ClockMmio>(mmio: &mut M) {
     let spi1_ctrl2 = mmio.read_u32(SPI1_CTRL2_REG);
     let spi1_ctrl2_next = (spi1_ctrl2 & !SPI_SETUP_HOLD_TIME_MASK) | SPI_HOLD_TIME_1_CYCLE;
     mmio.write_u32(SPI1_CTRL2_REG, spi1_ctrl2_next);
+}
+
+/// Configures both `SPI0` and `SPI1` for 40 MHz DIO flash operation assuming
+/// GPIO-matrix routing (`+1` extra dummy cycle).
+///
+/// For packages or `spiconfig` modes that use direct IO_MUX, call
+/// [`configure_spi_flash_40m_dio_mmio_with_routing`] with `false`.
+pub fn configure_spi_flash_40m_dio_mmio<M: ClockMmio>(mmio: &mut M) {
+    configure_spi_flash_40m_dio_mmio_with_routing(mmio, true);
 }
 
 /// Swaps byte order of 24-bit raw RDID value read from flash.
@@ -498,20 +638,54 @@ pub fn bbpll_set_dbias_240m_mmio<M: ClockMmio>(mmio: &mut M) {
     mmio.write_u32(RTC_CNTL_REG, next);
 }
 
+/// Switches SOC clock source from PLL back to XTAL (`40 MHz`) if currently
+/// running on PLL, preventing live CPU clock glitches before BBPLL I2C
+/// reconfiguration.
+///
+/// Drains UART0 TX before mutating `RTC_CNTL_CLK_CONF_REG`, selects XTAL
+/// (`0`), and updates the UART0 divider for 40 MHz APB.
+#[must_use]
+pub fn switch_cpu_to_xtal_if_pll_mmio<M: ClockMmio>(mmio: &mut M) -> XtalSwitchResult {
+    let clk_conf = mmio.read_u32(RTC_CNTL_CLK_CONF_REG);
+    let current_sel = (clk_conf & RTC_SOC_CLK_SEL_MASK) >> RTC_SOC_CLK_SEL_SHIFT;
+    if current_sel != RTC_SOC_CLK_PLL {
+        return XtalSwitchResult {
+            switched_from_pll: false,
+            uart_drained: true,
+        };
+    }
+
+    let drained_pre = drain_uart0_tx_mmio(mmio);
+    let clk_conf_next =
+        (clk_conf & !RTC_SOC_CLK_SEL_MASK) | (RTC_SOC_CLK_XTAL << RTC_SOC_CLK_SEL_SHIFT);
+    mmio.write_u32(RTC_CNTL_CLK_CONF_REG, clk_conf_next);
+    let drained_ticks = configure_ticks_apb(mmio, 40, 80, 40);
+
+    XtalSwitchResult {
+        switched_from_pll: true,
+        uart_drained: drained_pre && drained_ticks,
+    }
+}
+
 /// Switches CPU clock to 240 MHz PLL and updates APB tick divider.
-pub fn switch_cpu_240m_pll_mmio<M: ClockMmio>(mmio: &mut M) {
-    let _ = drain_uart0_tx_mmio(mmio);
+///
+/// Returns `true` if UART0 TX drained within the bounded poll budget before
+/// updating clock and baud registers.
+pub fn switch_cpu_240m_pll_mmio<M: ClockMmio>(mmio: &mut M) -> bool {
+    let drained_pre = drain_uart0_tx_mmio(mmio);
 
     let dport = mmio.read_u32(DPORT_CPU_PER_CONF_REG);
     let dport_next = (dport & !DPORT_CPUPERIOD_SEL_MASK) | DPORT_CPUPERIOD_240M;
     mmio.write_u32(DPORT_CPU_PER_CONF_REG, dport_next);
 
-    configure_ticks_apb(mmio, 40, 80, 80);
+    let drained_ticks = configure_ticks_apb(mmio, 40, 80, 80);
 
     let clk_conf = mmio.read_u32(RTC_CNTL_CLK_CONF_REG);
     let clk_conf_next =
         (clk_conf & !RTC_SOC_CLK_SEL_MASK) | (RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT);
     mmio.write_u32(RTC_CNTL_CLK_CONF_REG, clk_conf_next);
+
+    drained_pre && drained_ticks
 }
 
 /// Configures IO MUX pin routing and drive strength for SPI flash interface.
@@ -544,19 +718,49 @@ pub fn spi1_setup_rdid_mmio<M: ClockMmio>(mmio: &mut M) {
     mmio.write_u32(SPI1_MISO_DLEN_REG, 23);
 }
 
+/// Polls `SPI1_CMD_REG` trigger bits `[31:18]` and `SPI1_EXT2_REG` FSM state
+/// `[2:0]` until both report idle, bounded by `max_polls`.
+#[must_use]
+fn wait_spi1_idle_mmio<M: ClockMmio>(mmio: &M, max_polls: u32) -> bool {
+    let mut i = 0;
+    while i < max_polls {
+        let cmd_idle = (mmio.read_u32(SPI1_CMD_REG) & SPI_CMD_ACTIVE_MASK) == 0;
+        let fsm_idle = (mmio.read_u32(SPI1_EXT2_REG) & SPI_EXT2_ST_MASK) == 0;
+        if cmd_idle && fsm_idle {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Executes a bounded SPI1 JEDEC RDID (`0x9F`) transfer, saving and restoring
 /// `SPI1_CTRL`, `SPI1_USER*`, `SPI1_MOSI_DLEN`, and `SPI1_MISO_DLEN`.
 ///
 /// # Errors
 ///
-/// Returns `Err(())` if `SPI_USR_BIT` fails to clear within `max_polls`; in
-/// that case the saved registers are deliberately **not** restored (the
-/// transfer is still pending, so SPI1 is not reconfigured underneath it) and
-/// SPI1 is left in the RDID setup state written by [`spi1_setup_rdid_mmio`]
-/// with `SPI_USR_BIT` set. Also returns `Err(())`, after restoring registers,
-/// if the decoded 24-bit JEDEC ID is invalid (`0` or `0x00FF_FFFF`).
-#[allow(clippy::result_unit_err)]
-pub fn spi1_read_rdid_mmio<M: ClockMmio>(mmio: &mut M, max_polls: u32) -> Result<u32, ()> {
+/// - [`ClockSpiError::InvalidPollBound`] if `max_polls == 0` (returns before
+///   reading or mutating any SPI1 register).
+/// - [`ClockSpiError::SpiBusyTimeout`] if SPI1 command triggers or FSM fail to
+///   report idle before setup or after launching `SPI_USR_BIT`. On a
+///   post-launch timeout, saved registers are deliberately **not** restored
+///   while the hardware transfer is still pending, leaving SPI1 in the RDID
+///   setup state written by [`spi1_setup_rdid_mmio`] with `SPI_USR_BIT` set.
+/// - [`ClockSpiError::InvalidRdid`], after restoring saved registers, if the
+///   decoded 24-bit JEDEC ID is invalid (`0`, `0x00FF_FFFF`, or upper bits
+///   set).
+pub fn spi1_read_rdid_mmio<M: ClockMmio>(
+    mmio: &mut M,
+    max_polls: u32,
+) -> Result<u32, ClockSpiError> {
+    if max_polls == 0 {
+        return Err(ClockSpiError::InvalidPollBound);
+    }
+
+    if !wait_spi1_idle_mmio(mmio, max_polls) {
+        return Err(ClockSpiError::SpiBusyTimeout);
+    }
+
     let saved_ctrl = mmio.read_u32(SPI1_CTRL_REG);
     let saved_user = mmio.read_u32(SPI1_USER_REG);
     let saved_user1 = mmio.read_u32(SPI1_USER1_REG);
@@ -566,21 +770,12 @@ pub fn spi1_read_rdid_mmio<M: ClockMmio>(mmio: &mut M, max_polls: u32) -> Result
 
     spi1_setup_rdid_mmio(mmio);
     mmio.write_u32(SPI1_W0_REG, 0);
-    let cmd = mmio.read_u32(SPI1_CMD_REG) | SPI_USR_BIT;
-    mmio.write_u32(SPI1_CMD_REG, cmd);
+    // Write SPI_USR_BIT directly (no RMW) so stray hardware-cleared trigger
+    // bits in SPI1_CMD_REG[31:19] can never be re-triggered.
+    mmio.write_u32(SPI1_CMD_REG, SPI_USR_BIT);
 
-    let mut done = false;
-    let mut i = 0;
-    while i < max_polls {
-        if (mmio.read_u32(SPI1_CMD_REG) & SPI_USR_BIT) == 0 {
-            done = true;
-            break;
-        }
-        i += 1;
-    }
-
-    if !done {
-        return Err(());
+    if !wait_spi1_idle_mmio(mmio, max_polls) {
+        return Err(ClockSpiError::SpiBusyTimeout);
     }
 
     let rdid = swap_rdid_24bit(mmio.read_u32(SPI1_W0_REG));
@@ -592,7 +787,7 @@ pub fn spi1_read_rdid_mmio<M: ClockMmio>(mmio: &mut M, max_polls: u32) -> Result
     mmio.write_u32(SPI1_MISO_DLEN_REG, saved_miso_dlen);
 
     if !is_valid_rdid(rdid) {
-        return Err(());
+        return Err(ClockSpiError::InvalidRdid);
     }
     Ok(rdid)
 }
@@ -630,8 +825,22 @@ extern "C" {
 
 #[cfg(target_arch = "xtensa")]
 /// Configures BBPLL to 240 MHz CPU frequency and 80 MHz APB bus clock.
+///
+/// If the SOC clock is already sourced from PLL (for example after a CPU-only
+/// reset or repeated call), switches `RTC_SOC_CLK_SEL` back to 40 MHz XTAL
+/// and updates Mask ROM frequency tracking before modifying BBPLL I2C
+/// registers.
 pub fn configure_bbpll_240m_apb_80m() {
     let mut mmio = XtensaClockMmio;
+    let xtal_switch = switch_cpu_to_xtal_if_pll_mmio(&mut mmio);
+    if xtal_switch.switched_from_pll {
+        // JUSTIFICATION: Update Mask ROM CPU frequency tracking to 40 MHz XTAL
+        // after switching SOC clock off PLL and before reconfiguring BBPLL.
+        // SAFETY: Fixed ESP32 Mask ROM symbol; CPU is clocked from 40 MHz XTAL.
+        unsafe {
+            ets_update_cpu_frequency_rom(40);
+        }
+    }
     bbpll_clear_pd_mmio(&mut mmio);
     // JUSTIFICATION: Direct Mask ROM calls to configure BBPLL analog I2C
     // registers and update ROM frequency state for 240 MHz operation.
@@ -647,7 +856,7 @@ pub fn configure_bbpll_240m_apb_80m() {
             rom_i2c_writeReg(0x66, 4, reg, val);
         }
         ets_delay_us(160);
-        switch_cpu_240m_pll_mmio(&mut mmio);
+        let _ = switch_cpu_240m_pll_mmio(&mut mmio);
         ets_update_cpu_frequency_rom(240);
         ets_delay_us(30);
     }
@@ -657,16 +866,17 @@ pub fn configure_bbpll_240m_apb_80m() {
 /// Configures `SPI0` and `SPI1` for 40 MHz DIO SPI flash, parks GPIO16
 /// (PSRAM CS#) high to prevent bus contention on packages where GPIO16 is
 /// PSRAM CS# (see [`crate::gpio16::gpio16_is_psram_cs`]; left untouched on
-/// embedded-flash PICO/D2WD packages), attaches GPIO matrix if
-/// unconfigured, and synchronizes the ROM flash chip descriptor.
+/// embedded-flash PICO/D2WD packages), attaches GPIO matrix on known
+/// external-flash packages when `spiconfig == 0`, probes JEDEC RDID at a safe
+/// 20 MHz divider, and synchronizes the ROM flash chip descriptor using the
+/// validated JEDEC capacity (`4 MiB..=16 MiB`).
 ///
 /// # Errors
 ///
-/// Returns `Err(())` if any Mask ROM SPI configuration, RDID probe, or
-/// status check fails. PRO cache is flushed before returning on error paths
-/// once disabled.
-#[allow(clippy::result_unit_err)]
-pub fn attach_flash_4mb_dio() -> Result<(), ()> {
+/// Returns [`ClockSpiError`] if any Mask ROM SPI configuration, RDID probe,
+/// JEDEC capacity check, or idle wait fails. PRO cache is disabled before
+/// touching SPI0/SPI1 and flushed before returning on every exit path.
+pub fn attach_flash_4mb_dio() -> Result<(), ClockSpiError> {
     // Guarantee PSRAM CS# (GPIO16) is deselected high before touching SPI1,
     // only on packages where GPIO16 is PSRAM CS# (self-guarded by eFuse
     // package version inside `init_gpio16_xtensa`).
@@ -675,30 +885,23 @@ pub fn attach_flash_4mb_dio() -> Result<(), ()> {
     // JUSTIFICATION: 2nd-stage bootloader runs in IRAM/DRAM and calibrates
     // SPI flash for 40 MHz DIO mode, GPIO matrix routing, and cache flush.
     // SAFETY: Symbol addresses match fixed ESP32 Mask ROM exports, PRO
-    // cache is disabled during reconfiguration and flushed before return on
+    // cache is disabled before touching SPI0/SPI1 and flushed before return on
     // every exit path, and MMIO accesses target allowlisted registers.
     unsafe {
         let chip_ptr = core::ptr::addr_of_mut!(g_rom_flashchip);
-        if esp_rom_spiflash_wait_idle(chip_ptr) != 0 {
-            return Err(());
-        }
-
         Cache_Read_Disable_rom(0);
-        if esp_rom_spiflash_config_clk(2, 1) != 0 {
+
+        if esp_rom_spiflash_wait_idle(chip_ptr) != 0 {
             Cache_Flush_rom(0);
-            return Err(());
+            return Err(ClockSpiError::RomSpiError);
         }
 
         let mut mmio = XtensaClockMmio;
-        let Ok(device_id) = spi1_read_rdid_mmio(&mut mmio, 100_000) else {
-            Cache_Flush_rom(0);
-            return Err(());
-        };
-        (*chip_ptr).device_id = device_id;
-
         let spiconfig = ets_efuse_get_spiconfig();
         let pkg_ver = decode_efuse_pkg_ver(mmio.read_u32(EFUSE_BLK0_RDATA3_REG));
-        if spiconfig == 0 && !matches!(pkg_ver, 2 | 4 | 5 | 6) {
+        let uses_gpio_matrix = flash_uses_gpio_matrix(spiconfig, pkg_ver);
+
+        if spiconfig == 0 && is_external_flash_pkg(pkg_ver) {
             gpio_matrix_out(11, 5, false, false);
             for (gpio, sig) in [(7, 1), (8, 2), (10, 4), (9, 3)] {
                 gpio_matrix_out(gpio, sig, false, false);
@@ -707,38 +910,59 @@ pub fn attach_flash_4mb_dio() -> Result<(), ()> {
             configure_flash_iomux_mmio(&mut mmio);
         }
 
+        // Probe JEDEC RDID at a safe 20 MHz SPI1 clock (80 MHz / 4) before
+        // bumping SPI0/SPI1 to 40 MHz.
+        if esp_rom_spiflash_config_clk(4, 1) != 0 {
+            Cache_Flush_rom(0);
+            return Err(ClockSpiError::RomSpiError);
+        }
+
+        let device_id = match spi1_read_rdid_mmio(&mut mmio, 100_000) {
+            Ok(id) => id,
+            Err(err) => {
+                Cache_Flush_rom(0);
+                return Err(err);
+            }
+        };
+        let Some(chip_size) = decode_jedec_flash_size(device_id) else {
+            Cache_Flush_rom(0);
+            return Err(ClockSpiError::UnsupportedFlashSize);
+        };
+
         if esp_rom_spiflash_config_clk(2, 0) != 0 {
             Cache_Flush_rom(0);
-            return Err(());
+            return Err(ClockSpiError::RomSpiError);
         }
         if esp_rom_spiflash_config_clk(2, 1) != 0 {
             Cache_Flush_rom(0);
-            return Err(());
+            return Err(ClockSpiError::RomSpiError);
         }
 
+        let dummy_plus = flash_40m_dummy_len_plus(uses_gpio_matrix);
         let dummy_ptr = core::ptr::addr_of_mut!(g_rom_spiflash_dummy_len_plus).cast::<u8>();
-        core::ptr::write_volatile(dummy_ptr, ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
-        core::ptr::write_volatile(dummy_ptr.add(1), ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
+        core::ptr::write_volatile(dummy_ptr, dummy_plus);
+        core::ptr::write_volatile(dummy_ptr.add(1), dummy_plus);
 
         if esp_rom_spiflash_config_readmode(ESP_ROM_SPIFLASH_DIO_MODE) != 0 {
             Cache_Flush_rom(0);
-            return Err(());
+            return Err(ClockSpiError::RomSpiError);
         }
 
-        configure_spi_flash_40m_dio_mmio(&mut mmio);
+        configure_spi_flash_40m_dio_mmio_with_routing(&mut mmio, uses_gpio_matrix);
 
         let param_ret =
-            esp_rom_spiflash_config_param(device_id, 4 * 1024 * 1024, 64 * 1024, 4096, 256, 0xFFFF);
+            esp_rom_spiflash_config_param(device_id, chip_size, 64 * 1024, 4096, 256, 0xFFFF);
         if param_ret != 0 {
             Cache_Flush_rom(0);
-            return Err(());
+            return Err(ClockSpiError::RomSpiError);
+        }
+
+        if esp_rom_spiflash_wait_idle(chip_ptr) != 0 {
+            Cache_Flush_rom(0);
+            return Err(ClockSpiError::RomSpiError);
         }
 
         Cache_Flush_rom(0);
-
-        if esp_rom_spiflash_wait_idle(chip_ptr) != 0 {
-            return Err(());
-        }
     }
     Ok(())
 }
@@ -807,10 +1031,13 @@ mod tests {
                     return;
                 }
             }
-            if self.regs_len < self.regs.len() {
-                self.regs[self.regs_len] = (addr, val);
-                self.regs_len += 1;
-            }
+            assert!(
+                self.regs_len < self.regs.len(),
+                "MockClockMmio register capacity ({}) exceeded",
+                self.regs.len()
+            );
+            self.regs[self.regs_len] = (addr, val);
+            self.regs_len += 1;
         }
     }
 
@@ -825,10 +1052,13 @@ mod tests {
 
         fn write_u32(&mut self, addr: u32, val: u32) {
             self.seed(addr, val);
-            if self.log_len < self.log.len() {
-                self.log[self.log_len] = (addr, val);
-                self.log_len += 1;
-            }
+            assert!(
+                self.log_len < self.log.len(),
+                "MockClockMmio write log capacity ({}) exceeded",
+                self.log.len()
+            );
+            self.log[self.log_len] = (addr, val);
+            self.log_len += 1;
         }
     }
 
@@ -853,12 +1083,21 @@ mod tests {
     fn test_configure_ticks() {
         let mut mock = MockClockMmio::new();
         // 40 MHz XTAL, 80 MHz APB once on PLL: REF_TICK divisors 39 and 79.
-        configure_ticks(&mut mock, 40, 80);
+        assert!(configure_ticks(&mut mock, 40, 80));
 
         assert_eq!(mock.log_len, 3);
         assert_eq!(mock.log[0], (SYSCON_XTAL_TICK_CONF_REG, 39));
         assert_eq!(mock.log[1], (SYSCON_PLL_TICK_CONF_REG, 79));
         assert_eq!(mock.log[2], (UART0_CLKDIV_REG, 347 | (3 << 20)));
+
+        // Zero frequency skips writing UART0_CLKDIV_REG and clamps >256 to 0xFF.
+        let mut clamp_mock = MockClockMmio::new();
+        clamp_mock.seed(UART0_CLKDIV_REG, 0x0012_3456);
+        assert!(configure_ticks_apb(&mut clamp_mock, 320, 480, 0));
+        assert_eq!(clamp_mock.log_len, 2);
+        assert_eq!(clamp_mock.log[0], (SYSCON_XTAL_TICK_CONF_REG, 0xFF));
+        assert_eq!(clamp_mock.log[1], (SYSCON_PLL_TICK_CONF_REG, 0xFF));
+        assert_eq!(clamp_mock.read_u32(UART0_CLKDIV_REG), 0x0012_3456);
     }
 
     #[test]
@@ -867,6 +1106,71 @@ mod tests {
         assert_eq!(ref_tick_divisor(40), 39);
         assert_eq!(ref_tick_divisor(1), 0);
         assert_eq!(ref_tick_divisor(0), 0);
+        assert_eq!(ref_tick_divisor(256), 255);
+        assert_eq!(ref_tick_divisor(257), 255);
+        assert_eq!(ref_tick_divisor(320), 255);
+        assert_eq!(ref_tick_divisor(480), 255);
+        assert_eq!(ref_tick_divisor(u32::MAX), 255);
+    }
+
+    #[test]
+    fn test_rdid_validation_and_jedec_flash_size() {
+        assert!(!is_valid_rdid(0));
+        assert!(!is_valid_rdid(0x00FF_FFFF));
+        assert!(!is_valid_rdid(0xFFFF_FFFF));
+        assert!(!is_valid_rdid(0x0100_0000));
+        assert!(!is_valid_rdid(0xFF00_0000));
+        assert!(!is_valid_rdid(0x01EF_4016));
+        assert!(is_valid_rdid(0x0000_0001));
+        assert!(is_valid_rdid(0x00EF_4016));
+        assert!(is_valid_rdid(0x00FF_FFFE));
+
+        assert_eq!(decode_jedec_flash_size(0x00EF_4016), Some(4 * 1024 * 1024));
+        assert_eq!(decode_jedec_flash_size(0x00EF_4017), Some(8 * 1024 * 1024));
+        assert_eq!(decode_jedec_flash_size(0x00EF_4018), Some(16 * 1024 * 1024));
+        // Reject < 4 MiB, > 16 MiB, and invalid RDIDs.
+        assert_eq!(decode_jedec_flash_size(0x00EF_4015), None);
+        assert_eq!(decode_jedec_flash_size(0x00EF_4019), None);
+        assert_eq!(decode_jedec_flash_size(0), None);
+        assert_eq!(decode_jedec_flash_size(0x00FF_FFFF), None);
+        assert_eq!(decode_jedec_flash_size(0x01EF_4016), None);
+    }
+
+    #[test]
+    fn test_flash_pkg_allowlist_and_dummy_cycle_routing() {
+        for pkg in [0, 1, 7] {
+            assert!(is_external_flash_pkg(pkg));
+            assert!(flash_uses_gpio_matrix(0, pkg));
+            assert!(!flash_uses_gpio_matrix(1, pkg));
+            assert!(flash_uses_gpio_matrix(2, pkg));
+        }
+        // Embedded-flash (2, 4, 5, 6) and reserved/unknown (3, 8..=15) packages
+        // must not reconfigure GPIO 6..11 or apply GPIO-matrix +1 dummy cycles
+        // when spiconfig == 0.
+        for pkg in [2, 3, 4, 5, 6, 8, 9, 15] {
+            assert!(!is_external_flash_pkg(pkg));
+            assert!(!flash_uses_gpio_matrix(0, pkg));
+            assert!(!flash_uses_gpio_matrix(1, pkg));
+            assert!(flash_uses_gpio_matrix(2, pkg));
+        }
+
+        assert_eq!(
+            flash_40m_dummy_len_plus(true),
+            ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M
+        );
+        assert_eq!(flash_40m_dummy_len_plus(false), 0);
+
+        // Direct IO_MUX routing uses 0 extra dummy cycles (SPIx_R_DIO_DUMMY_CYCLELEN = 1).
+        let mut mock = MockClockMmio::new();
+        configure_spi_flash_40m_dio_mmio_with_routing(&mut mock, false);
+        assert_eq!(
+            mock.read_u32(SPI0_USER1_REG) & SPI_USR_DUMMY_CYCLELEN_MASK,
+            SPI0_R_DIO_DUMMY_CYCLELEN
+        );
+        assert_eq!(
+            mock.read_u32(SPI1_USER1_REG) & SPI_USR_DUMMY_CYCLELEN_MASK,
+            SPI1_R_DIO_DUMMY_CYCLELEN
+        );
     }
 
     #[test]
@@ -1140,6 +1444,9 @@ mod tests {
         clear_cmd_on_write: bool,
         rdid_response: u32,
         uart_busy_polls_left: core::cell::Cell<u32>,
+        spi_cmd_busy_polls_left: core::cell::Cell<u32>,
+        spi_fsm_busy_polls_left: core::cell::Cell<u32>,
+        last_raw_cmd_written: Option<u32>,
     }
 
     impl RdidMockMmio {
@@ -1149,6 +1456,9 @@ mod tests {
                 clear_cmd_on_write,
                 rdid_response,
                 uart_busy_polls_left: core::cell::Cell::new(0),
+                spi_cmd_busy_polls_left: core::cell::Cell::new(0),
+                spi_fsm_busy_polls_left: core::cell::Cell::new(0),
+                last_raw_cmd_written: None,
             }
         }
     }
@@ -1163,10 +1473,34 @@ mod tests {
                 }
                 return 0;
             }
+            if addr == SPI1_CMD_REG {
+                let left = self.spi_cmd_busy_polls_left.get();
+                if left > 0 {
+                    self.spi_cmd_busy_polls_left.set(left - 1);
+                    return self.inner.read_u32(addr) | (1 << 31);
+                }
+            }
+            if addr == SPI1_EXT2_REG {
+                let left = self.spi_fsm_busy_polls_left.get();
+                if left > 0 {
+                    self.spi_fsm_busy_polls_left.set(left - 1);
+                    return 0x5; // Non-zero SPI_ST FSM state
+                }
+            }
             self.inner.read_u32(addr)
         }
 
         fn write_u32(&mut self, addr: u32, val: u32) {
+            if matches!(addr, RTC_CNTL_CLK_CONF_REG | UART0_CLKDIV_REG) {
+                assert_eq!(
+                    self.uart_busy_polls_left.get(),
+                    0,
+                    "UART0 TX must be drained before writing register {addr:#x}"
+                );
+            }
+            if addr == SPI1_CMD_REG {
+                self.last_raw_cmd_written = Some(val);
+            }
             if addr == SPI1_CMD_REG && (val & SPI_USR_BIT) != 0 && self.clear_cmd_on_write {
                 self.inner.write_u32(addr, val & !SPI_USR_BIT);
                 self.inner.seed(SPI1_W0_REG, self.rdid_response);
@@ -1178,7 +1512,8 @@ mod tests {
 
     #[test]
     fn test_spi1_rdid_restores_dlen_rejects_invalid_and_aborts_on_timeout() {
-        // 1. Valid RDID succeeds and restores CTRL/USER*/MOSI_DLEN/MISO_DLEN
+        // 1. Valid RDID succeeds, writes SPI_USR_BIT directly (no RMW), waits
+        //    for initial CMD/FSM idle, and restores CTRL/USER*/MOSI/MISO_DLEN.
         let mut mock = RdidMockMmio::new(true, 0x0016_40EF);
         mock.inner.seed(SPI1_CTRL_REG, 0xAAAA_0001);
         mock.inner.seed(SPI1_USER_REG, 0xAAAA_0002);
@@ -1186,9 +1521,15 @@ mod tests {
         mock.inner.seed(SPI1_USER2_REG, 0xAAAA_0004);
         mock.inner.seed(SPI1_MOSI_DLEN_REG, 0x0000_0055);
         mock.inner.seed(SPI1_MISO_DLEN_REG, 0x0000_00AA);
+        mock.inner.seed(SPI1_CMD_REG, 0x0000_005A);
+        mock.spi_cmd_busy_polls_left.set(2);
+        mock.spi_fsm_busy_polls_left.set(2);
 
         let rdid = spi1_read_rdid_mmio(&mut mock, 16).expect("valid rdid");
         assert_eq!(rdid, 0x00EF_4016);
+        assert_eq!(mock.last_raw_cmd_written, Some(SPI_USR_BIT));
+        assert_eq!(mock.spi_cmd_busy_polls_left.get(), 0);
+        assert_eq!(mock.spi_fsm_busy_polls_left.get(), 0);
         assert_eq!(mock.inner.read_u32(SPI1_CTRL_REG), 0xAAAA_0001);
         assert_eq!(mock.inner.read_u32(SPI1_USER_REG), 0xAAAA_0002);
         assert_eq!(mock.inner.read_u32(SPI1_USER1_REG), 0xAAAA_0003);
@@ -1196,25 +1537,56 @@ mod tests {
         assert_eq!(mock.inner.read_u32(SPI1_MOSI_DLEN_REG), 0x0000_0055);
         assert_eq!(mock.inner.read_u32(SPI1_MISO_DLEN_REG), 0x0000_00AA);
 
-        // 2. Invalid RDID (0 and 0x00FF_FFFF) returns Err after restoring regs
+        // 2. max_polls == 0 returns InvalidPollBound without touching SPI1.
+        let mut zero_mock = RdidMockMmio::new(true, 0x0016_40EF);
+        zero_mock.inner.seed(SPI1_CTRL_REG, 0xCAFE_BABE);
+        assert_eq!(
+            spi1_read_rdid_mmio(&mut zero_mock, 0),
+            Err(ClockSpiError::InvalidPollBound)
+        );
+        assert_eq!(zero_mock.inner.log_len, 0);
+        assert_eq!(zero_mock.inner.read_u32(SPI1_CTRL_REG), 0xCAFE_BABE);
+
+        // 3. Busy SPI1_EXT2_REG FSM before setup returns SpiBusyTimeout without
+        //    mutating any SPI1 register.
+        let mut busy_fsm = RdidMockMmio::new(true, 0x0016_40EF);
+        busy_fsm.inner.seed(SPI1_CTRL_REG, 0x1357_2468);
+        busy_fsm.spi_fsm_busy_polls_left.set(100);
+        assert_eq!(
+            spi1_read_rdid_mmio(&mut busy_fsm, 4),
+            Err(ClockSpiError::SpiBusyTimeout)
+        );
+        assert_eq!(busy_fsm.inner.log_len, 0);
+        assert_eq!(busy_fsm.inner.read_u32(SPI1_CTRL_REG), 0x1357_2468);
+
+        // 4. Invalid RDID (0 and 0x00FF_FFFF) returns InvalidRdid after
+        //    restoring saved registers.
         for bad_raw in [0x0000_0000, 0x00FF_FFFF] {
             let mut bad_mock = RdidMockMmio::new(true, bad_raw);
             bad_mock.inner.seed(SPI1_MOSI_DLEN_REG, 0x0000_0077);
             bad_mock.inner.seed(SPI1_MISO_DLEN_REG, 0x0000_0088);
-            assert_eq!(spi1_read_rdid_mmio(&mut bad_mock, 16), Err(()));
+            assert_eq!(
+                spi1_read_rdid_mmio(&mut bad_mock, 16),
+                Err(ClockSpiError::InvalidRdid)
+            );
             assert_eq!(bad_mock.inner.read_u32(SPI1_MOSI_DLEN_REG), 0x0000_0077);
             assert_eq!(bad_mock.inner.read_u32(SPI1_MISO_DLEN_REG), 0x0000_0088);
         }
 
-        // 3. Timeout returns Err without mutating registers after SPI_USR
+        // 5. Post-launch timeout returns SpiBusyTimeout without mutating
+        //    registers after SPI_USR.
         let mut timeout_mock = RdidMockMmio::new(false, 0x0016_40EF);
         timeout_mock.inner.seed(SPI1_CTRL_REG, 0x1234_5678);
-        assert_eq!(spi1_read_rdid_mmio(&mut timeout_mock, 8), Err(()));
+        assert_eq!(
+            spi1_read_rdid_mmio(&mut timeout_mock, 8),
+            Err(ClockSpiError::SpiBusyTimeout)
+        );
         // Last write must be SPI1_CMD_REG (no post-timeout register restores)
         assert_eq!(
             timeout_mock.inner.log[timeout_mock.inner.log_len - 1].0,
             SPI1_CMD_REG
         );
+        assert_eq!(timeout_mock.last_raw_cmd_written, Some(SPI_USR_BIT));
         // As documented: on timeout SPI1 is left in the RDID setup state (the
         // still-pending transfer is not reconfigured under the hardware).
         assert_eq!(timeout_mock.inner.read_u32(SPI1_CTRL_REG), 0);
@@ -1229,8 +1601,57 @@ mod tests {
     fn test_switch_cpu_240m_drains_uart0_tx_before_clkdiv() {
         let mut mock = RdidMockMmio::new(true, 0);
         mock.uart_busy_polls_left.set(3);
-        switch_cpu_240m_pll_mmio(&mut mock);
+        assert!(switch_cpu_240m_pll_mmio(&mut mock));
         assert_eq!(mock.uart_busy_polls_left.get(), 0);
         assert_eq!(mock.inner.read_u32(UART0_CLKDIV_REG), 694 | (7 << 20));
+    }
+
+    #[test]
+    fn test_switch_cpu_to_xtal_if_pll_mmio() {
+        // When already on XTAL, leaves registers untouched.
+        let mut xtal_mock = RdidMockMmio::new(true, 0);
+        xtal_mock.inner.seed(
+            RTC_CNTL_CLK_CONF_REG,
+            0x0200_0000 | (RTC_SOC_CLK_XTAL << RTC_SOC_CLK_SEL_SHIFT),
+        );
+        let res_noop = switch_cpu_to_xtal_if_pll_mmio(&mut xtal_mock);
+        assert!(!res_noop.switched_from_pll);
+        assert!(res_noop.uart_drained);
+        assert_eq!(xtal_mock.inner.log_len, 0);
+
+        // When on PLL, drains UART0 TX before switching to XTAL and sets 40 MHz UART0 divider.
+        let mut pll_mock = RdidMockMmio::new(true, 0);
+        pll_mock.inner.seed(
+            RTC_CNTL_CLK_CONF_REG,
+            0x0200_0000 | (RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT),
+        );
+        pll_mock.uart_busy_polls_left.set(2);
+        let res_switch = switch_cpu_to_xtal_if_pll_mmio(&mut pll_mock);
+        assert!(res_switch.switched_from_pll);
+        assert!(res_switch.uart_drained);
+        assert_eq!(pll_mock.uart_busy_polls_left.get(), 0);
+        assert_eq!(
+            pll_mock.inner.read_u32(RTC_CNTL_CLK_CONF_REG),
+            0x0200_0000 | (RTC_SOC_CLK_XTAL << RTC_SOC_CLK_SEL_SHIFT)
+        );
+        assert_eq!(pll_mock.inner.read_u32(UART0_CLKDIV_REG), 347 | (3 << 20));
+    }
+
+    #[test]
+    #[should_panic(expected = "MockClockMmio register capacity")]
+    fn test_mock_clock_mmio_panics_on_register_overflow() {
+        let mut mock = MockClockMmio::new();
+        for i in 0..=32u32 {
+            mock.seed(0x3FF4_0000 + i * 4, i);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "MockClockMmio write log capacity")]
+    fn test_mock_clock_mmio_panics_on_log_overflow() {
+        let mut mock = MockClockMmio::new();
+        for i in 0..=32u32 {
+            mock.write_u32(UART0_CLKDIV_REG, i);
+        }
     }
 }

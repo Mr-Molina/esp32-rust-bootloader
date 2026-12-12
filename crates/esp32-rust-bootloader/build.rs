@@ -4,15 +4,19 @@
 //! when targeting `xtensa-esp32-none-elf`.
 
 use std::env;
+use std::error::Error;
+use std::fmt;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+const SUPPORTED_XTENSA_TARGET: &str = "xtensa-esp32-none-elf";
+const LINK_SEARCH_KIND: &str = "native";
 const ORPHAN_HANDLING_LINK_ARG: &str = "-Wl,--orphan-handling=error";
 
 const LINKER_SCRIPT: &str = r#"MEMORY
 {
-  iram_seg (RWX) : ORIGIN = 0x40078000, LENGTH = 0x8000
-  dram_seg (RW)  : ORIGIN = 0x3FFF0000, LENGTH = 0x5FF0
+  iram_seg (RX)  : ORIGIN = 0x40078000, LENGTH = 0x8000
+  dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0
 }
 ENTRY(_start)
 PROVIDE(Cache_Read_Disable_rom = 0x40009ab8);
@@ -52,14 +56,6 @@ SECTIONS
     . = ALIGN(4);
     _iram_end = ABSOLUTE(.);
   } > iram_seg
-  .bss (NOLOAD) : ALIGN(8)
-  {
-    _bss_start = ABSOLUTE(.);
-    *(.bss .bss.* COMMON)
-    . = ALIGN(8);
-    _bss_end = ABSOLUTE(.);
-  } > dram_seg
-  . = MAX(., 0x3FFF0030);
   .dram.data : ALIGN(16)
   {
     _data_start = ABSOLUTE(.);
@@ -67,9 +63,17 @@ SECTIONS
     . = ALIGN(4);
     _data_end = ABSOLUTE(.);
   } > dram_seg
+  .bss (NOLOAD) : ALIGN(8)
+  {
+    _bss_start = ABSOLUTE(.);
+    *(.bss .bss.* COMMON)
+    . = ALIGN(8);
+    _bss_end = ABSOLUTE(.);
+  } > dram_seg
   /* Bootloader stack: grows down from _stack_top inside bootloader-reserved
-     DRAM (0x3FFF0000..0x3FFF8000). dram_seg ends at _stack_bottom (0x3FFF5FF0)
-     so MEMORY overflow catches any section encroaching on the stack.
+     DRAM (0x3FFF0000..0x3FFF8000). dram_seg starts at 0x3FFF0030 (reserving
+     the lower 0x30 bytes) and ends at _stack_bottom (0x3FFF5FF0) so MEMORY
+     overflow catches any section encroaching on the stack.
      _start loads _stack_top into a1 before any Rust code runs and discards
      the ROM register-window frames, so nothing is ever written to the ROM
      stack once app segments are being copied. At least _stack_size bytes
@@ -79,6 +83,8 @@ SECTIONS
   _stack_bottom = _stack_top - _stack_size;
   ASSERT((_stack_top & 0xF) == 0, "_stack_top must be 16-byte aligned")
   ASSERT(_stack_top <= 0x3FFF8000, "_stack_top must stay inside bootloader DRAM")
+  ASSERT(_data_start >= 0x3FFF0030, ".dram.data starts below reserved DRAM floor")
+  ASSERT(_data_end <= _bss_start, ".dram.data overlaps .bss")
   ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, "dram_seg overlaps the bootloader stack")
   ASSERT(_bss_end <= _stack_bottom, ".bss collides with the bootloader stack")
   ASSERT(_data_end <= _stack_bottom, ".dram.data collides with the bootloader stack")
@@ -115,14 +121,68 @@ SECTIONS
 "#;
 
 #[derive(Debug, PartialEq, Eq)]
+enum TargetAction {
+    SkipHost,
+    EmitEsp32LinkerScript,
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum BuildError {
+    MissingTarget,
+    UnsupportedXtensaTarget(String),
     MissingOutDir,
     InvalidOutDir,
+    WritableIramSeg,
     UnboundedDramSeg,
+    InvalidDramSectionOrder,
+    MissingDramFloorAssert,
     MissingStackBoundAssert,
     MissingCommentSection,
-    WriteLinkerScript,
+    WriteLinkerScript { path: PathBuf, detail: String },
 }
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::MissingTarget => write!(f, "TARGET environment variable is not set"),
+            Self::UnsupportedXtensaTarget(triple) => write!(
+                f,
+                "unsupported Xtensa target '{triple}'; ESP32 Mask ROM linker script only supports '{SUPPORTED_XTENSA_TARGET}'"
+            ),
+            Self::MissingOutDir => write!(f, "OUT_DIR environment variable is not set"),
+            Self::InvalidOutDir => write!(
+                f,
+                "OUT_DIR is empty, non-UTF-8, or contains forbidden control characters"
+            ),
+            Self::WritableIramSeg => write!(f, "iram_seg must be read/execute-only (RX), not RWX"),
+            Self::UnboundedDramSeg => write!(
+                f,
+                "dram_seg must start at 0x3FFF0030 with LENGTH = 0x5FC0 bounded below _stack_bottom"
+            ),
+            Self::InvalidDramSectionOrder => write!(
+                f,
+                ".dram.data must precede .bss (NOLOAD) without a top-level MAX location assignment"
+            ),
+            Self::MissingDramFloorAssert => write!(
+                f,
+                "linker script must assert _data_start >= 0x3FFF0030 and _data_end <= _bss_start"
+            ),
+            Self::MissingStackBoundAssert => {
+                write!(f, "linker script is missing bootloader stack bound asserts")
+            }
+            Self::MissingCommentSection => write!(f, "linker script is missing .comment mapping"),
+            Self::WriteLinkerScript { path, detail } => {
+                write!(
+                    f,
+                    "failed to write linker script to '{}': {detail}",
+                    path.display()
+                )
+            }
+        }
+    }
+}
+
+impl Error for BuildError {}
 
 fn ensure(condition: bool, error: BuildError) -> Result<(), BuildError> {
     if condition {
@@ -132,14 +192,81 @@ fn ensure(condition: bool, error: BuildError) -> Result<(), BuildError> {
     }
 }
 
+fn resolve_target_action(
+    target_arch: &str,
+    target_triple: Option<&str>,
+) -> Result<TargetAction, BuildError> {
+    if target_arch != "xtensa" {
+        return Ok(TargetAction::SkipHost);
+    }
+
+    let Some(triple) = target_triple else {
+        return Err(BuildError::MissingTarget);
+    };
+
+    if triple == SUPPORTED_XTENSA_TARGET {
+        Ok(TargetAction::EmitEsp32LinkerScript)
+    } else {
+        Err(BuildError::UnsupportedXtensaTarget(triple.to_owned()))
+    }
+}
+
+fn validate_out_dir(out_dir_raw: &str) -> Result<PathBuf, BuildError> {
+    ensure(!out_dir_raw.is_empty(), BuildError::InvalidOutDir)?;
+    ensure(
+        !out_dir_raw.contains('\n') && !out_dir_raw.contains('\r') && !out_dir_raw.contains('\0'),
+        BuildError::InvalidOutDir,
+    )?;
+    Ok(PathBuf::from(out_dir_raw))
+}
+
+fn format_link_search_directive(out_dir: &Path) -> Result<String, BuildError> {
+    let out_dir_str = out_dir.to_str().ok_or(BuildError::InvalidOutDir)?;
+    let _ = validate_out_dir(out_dir_str)?;
+    Ok(format!(
+        "cargo:rustc-link-search={LINK_SEARCH_KIND}={out_dir_str}"
+    ))
+}
+
+fn write_linker_script(out_dir: &Path, script: &str) -> Result<PathBuf, BuildError> {
+    let linkall_path = out_dir.join("linkall.x");
+    fs::write(&linkall_path, script).map_err(|err| BuildError::WriteLinkerScript {
+        path: linkall_path.clone(),
+        detail: err.to_string(),
+    })?;
+    Ok(linkall_path)
+}
+
 fn validate_linker_script(script: &str) -> Result<(), BuildError> {
     ensure(
-        script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0000, LENGTH = 0x5FF0"),
+        script.contains("iram_seg (RX)  : ORIGIN = 0x40078000, LENGTH = 0x8000")
+            && !script.contains("iram_seg (RWX)"),
+        BuildError::WritableIramSeg,
+    )?;
+    ensure(
+        script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0")
+            && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0000"),
         BuildError::UnboundedDramSeg,
     )?;
     ensure(
-        !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0000, LENGTH = 0x8000"),
+        !script.contains("LENGTH = 0x8000\n}\nENTRY")
+            && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x8000"),
         BuildError::UnboundedDramSeg,
+    )?;
+    let data_pos = script.find(".dram.data : ALIGN(16)");
+    let bss_pos = script.find(".bss (NOLOAD) : ALIGN(8)");
+    let ordered = match (data_pos, bss_pos) {
+        (Some(d), Some(b)) => d < b,
+        _ => false,
+    };
+    ensure(
+        ordered && !script.contains(". = MAX(., 0x3FFF0030);"),
+        BuildError::InvalidDramSectionOrder,
+    )?;
+    ensure(
+        script.contains("ASSERT(_data_start >= 0x3FFF0030")
+            && script.contains("ASSERT(_data_end <= _bss_start"),
+        BuildError::MissingDramFloorAssert,
     )?;
     ensure(
         script.contains("ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom"),
@@ -157,26 +284,31 @@ fn validate_linker_script(script: &str) -> Result<(), BuildError> {
     Ok(())
 }
 
-fn main() -> Result<(), BuildError> {
+fn run() -> Result<(), BuildError> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+    println!("cargo:rerun-if-env-changed=TARGET");
 
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
-    if target_arch == "xtensa" {
-        let out_dir_raw = env::var("OUT_DIR").map_err(|_| BuildError::MissingOutDir)?;
-        ensure(!out_dir_raw.is_empty(), BuildError::InvalidOutDir)?;
-        ensure(
-            !out_dir_raw.contains('\n') && !out_dir_raw.contains('\r'),
-            BuildError::InvalidOutDir,
-        )?;
-        validate_linker_script(LINKER_SCRIPT)?;
+    let target_triple = env::var("TARGET").ok();
+    match resolve_target_action(&target_arch, target_triple.as_deref())? {
+        TargetAction::SkipHost => {}
+        TargetAction::EmitEsp32LinkerScript => {
+            let out_dir_raw = env::var("OUT_DIR").map_err(|_| BuildError::MissingOutDir)?;
+            let out_dir = validate_out_dir(&out_dir_raw)?;
+            validate_linker_script(LINKER_SCRIPT)?;
 
-        let out_dir = PathBuf::from(out_dir_raw);
-        let linkall_path = out_dir.join("linkall.x");
-        fs::write(&linkall_path, LINKER_SCRIPT).map_err(|_| BuildError::WriteLinkerScript)?;
-        println!("cargo:rustc-link-search={}", out_dir.display());
-        println!("cargo:rustc-link-arg={ORPHAN_HANDLING_LINK_ARG}");
+            let _linkall_path = write_linker_script(&out_dir, LINKER_SCRIPT)?;
+            let search_directive = format_link_search_directive(&out_dir)?;
+            println!("{search_directive}");
+            println!("cargo:rustc-link-arg={ORPHAN_HANDLING_LINK_ARG}");
+        }
     }
+    Ok(())
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    run()?;
     Ok(())
 }
 
@@ -187,31 +319,148 @@ mod tests {
     #[test]
     fn linker_script_bounds_dram_seg_to_stack_bottom() {
         assert_eq!(validate_linker_script(LINKER_SCRIPT), Ok(()));
-        assert!(LINKER_SCRIPT.contains("LENGTH = 0x5FF0"));
+        assert!(LINKER_SCRIPT.contains("iram_seg (RX)  : ORIGIN = 0x40078000, LENGTH = 0x8000"));
+        assert!(LINKER_SCRIPT.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0"));
         assert!(LINKER_SCRIPT.contains("_stack_top = 0x3FFF7FF0;"));
         assert!(LINKER_SCRIPT.contains("_stack_size = 0x2000;"));
         assert!(LINKER_SCRIPT.contains("_stack_bottom = _stack_top - _stack_size;"));
+        assert!(LINKER_SCRIPT.contains("ASSERT(_data_start >= 0x3FFF0030"));
+        assert!(LINKER_SCRIPT.contains("ASSERT(_data_end <= _bss_start"));
+        assert!(!LINKER_SCRIPT.contains(". = MAX(., 0x3FFF0030);"));
+        let data_pos = LINKER_SCRIPT.find(".dram.data : ALIGN(16)");
+        let bss_pos = LINKER_SCRIPT.find(".bss (NOLOAD) : ALIGN(8)");
+        assert!(data_pos.is_some());
+        assert!(bss_pos.is_some());
+        assert!(data_pos < bss_pos);
+    }
+
+    #[test]
+    fn validate_linker_script_rejects_writable_iram_seg() {
+        let rwx = LINKER_SCRIPT.replace("iram_seg (RX) ", "iram_seg (RWX)");
+        assert_eq!(
+            validate_linker_script(&rwx),
+            Err(BuildError::WritableIramSeg)
+        );
     }
 
     #[test]
     fn validate_linker_script_rejects_unbounded_dram_seg() {
-        let unbounded = LINKER_SCRIPT.replace("LENGTH = 0x5FF0", "LENGTH = 0x8000");
+        let unbounded = LINKER_SCRIPT.replace("LENGTH = 0x5FC0", "LENGTH = 0x8000");
         assert_eq!(
             validate_linker_script(&unbounded),
+            Err(BuildError::UnboundedDramSeg)
+        );
+        let unreserved = LINKER_SCRIPT.replace(
+            "ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0",
+            "ORIGIN = 0x3FFF0000, LENGTH = 0x5FF0",
+        );
+        assert_eq!(
+            validate_linker_script(&unreserved),
             Err(BuildError::UnboundedDramSeg)
         );
     }
 
     #[test]
-    fn validate_linker_script_rejects_missing_stack_assert() {
-        let without_assert = LINKER_SCRIPT.replace(
+    fn validate_linker_script_rejects_bss_before_data_or_top_level_max() {
+        let with_top_level_max = LINKER_SCRIPT.replace(
+            "  .dram.data : ALIGN(16)",
+            "  . = MAX(., 0x3FFF0030);\n  .dram.data : ALIGN(16)",
+        );
+        assert_eq!(
+            validate_linker_script(&with_top_level_max),
+            Err(BuildError::InvalidDramSectionOrder)
+        );
+
+        let swapped = LINKER_SCRIPT
+            .replace(".dram.data : ALIGN(16)", "__TMP_DATA__")
+            .replace(".bss (NOLOAD) : ALIGN(8)", ".dram.data : ALIGN(16)")
+            .replace("__TMP_DATA__", ".bss (NOLOAD) : ALIGN(8)");
+        assert_eq!(
+            validate_linker_script(&swapped),
+            Err(BuildError::InvalidDramSectionOrder)
+        );
+    }
+
+    #[test]
+    fn validate_linker_script_rejects_missing_asserts() {
+        let without_floor =
+            LINKER_SCRIPT.replace("ASSERT(_data_start >= 0x3FFF0030", "/* removed */");
+        assert_eq!(
+            validate_linker_script(&without_floor),
+            Err(BuildError::MissingDramFloorAssert)
+        );
+
+        let without_stack = LINKER_SCRIPT.replace(
             "ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom",
             "/* removed */",
         );
         assert_eq!(
-            validate_linker_script(&without_assert),
+            validate_linker_script(&without_stack),
             Err(BuildError::MissingStackBoundAssert)
         );
+    }
+
+    #[test]
+    fn resolve_target_action_guards_xtensa_triples() {
+        assert_eq!(
+            resolve_target_action("xtensa", Some("xtensa-esp32-none-elf")),
+            Ok(TargetAction::EmitEsp32LinkerScript)
+        );
+        assert_eq!(
+            resolve_target_action("xtensa", Some("xtensa-esp32s3-none-elf")),
+            Err(BuildError::UnsupportedXtensaTarget(
+                "xtensa-esp32s3-none-elf".to_owned()
+            ))
+        );
+        assert_eq!(
+            resolve_target_action("xtensa", None),
+            Err(BuildError::MissingTarget)
+        );
+        assert_eq!(
+            resolve_target_action("x86_64", Some("x86_64-unknown-linux-gnu")),
+            Ok(TargetAction::SkipHost)
+        );
+    }
+
+    #[test]
+    fn out_dir_validation_and_native_link_search_directive() {
+        assert_eq!(validate_out_dir(""), Err(BuildError::InvalidOutDir));
+        assert_eq!(
+            validate_out_dir("/tmp/out\ncargo:rustc-link-arg=-foo"),
+            Err(BuildError::InvalidOutDir)
+        );
+        assert_eq!(
+            validate_out_dir("/tmp/out\rcargo:rustc-link-arg=-foo"),
+            Err(BuildError::InvalidOutDir)
+        );
+        assert_eq!(
+            validate_out_dir("/tmp/out\0dir"),
+            Err(BuildError::InvalidOutDir)
+        );
+
+        let valid = validate_out_dir("/tmp/esp32-out");
+        assert_eq!(valid, Ok(PathBuf::from("/tmp/esp32-out")));
+        let directive = format_link_search_directive(Path::new("/tmp/esp32-out"));
+        assert_eq!(
+            directive,
+            Ok("cargo:rustc-link-search=native=/tmp/esp32-out".to_owned())
+        );
+    }
+
+    #[test]
+    fn write_linker_script_error_includes_path_context() {
+        let missing_dir = Path::new("/nonexistent/esp32-rust-bootloader-test-dir");
+        let err = write_linker_script(missing_dir, LINKER_SCRIPT);
+        match err {
+            Err(BuildError::WriteLinkerScript { path, detail }) => {
+                assert_eq!(path, missing_dir.join("linkall.x"));
+                assert!(!detail.is_empty());
+                let rendered = BuildError::WriteLinkerScript { path, detail }.to_string();
+                assert!(rendered.contains("linkall.x"));
+                assert!(rendered.contains("esp32-rust-bootloader-test-dir"));
+            }
+            other => panic!("expected WriteLinkerScript error, got {other:?}"),
+        }
     }
 
     #[test]

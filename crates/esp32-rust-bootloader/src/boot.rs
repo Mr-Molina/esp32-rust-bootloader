@@ -71,10 +71,11 @@ use crate::rom_boundary::{RomCache, RomFlash};
 use crate::wdt::configure_watchdogs_and_isolation;
 use crate::wdt::record_boot_stage;
 use crate::wdt::rtc_wdt_feed;
+use crate::wdt::trigger_sw_reset;
 use crate::wdt::WdtMmio;
-use crate::wdt::BOOT_BREADCRUMB_REG;
 #[cfg(target_arch = "xtensa")]
-use crate::wdt::{trigger_sw_reset, XtensaWdtMmio};
+use crate::wdt::XtensaWdtMmio;
+use crate::wdt::BOOT_BREADCRUMB_REG;
 
 /// Breadcrumb recorded in `BOOT_BREADCRUMB_REG` (`RTC_CNTL_STORE0`) after early hardware setup.
 pub const BOOT_STAGE_EARLY_HW: u32 = 0xB007_0001;
@@ -147,10 +148,46 @@ pub const fn candidate_breadcrumb(code: u32, index: usize) -> u32 {
 
 /// Records [`BOOT_STAGE_JUMP_ENTRY`], preserving the
 /// [`BOOT_FLAG_OTADATA_WRITE_ERROR`] flag from the breadcrumb currently in
-/// [`BOOT_BREADCRUMB_REG`].
+/// [`BOOT_BREADCRUMB_REG`] only when the register holds a valid non-failure
+/// breadcrumb tagged with [`BOOT_BREADCRUMB_TAG`].
 pub fn record_jump_entry_breadcrumb<W: WdtMmio>(wdt: &mut W) {
-    let flags = wdt.read_u32(BOOT_BREADCRUMB_REG) & BOOT_FLAG_OTADATA_WRITE_ERROR;
+    let prev = wdt.read_u32(BOOT_BREADCRUMB_REG);
+    let flags =
+        if (prev & 0xFFFF_0000) == BOOT_BREADCRUMB_TAG && (prev & BOOT_BREADCRUMB_FAILURE) == 0 {
+            prev & BOOT_FLAG_OTADATA_WRITE_ERROR
+        } else {
+            0
+        };
     record_boot_stage(wdt, BOOT_STAGE_JUMP_ENTRY | flags);
+}
+
+/// Total backoff delay in microseconds before triggering a fatal software
+/// reset (`500 ms`), throttling persistent boot-failure reset storms.
+pub const FATAL_RESET_BACKOFF_US: u32 = 500_000;
+
+/// Per-step delay quantum in microseconds used by [`fatal_reset_with_backoff`].
+const FATAL_RESET_BACKOFF_STEP_US: u32 = 50_000;
+
+/// Bounded number of delay steps comprising [`FATAL_RESET_BACKOFF_US`].
+const FATAL_RESET_BACKOFF_STEPS: u32 = FATAL_RESET_BACKOFF_US / FATAL_RESET_BACKOFF_STEP_US;
+
+const _: () =
+    assert!(FATAL_RESET_BACKOFF_STEPS * FATAL_RESET_BACKOFF_STEP_US == FATAL_RESET_BACKOFF_US);
+
+/// Waits for [`FATAL_RESET_BACKOFF_US`] using the caller-provided microsecond
+/// delay function and then triggers a software reset via [`trigger_sw_reset`].
+///
+/// Accepting a delay callback keeps fatal-error throttling independent of the
+/// `RomCache` singleton and testable on host targets.
+pub fn fatal_reset_with_backoff<W, D>(wdt: &mut W, mut delay_us: D)
+where
+    W: WdtMmio,
+    D: FnMut(u32),
+{
+    for _ in 0..FATAL_RESET_BACKOFF_STEPS {
+        delay_us(FATAL_RESET_BACKOFF_STEP_US);
+    }
+    trigger_sw_reset(wdt);
 }
 
 /// Errors returned during 2nd-stage bootloader preparation.
@@ -296,10 +333,34 @@ where
     Err(BootError::NoBootableImage)
 }
 
+#[cfg(target_arch = "xtensa")]
+// JUSTIFICATION: Mask ROM busy-wait delay throttles persistent fatal boot
+// reset loops without requiring a `RomCache` singleton handle.
+// SAFETY: Matches ESP32 Mask ROM `ets_delay_us(uint32_t us)` symbol provided
+// by `linkall.x` (`0x40008534`).
+extern "C" {
+    fn ets_delay_us(us: u32);
+}
+
+#[cfg(target_arch = "xtensa")]
+fn fatal_reset_xtensa(wdt: &mut XtensaWdtMmio) -> ! {
+    fatal_reset_with_backoff(wdt, |us| {
+        // JUSTIFICATION: Bounded Mask ROM delay throttles persistent fatal
+        // boot-reset storms without requiring a `RomCache` handle.
+        // SAFETY: ESP32 Mask ROM `ets_delay_us` accepts any `u32` microsecond
+        // count and is linked at `0x40008534`.
+        unsafe {
+            ets_delay_us(us);
+        }
+    });
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
 /// Executes the full Xtensa hardware 2nd-stage boot sequence and jumps to the
 /// verified application image, or triggers a software reset on error.
 #[cfg(target_arch = "xtensa")]
-#[allow(clippy::empty_loop)]
 pub fn run_xtensa_boot() -> ! {
     // Init ordering (C1S1-INIT-07), do not reorder without hardware testing:
     // 1. GPIO16 (PSRAM CS#) is parked high first, before anything can touch
@@ -328,8 +389,7 @@ pub fn run_xtensa_boot() -> ! {
         XtensaDportMask::take(),
     ) else {
         record_boot_stage(&mut wdt, BOOT_FAIL_HW_INIT);
-        trigger_sw_reset(&mut wdt);
-        loop {}
+        fatal_reset_xtensa(&mut wdt);
     };
     cache.flush_uart0();
     configure_bbpll_240m_apb_80m();
@@ -337,8 +397,7 @@ pub fn run_xtensa_boot() -> ! {
     if attach_flash_4mb_dio().is_err() {
         record_boot_stage(&mut wdt, BOOT_FAIL_HW_INIT);
         cache.flush_uart0();
-        trigger_sw_reset(&mut wdt);
-        loop {}
+        fatal_reset_xtensa(&mut wdt);
     }
 
     match prepare_boot_image(
@@ -356,8 +415,7 @@ pub fn run_xtensa_boot() -> ! {
             // `prepare_boot_image` already recorded the stage-specific
             // `BOOT_FAIL_*` breadcrumb; it survives the reset in STORE0.
             cache.flush_uart0();
-            trigger_sw_reset(&mut wdt);
-            loop {}
+            fatal_reset_xtensa(&mut wdt);
         }
     }
 }
@@ -380,11 +438,17 @@ mod tests {
     use crate::partitions::PART_SUBTYPE_OTA_MIN;
     use crate::partitions::PART_TYPE_APP;
     use crate::partitions::PART_TYPE_DATA;
+    use crate::rom_boundary::validate_rom_erase_sector;
+    use crate::rom_boundary::validate_rom_read_bounds;
+    use crate::rom_boundary::validate_rom_write_bounds;
     use crate::rom_boundary::AlignedBounce64;
     use crate::rom_boundary::FlashError;
     use crate::rom_boundary::MockCache;
     use crate::rom_boundary::FLASH_SECTOR_SIZE;
+    use crate::rom_boundary::MIN_WRITABLE_FLASH_OFFSET;
+    use crate::rom_boundary::MIN_WRITABLE_FLASH_SECTOR;
     use crate::wdt::BOOT_BREADCRUMB_REG;
+    use crate::wdt::RTC_CNTL_OPTIONS0_REG;
     use crate::wdt::RTC_CNTL_WDTFEED_REG;
     use crate::wdt::RTC_CNTL_WDT_FEED;
 
@@ -823,6 +887,8 @@ mod tests {
     const REALISTIC_OTA0_OFFSET: u32 = 0x20000;
     const REALISTIC_OTA1_OFFSET: u32 = 0x1D0000;
 
+    const DEFAULT_SPARSE_FLASH_CHIP_SIZE: u32 = 4 * 1024 * 1024;
+
     #[repr(C, align(4))]
     struct SparseSector {
         sector: u32,
@@ -832,6 +898,8 @@ mod tests {
     struct SparseFlash<const N: usize> {
         sectors: [SparseSector; N],
         count: usize,
+        /// Configured flash chip capacity in bytes (mirrors `g_rom_flashchip.chip_size`).
+        chip_size: u32,
         /// Successful `FlashIo::write` calls (offset of the last one).
         writes: usize,
         last_write_offset: u32,
@@ -845,6 +913,10 @@ mod tests {
 
     impl<const N: usize> SparseFlash<N> {
         fn new() -> Self {
+            Self::with_chip_size(DEFAULT_SPARSE_FLASH_CHIP_SIZE)
+        }
+
+        fn with_chip_size(chip_size: u32) -> Self {
             const EMPTY: SparseSector = SparseSector {
                 sector: u32::MAX,
                 data: [0xFF; FLASH_SECTOR_SIZE],
@@ -852,6 +924,7 @@ mod tests {
             Self {
                 sectors: [EMPTY; N],
                 count: 0,
+                chip_size,
                 writes: 0,
                 last_write_offset: 0,
                 erases: 0,
@@ -883,8 +956,18 @@ mod tests {
         }
 
         fn write_raw(&mut self, offset: u32, data: &[u8]) {
+            let len_u32 = u32::try_from(data.len()).expect("fixture write_raw length fits u32");
+            let end = offset
+                .checked_add(len_u32)
+                .expect("fixture write_raw offset overflow");
+            assert!(
+                end <= self.chip_size,
+                "fixture write_raw exceeds SparseFlash chip_size"
+            );
             for (i, &b) in data.iter().enumerate() {
-                let curr = (offset as usize) + i;
+                let curr = (offset as usize)
+                    .checked_add(i)
+                    .expect("fixture write_raw index overflow");
                 let sec = (curr / FLASH_SECTOR_SIZE) as u32;
                 let sec_off = curr % FLASH_SECTOR_SIZE;
                 let buf = self.get_or_create_sector(sec);
@@ -895,14 +978,19 @@ mod tests {
 
     impl<const N: usize> FlashIo for SparseFlash<N> {
         fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+            validate_rom_read_bounds(offset, buf.len(), self.chip_size)?;
             if let Some((start, end)) = self.fail_reads {
-                let read_end = (offset as usize) + buf.len();
+                let read_end = (offset as usize)
+                    .checked_add(buf.len())
+                    .ok_or(FlashError::OutOfBounds)?;
                 if (offset as usize) < end as usize && read_end > start as usize {
                     return Err(FlashError::ReadFailed);
                 }
             }
             for (i, b) in buf.iter_mut().enumerate() {
-                let curr = (offset as usize) + i;
+                let curr = (offset as usize)
+                    .checked_add(i)
+                    .ok_or(FlashError::OutOfBounds)?;
                 let sec = (curr / FLASH_SECTOR_SIZE) as u32;
                 let sec_off = curr % FLASH_SECTOR_SIZE;
                 if let Some(s) = self.find_sector(sec) {
@@ -915,13 +1003,16 @@ mod tests {
         }
 
         fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            validate_rom_write_bounds(offset, data.len(), self.chip_size)?;
             if self.fail_writes {
                 return Err(FlashError::WriteFailed);
             }
             self.writes += 1;
             self.last_write_offset = offset;
             for (i, &b) in data.iter().enumerate() {
-                let curr = (offset as usize) + i;
+                let curr = (offset as usize)
+                    .checked_add(i)
+                    .ok_or(FlashError::OutOfBounds)?;
                 let sec = (curr / FLASH_SECTOR_SIZE) as u32;
                 let sec_off = curr % FLASH_SECTOR_SIZE;
                 let buf = self.get_or_create_sector(sec);
@@ -931,6 +1022,7 @@ mod tests {
         }
 
         fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+            validate_rom_erase_sector(sector, self.chip_size)?;
             if self.fail_writes {
                 return Err(FlashError::EraseFailed);
             }
@@ -941,7 +1033,7 @@ mod tests {
         }
     }
 
-    fn write_realistic_5_entry_partitions<F: FlashIo>(flash: &mut F) {
+    fn write_realistic_5_entry_partitions<const N: usize>(flash: &mut SparseFlash<N>) {
         let mut raw = [0xFFu8; 192];
         let e_nvs = make_part_entry(PART_TYPE_DATA, 0x02, 0x11000, 0x6000);
         let e_otadata = make_part_entry(
@@ -971,9 +1063,7 @@ mod tests {
         let md5 = encode_md5_entry(&raw[..160]);
         raw[160..192].copy_from_slice(&md5);
 
-        flash
-            .write(PARTITION_TABLE_OFFSET, &raw)
-            .expect("write realistic partitions");
+        flash.write_raw(PARTITION_TABLE_OFFSET, &raw);
     }
 
     #[test]
@@ -1650,5 +1740,163 @@ mod tests {
             read_otadata_entry(&mut flash, OTADATA_OFFSET + 0x1000).state(),
             OtaImgState::PendingVerify
         );
+    }
+
+    #[test]
+    fn record_jump_entry_breadcrumb_requires_valid_non_failure_tag_for_bit14() {
+        // Arbitrary untagged STORE0 values with bit 14 set must not leak into
+        // BOOT_STAGE_JUMP_ENTRY.
+        for raw_store0 in [0x0000_4000u32, 0xDEAD_4000, 0xFFFF_FFFF] {
+            let mut wdt = MockWdt::new();
+            wdt.last_stage = raw_store0;
+            record_jump_entry_breadcrumb(&mut wdt);
+            assert_eq!(wdt.last_stage, BOOT_STAGE_JUMP_ENTRY, "{raw_store0:#x}");
+        }
+
+        // A tagged failure breadcrumb carrying bit 14 from a previous boot
+        // must not leak into a jump-entry breadcrumb.
+        let mut wdt = MockWdt::new();
+        wdt.last_stage = BOOT_FAIL_OTADATA | BOOT_FLAG_OTADATA_WRITE_ERROR;
+        record_jump_entry_breadcrumb(&mut wdt);
+        assert_eq!(wdt.last_stage, BOOT_STAGE_JUMP_ENTRY);
+
+        // A valid non-failure tagged breadcrumb carrying bit 14 preserves it.
+        let mut wdt = MockWdt::new();
+        wdt.last_stage = BOOT_STAGE_IMAGE_LOADED | BOOT_FLAG_OTADATA_WRITE_ERROR;
+        record_jump_entry_breadcrumb(&mut wdt);
+        assert_eq!(
+            wdt.last_stage,
+            BOOT_STAGE_JUMP_ENTRY | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+    }
+
+    #[test]
+    fn fatal_reset_with_backoff_delays_500ms_before_sw_reset() {
+        use core::cell::Cell;
+
+        struct ResetOrderWdt<'a> {
+            options0: u32,
+            reset_triggered: &'a Cell<bool>,
+        }
+
+        impl WdtMmio for ResetOrderWdt<'_> {
+            fn read_u32(&self, addr: u32) -> u32 {
+                if addr == RTC_CNTL_OPTIONS0_REG {
+                    self.options0
+                } else {
+                    0
+                }
+            }
+
+            fn write_u32(&mut self, addr: u32, val: u32) {
+                if addr == RTC_CNTL_OPTIONS0_REG {
+                    self.options0 = val;
+                    if (val & (1 << 31)) != 0 {
+                        self.reset_triggered.set(true);
+                    }
+                }
+            }
+        }
+
+        let reset_triggered = Cell::new(false);
+        let mut wdt = ResetOrderWdt {
+            options0: 0x0000_005A,
+            reset_triggered: &reset_triggered,
+        };
+        let mut delay_calls = 0u32;
+        let mut total_us = 0u32;
+
+        fatal_reset_with_backoff(&mut wdt, |us| {
+            assert!(
+                !reset_triggered.get(),
+                "backoff delay must complete before trigger_sw_reset"
+            );
+            delay_calls += 1;
+            total_us += us;
+        });
+
+        assert_eq!(delay_calls, FATAL_RESET_BACKOFF_STEPS);
+        assert_eq!(total_us, FATAL_RESET_BACKOFF_US);
+        assert_eq!(FATAL_RESET_BACKOFF_US, 500_000);
+        assert!(reset_triggered.get());
+        assert_eq!(wdt.options0, 0x0000_005A | (1 << 31));
+
+        // Verify all three fatal paths in run_xtensa_boot route through
+        // fatal_reset_xtensa instead of invoking trigger_sw_reset directly.
+        let prod_src = include_str!("boot.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("boot.rs must have production source before #[cfg(test)]");
+        let xtensa_boot = prod_src
+            .split("pub fn run_xtensa_boot() -> !")
+            .nth(1)
+            .expect("run_xtensa_boot must exist in boot.rs");
+        assert_eq!(
+            xtensa_boot.matches("fatal_reset_xtensa(&mut wdt)").count(),
+            3,
+            "all three fatal paths in run_xtensa_boot must use fatal_reset_xtensa"
+        );
+        assert!(
+            !xtensa_boot.contains("trigger_sw_reset("),
+            "run_xtensa_boot must not bypass fatal_reset_xtensa"
+        );
+    }
+
+    #[test]
+    fn sparse_flash_enforces_rom_alignment_bounds_and_protected_floor() {
+        let mut flash = SparseFlash::<8>::with_chip_size(0x4_0000);
+
+        // Fixture setup must not pollute FlashIo write counters.
+        write_realistic_5_entry_partitions(&mut flash);
+        assert_eq!(flash.writes, 0);
+        assert_eq!(flash.last_write_offset, 0);
+
+        // Protected bootloader / partition table floor (< 0x9000 / sector < 9).
+        assert_eq!(
+            flash.write(PARTITION_TABLE_OFFSET, &[0xAA; 4]),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            flash.write(MIN_WRITABLE_FLASH_OFFSET - 4, &[0xAA; 4]),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            flash.erase_sector(MIN_WRITABLE_FLASH_SECTOR - 1),
+            Err(FlashError::OutOfBounds)
+        );
+
+        // 4-byte alignment checks on FlashIo::write.
+        assert_eq!(
+            flash.write(MIN_WRITABLE_FLASH_OFFSET + 1, &[0xAA; 4]),
+            Err(FlashError::UnalignedLength)
+        );
+        assert_eq!(
+            flash.write(MIN_WRITABLE_FLASH_OFFSET, &[0xAA; 3]),
+            Err(FlashError::UnalignedLength)
+        );
+
+        // Out-of-bounds and overflow checks on read, write, and erase_sector.
+        let mut buf = [0u8; 4];
+        assert_eq!(flash.read(0x4_0000, &mut buf), Err(FlashError::OutOfBounds));
+        assert_eq!(
+            flash.read(u32::MAX - 1, &mut buf),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            flash.write(0x4_0000, &[0xAA; 4]),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            flash.write(u32::MAX - 3, &[0xAA; 8]),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            flash.erase_sector(0x4_0000 / (FLASH_SECTOR_SIZE as u32)),
+            Err(FlashError::OutOfBounds)
+        );
+
+        // Valid aligned write and erase at MIN_WRITABLE_FLASH_OFFSET succeed.
+        assert_eq!(flash.write(MIN_WRITABLE_FLASH_OFFSET, &[0x55; 4]), Ok(()));
+        assert_eq!(flash.erase_sector(MIN_WRITABLE_FLASH_SECTOR), Ok(()));
     }
 }

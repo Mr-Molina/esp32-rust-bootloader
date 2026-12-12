@@ -140,9 +140,6 @@ impl From<FlashError> for BootJumpError {
 /// (application DRAM0/IRAM0, or one RTC fast/slow memory window).
 #[inline]
 pub const fn validate_ram_write_span(addr: u32, len: usize) -> Result<(), BootJumpError> {
-    if len == 0 {
-        return Ok(());
-    }
     if addr == 0 || (addr & 3) != 0 || (len & 3) != 0 || len > u32::MAX as usize {
         return Err(BootJumpError::InvalidRamWrite);
     }
@@ -248,6 +245,10 @@ pub trait CacheMaskControl {
     fn unmask_flash_cache(&mut self);
 }
 
+/// Minimum byte width of an Xtensa LX6 Windowed ABI `ENTRY` prologue
+/// instruction (24-bit instruction).
+const XTENSA_ENTRY_PROLOGUE_BYTES: u32 = 3;
+
 fn verify_image_entry_for_load(image: &VerifiedImage) -> Result<(), BootJumpError> {
     let entry = image.entry_addr();
     if !is_valid_executable_addr(entry) {
@@ -259,11 +260,15 @@ fn verify_image_entry_for_load(image: &VerifiedImage) -> Result<(), BootJumpErro
             SegmentKind::RamLoad => seg.load_addr() >= SOC_APP_IRAM_LOW,
             SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
-        if !is_exec || seg.data_len() == 0 {
+        if !is_exec || seg.data_len() < XTENSA_ENTRY_PROLOGUE_BYTES {
             continue;
         }
         if let Some(seg_end) = seg.load_addr().checked_add(seg.data_len()) {
-            if entry >= seg.load_addr() && entry < seg_end {
+            if entry >= seg.load_addr()
+                && entry
+                    .checked_add(XTENSA_ENTRY_PROLOGUE_BYTES)
+                    .is_some_and(|prologue_end| prologue_end <= seg_end)
+            {
                 return Ok(());
             }
         }
@@ -454,23 +459,49 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
     cache.enable_cache(0);
     cache.flush_uart0();
 
+    #[cfg(target_arch = "xtensa")]
+    xtensa_instruction_sync_barrier();
+
     Ok(())
 }
 
+/// Orders prior IRAM/MMU data stores ahead of subsequent instruction fetches
+/// on Xtensa LX6 (`memw` + `isync`).
+#[cfg(target_arch = "xtensa")]
+#[inline(always)]
+fn xtensa_instruction_sync_barrier() {
+    // JUSTIFICATION: Xtensa LX6 requires explicit `memw` + `isync` barriers so
+    // 32-bit data-bus stores into IRAM0 and MMU/cache updates become visible
+    // to subsequent instruction fetches.
+    // SAFETY: `memw` and `isync` enforce architectural memory and instruction
+    // fetch synchronization without touching registers, flags, or stack state.
+    unsafe {
+        core::arch::asm!("memw", "isync", options(nostack, preserves_flags));
+    }
+}
+
 /// Writes up to `4 - lane_offset` bytes into the 32-bit little-endian word
-/// at `word_ptr` using a single 32-bit volatile read-modify-write.
+/// at `word_ptr` using a single 32-bit volatile store (when all four lanes are
+/// overwritten) or a 32-bit volatile read-modify-write.
 ///
 /// Preserves unpatched byte lanes via a bitwise mask, returning the number
 /// of bytes actually written.
 ///
 /// # Safety
 ///
-/// `word_ptr` must be 4-byte aligned and point to valid, readable and writable
-/// 32-bit memory. `lane_offset` must be strictly less than 4.
+/// - `word_ptr` must be 4-byte aligned and point to valid, writable 32-bit
+///   memory.
+/// - Unless `lane_offset == 0 && bytes.len() >= 4` (which overwrites all four
+///   byte lanes without reading), the 32-bit word at `word_ptr` must also be
+///   readable and initialized for the volatile read-modify-write.
+/// - The 4-byte word at `word_ptr` must not overlap `bytes`.
+/// - `lane_offset` should be strictly less than 4 (values `>= 4` return `0`
+///   without accessing memory).
 // JUSTIFICATION: Subword write requires a single 32-bit volatile read and
 // write (l32i + s32i) to prevent unaligned bus faults on Xtensa hardware.
-// SAFETY: Caller guarantees `word_ptr` is 4-byte aligned and points to valid,
-// initialized memory.
+// SAFETY: Caller guarantees `word_ptr` is 4-byte aligned, writable,
+// non-overlapping with `bytes`, and readable/initialized whenever fewer than
+// four lanes are overwritten.
 pub(crate) unsafe fn write_partial_word_le(
     word_ptr: *mut u32,
     lane_offset: usize,
@@ -479,6 +510,14 @@ pub(crate) unsafe fn write_partial_word_le(
     if lane_offset >= 4 || bytes.is_empty() {
         return 0;
     }
+    let dst_start = word_ptr as usize;
+    let dst_end = dst_start.saturating_add(4);
+    let src_start = bytes.as_ptr() as usize;
+    let src_end = src_start.saturating_add(bytes.len());
+    debug_assert!(
+        dst_end <= src_start || src_end <= dst_start,
+        "destination word must not overlap source bytes"
+    );
     let count = core::cmp::min(4 - lane_offset, bytes.len());
     let mut mask = 0_u32;
     let mut patch = 0_u32;
@@ -489,11 +528,23 @@ pub(crate) unsafe fn write_partial_word_le(
         patch |= (bytes[i] as u32) << shift;
         i += 1;
     }
-    // JUSTIFICATION: Subword RMW requires 32-bit volatile read and write.
-    // SAFETY: Caller guarantees `word_ptr` is 4-byte aligned and writable.
-    unsafe {
-        let prev = word_ptr.read_volatile();
-        word_ptr.write_volatile((prev & !mask) | patch);
+    if count == 4 {
+        // JUSTIFICATION: All four byte lanes are overwritten, so a single
+        // 32-bit volatile store (s32i) avoids an unnecessary read while
+        // preventing unaligned bus faults on Xtensa hardware.
+        // SAFETY: Caller guarantees `word_ptr` is 4-byte aligned, writable,
+        // and non-overlapping with `bytes`.
+        unsafe {
+            word_ptr.write_volatile(patch);
+        }
+    } else {
+        // JUSTIFICATION: Subword RMW requires 32-bit volatile read and write.
+        // SAFETY: Caller guarantees `word_ptr` is 4-byte aligned, readable,
+        // initialized, writable, and non-overlapping with `bytes`.
+        unsafe {
+            let prev = word_ptr.read_volatile();
+            word_ptr.write_volatile((prev & !mask) | patch);
+        }
     }
     count
 }
@@ -503,17 +554,32 @@ pub(crate) unsafe fn write_partial_word_le(
 ///
 /// # Safety
 ///
-/// Caller must ensure `dst_words` is 4-byte aligned and points to valid,
-/// writable memory of at least `bytes.len()` bytes (rounded up to 4 bytes
-/// if a partial trailing word is present).
+/// - `dst_words` must be 4-byte aligned and point to valid, writable memory
+///   of at least `bytes.len()` bytes (rounded up to a 4-byte multiple when
+///   `bytes.len() % 4 != 0`).
+/// - The destination word range `[dst_words, dst_words + bytes.len().div_ceil(4))`
+///   must not overlap `bytes`.
+/// - When `bytes.len() % 4 != 0`, the partial trailing 32-bit destination
+///   word must also be readable and initialized, because updating its written
+///   byte lanes performs a 32-bit volatile read-modify-write.
 // JUSTIFICATION: Hardware RAM writes require 32-bit aligned volatile store
 // sequences to avoid unaligned bus faults on Xtensa architecture.
-// SAFETY: Caller guarantees `dst_words` is 4-byte aligned and writable for the
-// byte span covered by `bytes`.
+// SAFETY: Caller guarantees `dst_words` is 4-byte aligned, writable for the
+// rounded-up 32-bit word span, non-overlapping with `bytes`, and that any
+// trailing partial word is readable and initialized.
 pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
+    let dst_start = dst_words as usize;
+    let dst_bytes = bytes.len().div_ceil(4).saturating_mul(4);
+    let dst_end = dst_start.saturating_add(dst_bytes);
+    let src_start = bytes.as_ptr() as usize;
+    let src_end = src_start.saturating_add(bytes.len());
+    debug_assert!(
+        dst_end <= src_start || src_end <= dst_start,
+        "destination RAM range must not overlap source bytes"
+    );
     let full_words = bytes.len() / 4;
     let mut i = 0;
     while i < full_words {
@@ -535,7 +601,8 @@ pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) {
     let remainder = bytes.len() % 4;
     if remainder > 0 {
         // JUSTIFICATION: Subword tail requires 32-bit volatile RMW.
-        // SAFETY: Caller guarantees dst_words.add(full_words) is writable.
+        // SAFETY: Caller guarantees dst_words.add(full_words) is readable,
+        // initialized, writable, and non-overlapping with `bytes`.
         unsafe {
             write_partial_word_le(dst_words.add(full_words), 0, &bytes[full_words * 4..]);
         }
@@ -682,7 +749,8 @@ impl CacheMaskControl for XtensaDportMask {
     }
 }
 
-/// Hands off control to the application entry point.
+/// Hands off control to the application entry point after emitting an Xtensa
+/// `memw` + `isync` instruction synchronization barrier.
 ///
 /// # Safety
 ///
@@ -699,6 +767,7 @@ pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
         crate::wdt::trigger_sw_reset(&mut wdt);
         loop {}
     }
+    xtensa_instruction_sync_barrier();
     // JUSTIFICATION: Target handoff requires transmuting the verified entry
     // address into a diverging extern "C" function pointer.
     // SAFETY: `entry_addr` is verified non-zero and inside executable ESP32
@@ -808,6 +877,26 @@ mod tests {
             validate_ram_write_span(0x4007_8000, 4),
             Err(BootJumpError::InvalidRamWrite)
         );
+
+        // Zero-length spans must still enforce null, alignment, and allowlist checks
+        assert_eq!(validate_ram_write_span(0x3FFB_0000, 0), Ok(()));
+        assert_eq!(validate_ram_write_span(SOC_RTC_SLOW_LOW, 0), Ok(()));
+        assert_eq!(
+            validate_ram_write_span(0, 0),
+            Err(BootJumpError::InvalidRamWrite)
+        );
+        assert_eq!(
+            validate_ram_write_span(0x4008_0001, 0),
+            Err(BootJumpError::InvalidRamWrite)
+        );
+        assert_eq!(
+            validate_ram_write_span(0x3FF0_0040, 0),
+            Err(BootJumpError::InvalidRamWrite)
+        );
+        assert_eq!(
+            validate_ram_write_span(0x3FFF_0000, 0),
+            Err(BootJumpError::InvalidRamWrite)
+        );
     }
 
     struct TestRamSink {
@@ -909,6 +998,7 @@ mod tests {
         mmu_inits: [u32; 4],
         mmu_init_count: usize,
         map_calls: usize,
+        mapped_cpus: [u32; 4],
         mapped_vaddr: [u32; 4],
         mapped_paddr: [u32; 4],
         mapped_pages: [u32; 4],
@@ -930,13 +1020,14 @@ mod tests {
             }
         }
 
-        fn mmu_map_pages(&mut self, _cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
-            if self.map_calls < 4 {
+        fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            if self.map_calls < self.mapped_cpus.len() {
+                self.mapped_cpus[self.map_calls] = cpu;
                 self.mapped_vaddr[self.map_calls] = vaddr;
                 self.mapped_paddr[self.map_calls] = paddr;
                 self.mapped_pages[self.map_calls] = page_count;
-                self.map_calls += 1;
             }
+            self.map_calls += 1;
             true
         }
 
@@ -1001,9 +1092,13 @@ mod tests {
         assert_eq!(dport.ia_clr_count, 2);
         assert_eq!(&dport.ia_clr_events[..2], &[true, false]);
         assert_eq!(cache.map_calls, 2); // CPU 0 and CPU 1
+        assert_eq!(&cache.mapped_cpus[..2], &[0, 1]);
         assert_eq!(cache.mapped_vaddr[0], 0x3F40_0000);
         assert_eq!(cache.mapped_paddr[0], 0x20000);
         assert_eq!(cache.mapped_pages[0], 1);
+        assert_eq!(cache.mapped_vaddr[1], 0x3F40_0000);
+        assert_eq!(cache.mapped_paddr[1], 0x20000);
+        assert_eq!(cache.mapped_pages[1], 1);
         assert_eq!(cache.flush_count, 1);
         assert_eq!(cache.flushed_cpus[0], 1);
 
@@ -1513,6 +1608,93 @@ mod tests {
             assert_eq!(cache.flush_count, 0);
             assert_eq!(cache.enabled_cpu, None);
             assert!(!cache.uart_flushed);
+        }
+    }
+
+    #[test]
+    fn test_verify_image_entry_rejects_final_two_bytes_of_segment() {
+        let mut iram_segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+        iram_segments[0] = Some(VerifiedSegment::new_for_test(
+            0x100,
+            0x4008_0000,
+            64,
+            SegmentKind::RamLoad,
+        ));
+
+        // Final 1 or 2 bytes cannot fit a 3-byte Xtensa Windowed ABI ENTRY prologue.
+        for bad_entry in [0x4008_003E, 0x4008_003F, 0x4008_0040] {
+            let image = VerifiedImage::new_for_test(bad_entry, 1, iram_segments, 0x200);
+            assert_eq!(
+                verify_image_entry_for_load(&image),
+                Err(BootJumpError::InvalidEntryAddress)
+            );
+        }
+
+        // At least 3 bytes remaining in IRAM0 is accepted.
+        for good_entry in [0x4008_0000, 0x4008_003C, 0x4008_003D] {
+            let image = VerifiedImage::new_for_test(good_entry, 1, iram_segments, 0x200);
+            assert_eq!(verify_image_entry_for_load(&image), Ok(()));
+        }
+
+        // Same boundary check for flash-mapped IROM segments.
+        let mut irom_segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+        irom_segments[0] = Some(VerifiedSegment::new_for_test(
+            0x20000,
+            0x400D_0000,
+            64,
+            SegmentKind::IromMap,
+        ));
+        let bad_irom = VerifiedImage::new_for_test(0x400D_003E, 1, irom_segments, 0x30000);
+        assert_eq!(
+            verify_image_entry_for_load(&bad_irom),
+            Err(BootJumpError::InvalidEntryAddress)
+        );
+        let good_irom = VerifiedImage::new_for_test(0x400D_003D, 1, irom_segments, 0x30000);
+        assert_eq!(verify_image_entry_for_load(&good_irom), Ok(()));
+    }
+
+    #[test]
+    fn test_write_partial_word_le_full_word_skips_read() {
+        let mut uninit_word = core::mem::MaybeUninit::<u32>::uninit();
+        let bytes = [0x11, 0x22, 0x33, 0x44];
+        // JUSTIFICATION: Test verifies full-word lane_offset=0 write does not
+        // read prior uninitialized contents.
+        // SAFETY: `uninit_word` is 4-byte aligned, writable, non-overlapping
+        // with `bytes`, and all 4 byte lanes are written.
+        let written = unsafe { write_partial_word_le(uninit_word.as_mut_ptr(), 0, &bytes) };
+        assert_eq!(written, 4);
+        // SAFETY: All 4 bytes of `uninit_word` were initialized by the store.
+        let val = unsafe { uninit_word.assume_init() };
+        assert_eq!(val, 0x4433_2211);
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "overlap")]
+    fn test_write_ram_words_32_rejects_overlap_in_debug() {
+        let buf = [0xDEAD_BEEFu32; 2];
+        // JUSTIFICATION: Test verifies debug non-overlap guard triggers before
+        // any write occurs.
+        // SAFETY: `buf` is valid for 8 readable bytes; debug_assert panics
+        // before any volatile write through `dst_ptr`.
+        unsafe {
+            let bytes = core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 4);
+            write_ram_words_32(buf.as_ptr().cast_mut(), bytes);
+        }
+    }
+
+    #[cfg(debug_assertions)]
+    #[test]
+    #[should_panic(expected = "overlap")]
+    fn test_write_partial_word_le_rejects_overlap_in_debug() {
+        let word = 0xDEAD_BEEFu32;
+        // JUSTIFICATION: Test verifies debug non-overlap guard triggers before
+        // any RMW occurs.
+        // SAFETY: `word` is valid for 4 readable bytes; debug_assert panics
+        // before any volatile access through `word_ptr`.
+        unsafe {
+            let bytes = core::slice::from_raw_parts((&word as *const u32).cast::<u8>(), 2);
+            let _ = write_partial_word_le((&word as *const u32).cast_mut(), 0, bytes);
         }
     }
 }

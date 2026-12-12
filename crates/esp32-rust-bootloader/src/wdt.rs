@@ -117,6 +117,8 @@ const RTC_CNTL_WDT_SYS_RESET_LENGTH_S: u32 = 11;
 const RTC_CNTL_WDT_PROCPU_RESET_EN: u32 = 1 << 9;
 /// `RTC_CNTL_WDT_APPCPU_RESET_EN` bit.
 const RTC_CNTL_WDT_APPCPU_RESET_EN: u32 = 1 << 8;
+/// `RTC_CNTL_SW_SYS_RST` bit of `RTC_CNTL_OPTIONS0_REG`.
+const RTC_CNTL_SW_SYS_RST: u32 = 1 << 31;
 
 /// Bootloader RTC WDT timeout in milliseconds (ESP-IDF default
 /// `CONFIG_BOOTLOADER_WDT_TIME_MS`).
@@ -127,17 +129,22 @@ pub const RTC_WDT_BOOT_TIMEOUT_MS: u32 = 9_000;
 /// timeout varies with the oscillator tolerance).
 pub const RTC_SLOW_CLK_RC_HZ: u32 = 150_000;
 
-/// Converts a timeout in milliseconds into RTC WDT slow-clock ticks
-/// (`ms * slow_clk_hz / 1000`, as ESP-IDF `bootloader_config_wdt`).
+/// Converts a timeout in milliseconds into RTC WDT slow-clock ticks using
+/// ceiling division (`ceil(ms * slow_clk_hz / 1000)`), ensuring positive
+/// timeouts never silently truncate to 0 hardware ticks.
 ///
-/// Returns `None` if the result does not fit the 32-bit stage hold register.
+/// Returns `None` if `timeout_ms > 0` with `slow_clk_hz == 0`, or if the
+/// result does not fit the 32-bit stage hold register.
 #[inline]
 #[must_use]
 pub const fn rtc_wdt_timeout_ticks(timeout_ms: u32, slow_clk_hz: u32) -> Option<u32> {
+    if timeout_ms > 0 && slow_clk_hz == 0 {
+        return None;
+    }
     let Some(product) = (timeout_ms as u64).checked_mul(slow_clk_hz as u64) else {
         return None;
     };
-    let ticks = product / 1000;
+    let ticks = product.div_ceil(1000);
     if ticks > u32::MAX as u64 {
         None
     } else {
@@ -222,10 +229,31 @@ pub fn record_boot_stage<M: WdtMmio>(mmio: &mut M, stage: u32) {
     mmio.write_u32(BOOT_BREADCRUMB_REG, stage);
 }
 
-/// Triggers an immediate software reset via `RTC_CNTL_OPTIONS0_REG`.
+/// Emits an immediate software system reset write to `RTC_CNTL_OPTIONS0_REG`.
+///
+/// This function returns `()` solely to support unit-testable MMIO register
+/// emission. On ESP32 hardware, `RTC_CNTL_SW_SYS_RST` must synchronize from the
+/// 80 MHz APB bus into the ~150 kHz RTC slow-clock domain, so the CPU continues
+/// executing instructions during the reset latency window. Hardware callers
+/// **MUST** diverge immediately after calling this function, or prefer
+/// [`sw_reset_and_halt`] to enforce halting automatically.
 pub fn trigger_sw_reset<M: WdtMmio>(mmio: &mut M) {
     let opt = mmio.read_u32(RTC_CNTL_OPTIONS0_REG);
-    mmio.write_u32(RTC_CNTL_OPTIONS0_REG, opt | (1 << 31));
+    mmio.write_u32(RTC_CNTL_OPTIONS0_REG, opt | RTC_CNTL_SW_SYS_RST);
+}
+
+/// Triggers an immediate software system reset via `RTC_CNTL_OPTIONS0_REG` and
+/// halts the CPU until the reset latches in the RTC slow-clock domain.
+///
+/// Prefer this diverging helper over [`trigger_sw_reset`] on hardware so
+/// execution cannot fall through fatal boot paths during APB-to-RTC
+/// clock-domain synchronization.
+pub fn sw_reset_and_halt<M: WdtMmio>(mmio: &mut M) -> ! {
+    trigger_sw_reset(mmio);
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    loop {
+        core::hint::spin_loop();
+    }
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -253,6 +281,10 @@ impl WdtMmio for XtensaWdtMmio {
 mod tests {
     use super::*;
 
+    const ISO_UNRELATED_BITS: u32 = 0x8000_0055;
+    const PWC_UNRELATED_BITS: u32 = 0x0010_00AA;
+    const OPT_UNRELATED_BITS: u32 = 0x0000_005A;
+
     struct MockWdtMmio {
         iso_val: u32,
         pwc_val: u32,
@@ -264,9 +296,9 @@ mod tests {
     impl MockWdtMmio {
         const fn new() -> Self {
             Self {
-                iso_val: 1 << 29, // WIFI_FORCE_NOISO initially set
-                pwc_val: 1 << 18, // WIFI_FORCE_PU initially set
-                opt_val: 0,
+                iso_val: ISO_UNRELATED_BITS | (1 << 29), // WIFI_FORCE_NOISO initially set
+                pwc_val: PWC_UNRELATED_BITS | (1 << 18), // WIFI_FORCE_PU initially set
+                opt_val: OPT_UNRELATED_BITS,
                 log: [(0, 0); 16],
                 log_len: 0,
             }
@@ -284,10 +316,13 @@ mod tests {
         }
 
         fn write_u32(&mut self, addr: u32, val: u32) {
-            if self.log_len < self.log.len() {
-                self.log[self.log_len] = (addr, val);
-                self.log_len += 1;
-            }
+            assert!(
+                self.log_len < self.log.len(),
+                "MockWdtMmio write log overflowed capacity ({})",
+                self.log.len()
+            );
+            self.log[self.log_len] = (addr, val);
+            self.log_len += 1;
         }
     }
 
@@ -314,9 +349,15 @@ mod tests {
         assert_eq!(mock.log[8], (RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED));
         assert_eq!(mock.log[9], (RTC_CNTL_WDTWPROTECT_REG, 0));
 
-        // Verify Wi-Fi isolation and power down.
-        assert_eq!(mock.log[10], (RTC_CNTL_DIG_ISO_REG, 1 << 28));
-        assert_eq!(mock.log[11], (RTC_CNTL_DIG_PWC_REG, 1 << 17));
+        // Verify Wi-Fi isolation and power down preserve unrelated register bits.
+        assert_eq!(
+            mock.log[10],
+            (RTC_CNTL_DIG_ISO_REG, ISO_UNRELATED_BITS | (1 << 28))
+        );
+        assert_eq!(
+            mock.log[11],
+            (RTC_CNTL_DIG_PWC_REG, PWC_UNRELATED_BITS | (1 << 17))
+        );
 
         // Verify Brownout detector.
         assert_eq!(mock.log[12], (RTC_CNTL_BROWN_OUT_REG, BROWN_OUT_BOOT_CFG));
@@ -396,10 +437,30 @@ mod tests {
     fn test_boot_stage_and_sw_reset() {
         let mut mock = MockWdtMmio::new();
         record_boot_stage(&mut mock, 0x42);
+        assert_eq!(mock.log_len, 1);
         assert_eq!(mock.log[0], (BOOT_BREADCRUMB_REG, 0x42));
 
         trigger_sw_reset(&mut mock);
-        assert_eq!(mock.log[1], (RTC_CNTL_OPTIONS0_REG, 1 << 31));
+        assert_eq!(mock.log_len, 2);
+        assert_eq!(
+            mock.log[1],
+            (
+                RTC_CNTL_OPTIONS0_REG,
+                OPT_UNRELATED_BITS | RTC_CNTL_SW_SYS_RST
+            )
+        );
+
+        // Verify the diverging hardware reset helper has the expected `!` signature.
+        let _diverging_reset: fn(&mut MockWdtMmio) -> ! = sw_reset_and_halt::<MockWdtMmio>;
+    }
+
+    #[test]
+    #[should_panic(expected = "MockWdtMmio write log overflowed capacity")]
+    fn test_mock_wdt_mmio_panics_on_log_overflow() {
+        let mut mock = MockWdtMmio::new();
+        for i in 0..=mock.log.len() {
+            mock.write_u32(BOOT_BREADCRUMB_REG, i as u32);
+        }
     }
 
     #[test]
@@ -408,7 +469,21 @@ mod tests {
         assert_eq!(rtc_wdt_timeout_ticks(9_000, 150_000), Some(1_350_000));
         assert_eq!(rtc_wdt_timeout_ticks(1_000, 32_768), Some(32_768));
         assert_eq!(rtc_wdt_timeout_ticks(0, 150_000), Some(0));
+        assert_eq!(rtc_wdt_timeout_ticks(0, 0), Some(0));
+        // Small positive timeouts round up via ceiling division instead of
+        // silently collapsing to 0 hardware ticks.
+        assert_eq!(rtc_wdt_timeout_ticks(1, 500), Some(1));
+        assert_eq!(rtc_wdt_timeout_ticks(1, 1), Some(1));
+        assert_eq!(rtc_wdt_timeout_ticks(1, 999), Some(1));
+        assert_eq!(rtc_wdt_timeout_ticks(1, 1_000), Some(1));
+        assert_eq!(rtc_wdt_timeout_ticks(1, 1_001), Some(2));
+        assert_eq!(rtc_wdt_timeout_ticks(1, 32_768), Some(33));
+        // Positive timeouts with a zero-frequency clock cannot yield a delay.
+        assert_eq!(rtc_wdt_timeout_ticks(1, 0), None);
+        assert_eq!(rtc_wdt_timeout_ticks(9_000, 0), None);
         // Results that do not fit the 32-bit stage-0 hold register are rejected.
+        assert_eq!(rtc_wdt_timeout_ticks(u32::MAX, 1_000), Some(u32::MAX));
+        assert_eq!(rtc_wdt_timeout_ticks(u32::MAX, 1_001), None);
         assert_eq!(rtc_wdt_timeout_ticks(u32::MAX, u32::MAX), None);
         assert_eq!(RTC_WDT_BOOT_TIMEOUT_MS, 9_000);
         assert_eq!(RTC_SLOW_CLK_RC_HZ, 150_000);

@@ -19,8 +19,8 @@ allow = [
 confidence-threshold = 0.8
 
 [bans]
-multiple-versions = "warn"
-wildcards = "warn"
+multiple-versions = "deny"
+wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]

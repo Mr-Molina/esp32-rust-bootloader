@@ -112,6 +112,24 @@ const fn s1(x: u32) -> u32 {
     x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
 }
 
+/// Maximum RFC 6234 / FIPS 180-4 message length in bytes (`2^61 - 1` bytes,
+/// which is `2^64 - 8` bits, the largest whole-byte length strictly less than
+/// `2^64` bits).
+pub const MAX_MESSAGE_BYTES: u64 = u64::MAX >> 3;
+
+/// Error returned when a SHA-256 input exceeds the RFC 6234 maximum length
+/// (`< 2^64` bits, i.e., `<= 2^61 - 1` bytes) or internal buffer invariants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Sha256LengthError;
+
+impl core::fmt::Display for Sha256LengthError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("SHA-256 message length exceeds RFC 6234 maximum (2^61 - 1 bytes)")
+    }
+}
+
+impl std::error::Error for Sha256LengthError {}
+
 /// Computes SHA-256 blocks incrementally.
 #[derive(Clone)]
 pub struct Sha256 {
@@ -146,15 +164,32 @@ impl Sha256 {
     }
 
     /// Feeds input bytes into the hasher.
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_len_bytes = self.total_len_bytes.saturating_add(data.len() as u64);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Sha256LengthError`] without modifying the hasher state if the
+    /// cumulative input length would exceed [`MAX_MESSAGE_BYTES`] (`2^61 - 1`
+    /// bytes, i.e., `< 2^64` bits per RFC 6234 Section 6.2).
+    pub fn update(&mut self, mut data: &[u8]) -> Result<(), Sha256LengthError> {
+        if self.buf_len >= 64 {
+            return Err(Sha256LengthError);
+        }
+        let added = u64::try_from(data.len()).map_err(|_| Sha256LengthError)?;
+        let new_total = self
+            .total_len_bytes
+            .checked_add(added)
+            .ok_or(Sha256LengthError)?;
+        if new_total > MAX_MESSAGE_BYTES {
+            return Err(Sha256LengthError);
+        }
+        self.total_len_bytes = new_total;
 
         if self.buf_len > 0 {
             let needed = 64 - self.buf_len;
             if data.len() < needed {
                 self.buffer[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
                 self.buf_len += data.len();
-                return;
+                return Ok(());
             }
             self.buffer[self.buf_len..64].copy_from_slice(&data[..needed]);
             let block = self.buffer;
@@ -163,19 +198,17 @@ impl Sha256 {
             data = &data[needed..];
         }
 
-        while data.len() >= 64 {
-            let chunk: &[u8; 64] = match data[..64].try_into() {
-                Ok(c) => c,
-                Err(_) => break,
-            };
+        let (chunks, remainder) = data.as_chunks::<64>();
+        for chunk in chunks {
             self.transform(chunk);
-            data = &data[64..];
         }
 
-        if !data.is_empty() {
-            self.buffer[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
+        if !remainder.is_empty() {
+            self.buffer[..remainder.len()].copy_from_slice(remainder);
+            self.buf_len = remainder.len();
         }
+
+        Ok(())
     }
 
     fn transform(&mut self, block: &[u8; 64]) {
@@ -253,9 +286,20 @@ impl Sha256 {
     }
 
     /// Finalizes the hash and returns the 32-byte digest.
-    #[must_use]
-    pub fn finalize(mut self) -> [u8; 32] {
-        let bit_len = self.total_len_bytes.wrapping_mul(8);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Sha256LengthError`] if the accumulated byte count exceeds
+    /// [`MAX_MESSAGE_BYTES`] (so `total_len_bytes * 8` would overflow `u64`)
+    /// or if the internal block buffer length is out of range.
+    pub fn finalize(mut self) -> Result<[u8; 32], Sha256LengthError> {
+        if self.total_len_bytes > MAX_MESSAGE_BYTES || self.buf_len >= 64 {
+            return Err(Sha256LengthError);
+        }
+        let bit_len = self
+            .total_len_bytes
+            .checked_mul(8)
+            .ok_or(Sha256LengthError)?;
         self.buffer[self.buf_len] = 0x80;
         self.buf_len += 1;
 
@@ -279,27 +323,60 @@ impl Sha256 {
         for (i, word) in self.state.iter().enumerate() {
             out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
         }
-        out
+        Ok(out)
     }
 
-    /// Convenience helper to compute digest of a byte slice.
-    #[must_use]
-    pub fn digest(data: &[u8]) -> [u8; 32] {
-        let mut hasher = Self::new();
-        hasher.update(data);
-        hasher.finalize()
-    }
-
-    /// Convenience helper to compute lowercase hex string of digest.
-    #[must_use]
-    pub fn digest_hex(data: &[u8]) -> String {
-        let digest = Self::digest(data);
+    fn encode_hex(digest: [u8; 32]) -> String {
         let mut hex = String::with_capacity(64);
         for byte in digest {
             use core::fmt::Write;
             let _ = write!(hex, "{byte:02x}");
         }
         hex
+    }
+
+    /// Fallible helper to compute the 32-byte digest of a byte slice.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Sha256LengthError`] if `data.len()` exceeds [`MAX_MESSAGE_BYTES`].
+    pub fn try_digest(data: &[u8]) -> Result<[u8; 32], Sha256LengthError> {
+        let mut hasher = Self::new();
+        hasher.update(data)?;
+        hasher.finalize()
+    }
+
+    /// Fallible helper to compute the lowercase hex string of a digest.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Sha256LengthError`] if `data.len()` exceeds [`MAX_MESSAGE_BYTES`].
+    pub fn try_digest_hex(data: &[u8]) -> Result<String, Sha256LengthError> {
+        let digest = Self::try_digest(data)?;
+        Ok(Self::encode_hex(digest))
+    }
+
+    /// Convenience helper to compute digest of a byte slice.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data.len()` exceeds [`MAX_MESSAGE_BYTES`] (`2^61 - 1` bytes).
+    /// Use [`Self::try_digest`] for a fallible API.
+    #[must_use]
+    pub fn digest(data: &[u8]) -> [u8; 32] {
+        Self::try_digest(data)
+            .expect("input slice exceeds RFC 6234 maximum length (2^61 - 1 bytes)")
+    }
+
+    /// Convenience helper to compute lowercase hex string of digest.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `data.len()` exceeds [`MAX_MESSAGE_BYTES`] (`2^61 - 1` bytes).
+    /// Use [`Self::try_digest_hex`] for a fallible API.
+    #[must_use]
+    pub fn digest_hex(data: &[u8]) -> String {
+        Self::encode_hex(Self::digest(data))
     }
 }
 
@@ -405,9 +482,15 @@ mod tests {
                 let msg = pattern(len);
                 let mut hasher = Sha256::new();
                 for part in msg.chunks(chunk) {
-                    hasher.update(part);
+                    hasher
+                        .update(part)
+                        .expect("chunk update within length limit");
                 }
-                assert_eq!(hex(hasher.finalize()), expected, "len {len} chunk {chunk}");
+                assert_eq!(
+                    hex(hasher.finalize().expect("finalize within length limit")),
+                    expected,
+                    "len {len} chunk {chunk}"
+                );
             }
         }
     }
@@ -416,13 +499,13 @@ mod tests {
     fn test_empty_updates_are_neutral() {
         let msg = pattern(120);
         let mut hasher = Sha256::new();
-        hasher.update(&[]);
-        hasher.update(&msg[..64]);
-        hasher.update(&[]);
-        hasher.update(&msg[64..]);
-        hasher.update(&[]);
+        hasher.update(&[]).expect("empty update");
+        hasher.update(&msg[..64]).expect("first block update");
+        hasher.update(&[]).expect("empty update");
+        hasher.update(&msg[64..]).expect("second block update");
+        hasher.update(&[]).expect("empty update");
         assert_eq!(
-            hex(hasher.finalize()),
+            hex(hasher.finalize().expect("finalize")),
             "7836b787757e95e58b3ca5aec90b1b004e8deba1e50e9675af9cabf1a13a04b5"
         );
     }
@@ -432,10 +515,10 @@ mod tests {
         let block = [b'a'; 1000];
         let mut hasher = Sha256::new();
         for _ in 0..1000 {
-            hasher.update(&block);
+            hasher.update(&block).expect("block update");
         }
         assert_eq!(
-            hex(hasher.finalize()),
+            hex(hasher.finalize().expect("finalize")),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
     }
@@ -447,10 +530,12 @@ mod tests {
         assert!(core::mem::needs_drop::<Sha256>());
 
         let mut hasher = Sha256::new();
-        hasher.update(b"sensitive-intermediate-input");
+        hasher
+            .update(b"sensitive-intermediate-input")
+            .expect("update");
         let cloned = hasher.clone();
         assert_eq!(
-            hex(cloned.finalize()),
+            hex(cloned.finalize().expect("finalize")),
             Sha256::digest_hex(b"sensitive-intermediate-input")
         );
 
@@ -459,5 +544,80 @@ mod tests {
         assert_eq!(hasher.buffer, [0u8; 64]);
         assert_eq!(hasher.buf_len, 0);
         assert_eq!(hasher.total_len_bytes, 0);
+    }
+
+    #[test]
+    fn test_update_rejects_rfc6234_length_overflow_without_mutating_state() {
+        let mut hasher = Sha256::new();
+        hasher.total_len_bytes = MAX_MESSAGE_BYTES - 3;
+
+        // 4 bytes would push total_len_bytes to MAX_MESSAGE_BYTES + 1 (2^61 bytes).
+        assert_eq!(hasher.update(b"abcd"), Err(Sha256LengthError));
+        assert_eq!(hasher.total_len_bytes, MAX_MESSAGE_BYTES - 3);
+        assert_eq!(hasher.buf_len, 0);
+
+        // Exactly 3 bytes reaches MAX_MESSAGE_BYTES (2^61 - 1 bytes = 2^64 - 8 bits).
+        assert_eq!(hasher.update(b"abc"), Ok(()));
+        assert_eq!(hasher.total_len_bytes, MAX_MESSAGE_BYTES);
+        assert_eq!(hasher.buf_len, 3);
+
+        // Empty update at exact boundary remains valid; any non-empty update fails.
+        assert_eq!(hasher.update(b""), Ok(()));
+        assert_eq!(hasher.update(b"x"), Err(Sha256LengthError));
+        assert_eq!(hasher.total_len_bytes, MAX_MESSAGE_BYTES);
+        assert_eq!(hasher.buf_len, 3);
+
+        // Finalizing at the exact MAX_MESSAGE_BYTES boundary succeeds without wraparound.
+        assert!(hasher.finalize().is_ok());
+    }
+
+    #[test]
+    fn test_update_rejects_u64_addition_overflow() {
+        let mut hasher = Sha256::new();
+        hasher.total_len_bytes = u64::MAX - 2;
+
+        assert_eq!(hasher.update(b"abcd"), Err(Sha256LengthError));
+        assert_eq!(hasher.total_len_bytes, u64::MAX - 2);
+        assert_eq!(hasher.buf_len, 0);
+    }
+
+    #[test]
+    fn test_finalize_and_update_reject_out_of_range_state() {
+        let mut at_2_pow_61 = Sha256::new();
+        at_2_pow_61.total_len_bytes = MAX_MESSAGE_BYTES + 1;
+        assert_eq!(at_2_pow_61.finalize(), Err(Sha256LengthError));
+
+        let mut at_u64_max = Sha256::new();
+        at_u64_max.total_len_bytes = u64::MAX;
+        assert_eq!(at_u64_max.finalize(), Err(Sha256LengthError));
+
+        let mut bad_buf = Sha256::new();
+        bad_buf.buf_len = 64;
+        assert_eq!(bad_buf.update(b"a"), Err(Sha256LengthError));
+        assert_eq!(bad_buf.finalize(), Err(Sha256LengthError));
+    }
+
+    #[test]
+    fn test_try_digest_and_multi_block_buffer_transitions() {
+        assert_eq!(
+            Sha256::try_digest_hex(b"abc"),
+            Ok("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_string())
+        );
+        assert_eq!(Sha256::try_digest(b"abc"), Ok(Sha256::digest(b"abc")));
+        assert!(Sha256LengthError.to_string().contains("RFC 6234"));
+
+        // Exercise partial buffer completion followed by multiple exact 64-byte chunks
+        // with both empty (192 total) and non-empty (193 total) remainders.
+        for total_len in [192usize, 193usize] {
+            let msg = pattern(total_len);
+            let mut hasher = Sha256::new();
+            hasher.update(&msg[..1]).expect("prefix byte");
+            hasher.update(&msg[1..]).expect("multi-block tail");
+            assert_eq!(
+                hasher.finalize().expect("finalize"),
+                Sha256::digest(&msg),
+                "total_len {total_len}"
+            );
+        }
     }
 }
