@@ -2,7 +2,8 @@
 //!
 //! Provides hardware-independent interfaces ([`FlashIo`], [`CacheControl`])
 //! along with `#![no_std]` test doubles (`MockFlash`, `MockCache`, gated under
-//! `#[cfg(test)]`) and Xtensa Mask ROM implementations (`RomFlash`, `RomCache`).
+//! `#[cfg(test)]`) and Xtensa Mask ROM implementations
+//! (`RomFlash`, `RomCache`).
 
 // JUSTIFICATION: Hardware Mask ROM bindings for ESP32 Xtensa target require
 // unsafe FFI.
@@ -115,8 +116,221 @@ pub trait FlashIo {
     /// Writes `data` starting at `offset`.
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError>;
 
+    /// Encrypts and writes 16-byte-aligned `data` starting at `offset`
+    /// (`>= MIN_WRITABLE_FLASH_OFFSET`).
+    fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let _ = (offset, data);
+        Err(FlashError::WriteFailed)
+    }
+
+    /// Encrypts and writes 16-byte-aligned `data` in the boot/partition
+    /// region (`>= BOOTLOADER_FLASH_OFFSET`) during first-boot migration.
+    fn write_encrypted_boot_region(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let _ = (offset, data);
+        Err(FlashError::WriteFailed)
+    }
+
     /// Erases the specified sector index to `0xFF`.
     fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError>;
+
+    /// Erases a sector (`>= BOOTLOADER_FIRST_SECTOR`) during first-boot
+    /// encryption migration.
+    fn erase_sector_for_encryption(&mut self, sector: u32) -> Result<(), FlashError> {
+        let _ = sector;
+        Err(FlashError::EraseFailed)
+    }
+}
+
+/// Flash byte offset where the 2nd-stage bootloader image starts (`0x1000`).
+pub const BOOTLOADER_FLASH_OFFSET: u32 = 0x1000;
+
+/// Maximum byte span of the 2nd-stage bootloader region (`0x1000..0x8000`).
+pub const BOOTLOADER_REGION_SIZE: u32 = 0x7000;
+
+/// First 4 KiB flash sector index of the 2nd-stage bootloader (`1`).
+pub const BOOTLOADER_FIRST_SECTOR: u32 = BOOTLOADER_FLASH_OFFSET / (FLASH_SECTOR_SIZE as u32);
+
+/// Hardware AES-XTS flash encryption block alignment in bytes (`16`).
+pub const FLASH_ENCRYPT_BLOCK_SIZE: usize = 16;
+
+/// ESP32 eFuse BLK0 read data word 0 (`FLASH_CRYPT_CNT` in `[26:20]`).
+pub const EFUSE_BLK0_RDATA0_REG: u32 = 0x3FF5_A000;
+
+/// ESP32 eFuse BLK0 read data word 5 (`FLASH_CRYPT_CONFIG` in `[31:28]`).
+pub const EFUSE_BLK0_RDATA5_REG: u32 = 0x3FF5_A014;
+
+/// ESP32 eFuse BLK0 write data word 0.
+pub const EFUSE_BLK0_WDATA0_REG: u32 = 0x3FF5_A01C;
+
+/// ESP32 eFuse BLK0 write data word 5.
+pub const EFUSE_BLK0_WDATA5_REG: u32 = 0x3FF5_A030;
+
+/// ESP32 eFuse controller configuration register.
+pub const EFUSE_CONF_REG: u32 = 0x3FF5_A0FC;
+
+/// ESP32 eFuse controller command register.
+pub const EFUSE_CMD_REG: u32 = 0x3FF5_A104;
+
+/// Op-code written to `EFUSE_CONF_REG` before an eFuse program command.
+pub const EFUSE_WRITE_OP_CODE: u32 = 0x5A5A;
+
+/// Op-code written to `EFUSE_CONF_REG` before an eFuse read refresh command.
+pub const EFUSE_READ_OP_CODE: u32 = 0x5AA5;
+
+/// `EFUSE_READ_CMD` bit in `EFUSE_CMD_REG`.
+pub const EFUSE_READ_CMD_BIT: u32 = 1 << 0;
+
+/// `EFUSE_PGM_CMD` bit in `EFUSE_CMD_REG`.
+pub const EFUSE_PGM_CMD_BIT: u32 = 1 << 1;
+
+/// Shift of `EFUSE_RD_FLASH_CRYPT_CNT` (`[26:20]`) in
+/// `EFUSE_BLK0_RDATA0_REG`.
+pub const EFUSE_RD_FLASH_CRYPT_CNT_SHIFT: u32 = 20;
+
+/// Mask of `EFUSE_RD_FLASH_CRYPT_CNT` (`[26:20]`) in
+/// `EFUSE_BLK0_RDATA0_REG`.
+pub const EFUSE_RD_FLASH_CRYPT_CNT_MASK: u32 = 0x7F << EFUSE_RD_FLASH_CRYPT_CNT_SHIFT;
+
+/// Saturated 7-bit `FLASH_CRYPT_CNT` value (`0x7F`, permanently enabled).
+pub const EFUSE_FLASH_CRYPT_CNT_MAX: u8 = 0x7F;
+
+/// Shift of `EFUSE_RD_FLASH_CRYPT_CONFIG` (`[31:28]`) in
+/// `EFUSE_BLK0_RDATA5_REG`.
+pub const EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT: u32 = 28;
+
+/// Mask of `EFUSE_RD_FLASH_CRYPT_CONFIG` (`[31:28]`) in
+/// `EFUSE_BLK0_RDATA5_REG`.
+pub const EFUSE_RD_FLASH_CRYPT_CONFIG_MASK: u32 = 0xF << EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT;
+
+/// Maximum 4-bit `FLASH_CRYPT_CONFIG` tweak value (`0xF`).
+pub const EFUSE_FLASH_CRYPT_CONFIG_MAX: u8 = 0xF;
+
+/// Returns `true` when `FLASH_CRYPT_CNT` has an odd number of set bits.
+#[inline]
+#[must_use]
+pub const fn is_flash_encryption_enabled(flash_crypt_cnt: u8) -> bool {
+    ((flash_crypt_cnt & EFUSE_FLASH_CRYPT_CNT_MAX).count_ones() & 1) == 1
+}
+
+/// Returns the next single-bit mask (`1 << bit`) to burn in `FLASH_CRYPT_CNT`,
+/// or `None` when all 7 bits are already burned (`0x7F`).
+#[inline]
+#[must_use]
+pub const fn next_flash_crypt_cnt_bit(flash_crypt_cnt: u8) -> Option<u8> {
+    let unset = (!flash_crypt_cnt) & EFUSE_FLASH_CRYPT_CNT_MAX;
+    if unset == 0 {
+        None
+    } else {
+        Some(1u8 << unset.trailing_zeros())
+    }
+}
+
+/// Hardware-independent eFuse controller contract for flash encryption.
+pub trait EfuseControl {
+    /// Reads the 7-bit `FLASH_CRYPT_CNT` field from eFuse BLK0.
+    fn read_flash_crypt_cnt(&mut self) -> u8;
+
+    /// Reads the 4-bit `FLASH_CRYPT_CONFIG` field from eFuse BLK0.
+    fn read_flash_crypt_config(&mut self) -> u8;
+
+    /// Burns bits into `FLASH_CRYPT_CONFIG` (4-bit mask).
+    fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError>;
+
+    /// Burns a single-bit mask into `FLASH_CRYPT_CNT`.
+    fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError>;
+}
+
+/// Zero-sized no-op eFuse controller for callers without encryption enabled.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NoopEfuse;
+
+impl EfuseControl for NoopEfuse {
+    #[inline]
+    fn read_flash_crypt_cnt(&mut self) -> u8 {
+        0
+    }
+
+    #[inline]
+    fn read_flash_crypt_config(&mut self) -> u8 {
+        EFUSE_FLASH_CRYPT_CONFIG_MAX
+    }
+
+    #[inline]
+    fn burn_flash_crypt_config(&mut self, _config: u8) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    #[inline]
+    fn burn_flash_crypt_cnt_bit(&mut self, _bit_mask: u8) -> Result<(), FlashError> {
+        Ok(())
+    }
+}
+
+/// In-memory mock eFuse controller for host flash-encryption tests.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MockEfuse {
+    /// Current 7-bit `FLASH_CRYPT_CNT` value.
+    pub flash_crypt_cnt: u8,
+    /// Current 4-bit `FLASH_CRYPT_CONFIG` value.
+    pub flash_crypt_config: u8,
+    /// Injects failure on `burn_flash_crypt_config`.
+    pub fail_burn_config: bool,
+    /// Injects failure on `burn_flash_crypt_cnt_bit`.
+    pub fail_burn_cnt: bool,
+    /// Count of successful eFuse burn operations.
+    pub burn_count: u32,
+}
+
+#[cfg(test)]
+impl MockEfuse {
+    /// Creates an unburned [`MockEfuse`] with all encryption eFuses at `0`.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            flash_crypt_cnt: 0,
+            flash_crypt_config: 0,
+            fail_burn_config: false,
+            fail_burn_cnt: false,
+            burn_count: 0,
+        }
+    }
+}
+
+#[cfg(test)]
+impl Default for MockEfuse {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(test)]
+impl EfuseControl for MockEfuse {
+    fn read_flash_crypt_cnt(&mut self) -> u8 {
+        self.flash_crypt_cnt & EFUSE_FLASH_CRYPT_CNT_MAX
+    }
+
+    fn read_flash_crypt_config(&mut self) -> u8 {
+        self.flash_crypt_config & EFUSE_FLASH_CRYPT_CONFIG_MAX
+    }
+
+    fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError> {
+        if self.fail_burn_config {
+            return Err(FlashError::WriteFailed);
+        }
+        self.flash_crypt_config |= config & EFUSE_FLASH_CRYPT_CONFIG_MAX;
+        self.burn_count = self.burn_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError> {
+        if self.fail_burn_cnt {
+            return Err(FlashError::WriteFailed);
+        }
+        self.flash_crypt_cnt |= bit_mask & EFUSE_FLASH_CRYPT_CNT_MAX;
+        self.burn_count = self.burn_count.saturating_add(1);
+        Ok(())
+    }
 }
 
 /// Minimum flash byte offset permitted for bootloader write/erase operations.
@@ -161,7 +375,8 @@ impl CpuId {
         self as u32
     }
 
-    /// Returns the raw signed hardware CPU index (`0` or `1`) for Mask ROM C APIs.
+    /// Returns the raw signed hardware CPU index (`0` or `1`) for Mask ROM C
+    /// APIs.
     #[inline]
     #[must_use]
     pub const fn as_i32(self) -> i32 {
@@ -210,22 +425,23 @@ pub const fn validate_rom_read_bounds(
     Ok(())
 }
 
-/// Validates flash write alignment, protected bootloader/partition-table
-/// floor, overflow safety, and `chip_size` ceiling (capped to
-/// [`MAX_ROM_FLASH_SIZE`]) before SPI flash I/O.
+/// Validates flash write alignment, minimum floor, overflow safety, and
+/// `chip_size` ceiling (capped to [`MAX_ROM_FLASH_SIZE`]).
 #[inline]
-pub const fn validate_rom_write_bounds(
+pub const fn validate_rom_write_bounds_with_floor(
     offset: u32,
     len: usize,
     chip_size: u32,
+    min_offset: u32,
+    align_mask: usize,
 ) -> Result<(), FlashError> {
-    if (offset & 3) != 0 || (len & 3) != 0 {
+    if (offset as usize & align_mask) != 0 || (len & align_mask) != 0 {
         return Err(FlashError::UnalignedLength);
     }
     if chip_size == 0 || chip_size > MAX_ROM_FLASH_SIZE || len > u32::MAX as usize {
         return Err(FlashError::OutOfBounds);
     }
-    if offset < MIN_WRITABLE_FLASH_OFFSET {
+    if offset < min_offset {
         return Err(FlashError::OutOfBounds);
     }
     let len_u32 = len as u32;
@@ -238,15 +454,48 @@ pub const fn validate_rom_write_bounds(
     Ok(())
 }
 
-/// Validates flash sector index against protected bootloader/partition-table
-/// sectors and `chip_size` (capped to [`MAX_ROM_FLASH_SIZE`]) before issuing
-/// SPI flash sector erase.
+/// Validates flash write alignment, protected bootloader/partition-table
+/// floor, overflow safety, and `chip_size` ceiling (capped to
+/// [`MAX_ROM_FLASH_SIZE`]) before SPI flash I/O.
 #[inline]
-pub const fn validate_rom_erase_sector(sector: u32, chip_size: u32) -> Result<(), FlashError> {
+pub const fn validate_rom_write_bounds(
+    offset: u32,
+    len: usize,
+    chip_size: u32,
+) -> Result<(), FlashError> {
+    validate_rom_write_bounds_with_floor(offset, len, chip_size, MIN_WRITABLE_FLASH_OFFSET, 3)
+}
+
+/// Validates 16-byte aligned encrypted flash write bounds against `min_offset`
+/// and `chip_size`.
+#[inline]
+pub const fn validate_rom_encrypted_write_bounds(
+    offset: u32,
+    len: usize,
+    chip_size: u32,
+    min_offset: u32,
+) -> Result<(), FlashError> {
+    validate_rom_write_bounds_with_floor(
+        offset,
+        len,
+        chip_size,
+        min_offset,
+        FLASH_ENCRYPT_BLOCK_SIZE - 1,
+    )
+}
+
+/// Validates flash sector index against `min_sector` and `chip_size` (capped
+/// to [`MAX_ROM_FLASH_SIZE`]) before issuing SPI flash sector erase.
+#[inline]
+pub const fn validate_rom_erase_sector_with_floor(
+    sector: u32,
+    chip_size: u32,
+    min_sector: u32,
+) -> Result<(), FlashError> {
     if chip_size == 0 || chip_size > MAX_ROM_FLASH_SIZE {
         return Err(FlashError::OutOfBounds);
     }
-    if sector < MIN_WRITABLE_FLASH_SECTOR {
+    if sector < min_sector {
         return Err(FlashError::OutOfBounds);
     }
     let sector_count = chip_size / (FLASH_SECTOR_SIZE as u32);
@@ -254,6 +503,14 @@ pub const fn validate_rom_erase_sector(sector: u32, chip_size: u32) -> Result<()
         return Err(FlashError::OutOfBounds);
     }
     Ok(())
+}
+
+/// Validates flash sector index against protected bootloader/partition-table
+/// sectors and `chip_size` (capped to [`MAX_ROM_FLASH_SIZE`]) before issuing
+/// SPI flash sector erase.
+#[inline]
+pub const fn validate_rom_erase_sector(sector: u32, chip_size: u32) -> Result<(), FlashError> {
+    validate_rom_erase_sector_with_floor(sector, chip_size, MIN_WRITABLE_FLASH_SECTOR)
 }
 
 /// ESP32 flash MMU page granularity in bytes (64 KiB).
@@ -269,7 +526,8 @@ pub const ROM_MMU_DROM0_START: u32 = 0x3F40_0000;
 /// Exclusive end of the ESP32 DROM0 flash cache MMU aperture.
 pub const ROM_MMU_DROM0_END: u32 = 0x3F80_0000;
 
-/// Inclusive start of the ESP32 IROM0/IRAM flash cache MMU aperture (slots `64..256`).
+/// Inclusive start of the ESP32 IROM0/IRAM flash cache MMU aperture (slots
+/// `64..256`).
 pub const ROM_MMU_IROM0_START: u32 = 0x4000_0000;
 
 /// Exclusive end of the ESP32 IROM0/IRAM flash cache MMU aperture.
@@ -515,7 +773,8 @@ pub const SPI0_EXT2_REG: u32 = 0x3FF4_30F8;
 /// SPI1 external timing/status register 2 (`soc/spi_reg.h`).
 pub const SPI1_EXT2_REG: u32 = 0x3FF4_20F8;
 
-/// `SPI_ST` state-machine status bits `[2:0]` in `SPI{0,1}_EXT2_REG` (`0` = idle).
+/// `SPI_ST` state-machine status bits `[2:0]` in `SPI{0,1}_EXT2_REG` (`0` =
+/// idle).
 pub const SPI_EXT2_ST_MASK: u32 = 0x7;
 
 /// Maximum poll iterations when waiting for SPI0/SPI1 state machines to idle.
@@ -648,6 +907,43 @@ impl<const SLOTS: usize> Default for MockFlash<SLOTS> {
 }
 
 #[cfg(test)]
+fn mock_encrypt_byte(addr: u32, plain: u8) -> u8 {
+    let key = 0xA5u8.wrapping_add(((addr >> 4) as u8).wrapping_mul(17));
+    plain ^ key
+}
+
+#[cfg(test)]
+impl<const SLOTS: usize> MockFlash<SLOTS> {
+    fn write_encrypted_inner(
+        &mut self,
+        offset: u32,
+        data: &[u8],
+        min_offset: u32,
+    ) -> Result<(), FlashError> {
+        let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
+        let chip_size = u32::try_from(total_bytes).map_err(|_| FlashError::OutOfBounds)?;
+        validate_rom_encrypted_write_bounds(offset, data.len(), chip_size, min_offset)?;
+        let start = offset as usize;
+        for (i, &byte) in data.iter().enumerate() {
+            let curr = start + i;
+            let sector = curr / FLASH_SECTOR_SIZE;
+            let sec_offset = curr % FLASH_SECTOR_SIZE;
+            self.sectors[sector][sec_offset] &= mock_encrypt_byte(curr as u32, byte);
+        }
+        Ok(())
+    }
+
+    fn erase_sector_inner(&mut self, sector: u32, min_sector: u32) -> Result<(), FlashError> {
+        let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
+        let chip_size = u32::try_from(total_bytes).map_err(|_| FlashError::OutOfBounds)?;
+        validate_rom_erase_sector_with_floor(sector, chip_size, min_sector)?;
+        let sec_idx = sector as usize;
+        self.sectors[sec_idx].fill(0xFF);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
 impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
     fn capacity_bytes(&self) -> u32 {
         self.capacity_bytes
@@ -685,13 +981,20 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
         Ok(())
     }
 
+    fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        self.write_encrypted_inner(offset, data, MIN_WRITABLE_FLASH_OFFSET)
+    }
+
+    fn write_encrypted_boot_region(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        self.write_encrypted_inner(offset, data, BOOTLOADER_FLASH_OFFSET)
+    }
+
     fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
-        let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
-        let chip_size = u32::try_from(total_bytes).map_err(|_| FlashError::OutOfBounds)?;
-        validate_rom_erase_sector(sector, chip_size)?;
-        let sec_idx = sector as usize;
-        self.sectors[sec_idx].fill(0xFF);
-        Ok(())
+        self.erase_sector_inner(sector, MIN_WRITABLE_FLASH_SECTOR)
+    }
+
+    fn erase_sector_for_encryption(&mut self, sector: u32) -> Result<(), FlashError> {
+        self.erase_sector_inner(sector, BOOTLOADER_FIRST_SECTOR)
     }
 }
 
@@ -784,6 +1087,7 @@ extern "C" {
 
     fn esp_rom_spiflash_read(src_addr: u32, dest: *mut u32, len: i32) -> i32;
     fn esp_rom_spiflash_write(dest_addr: u32, src: *const u32, len: i32) -> i32;
+    fn esp_rom_spiflash_write_encrypted(dest_addr: u32, src: *const u32, len: i32) -> i32;
     fn esp_rom_spiflash_erase_sector(sector_num: u32) -> i32;
 }
 
@@ -1051,8 +1355,20 @@ fn rom_spi1_read(
             let policy = restore_policy_after_error(FlashError::ReadFailed);
             return (Err(FlashError::ReadFailed), policy);
         }
-        buf[..chunk_len].copy_from_slice(&bounce.bytes[misalign..misalign + chunk_len]);
-        buf = &mut buf[chunk_len..];
+        let Some((head, tail)) = buf.split_at_mut_checked(chunk_len) else {
+            return (
+                Err(FlashError::OutOfBounds),
+                FlashCacheRestorePolicy::Restore,
+            );
+        };
+        let Some(src) = bounce.bytes.get(misalign..misalign + chunk_len) else {
+            return (
+                Err(FlashError::OutOfBounds),
+                FlashCacheRestorePolicy::Restore,
+            );
+        };
+        head.copy_from_slice(src);
+        buf = tail;
         if !buf.is_empty() {
             let Some(next_offset) = offset.checked_add(chunk_len as u32) else {
                 return (
@@ -1088,7 +1404,19 @@ fn rom_spi1_write(
                 FlashCacheRestorePolicy::Restore,
             );
         };
-        bounce.bytes[..chunk_len].copy_from_slice(&data[..chunk_len]);
+        let Some((head, tail)) = data.split_at_checked(chunk_len) else {
+            return (
+                Err(FlashError::OutOfBounds),
+                FlashCacheRestorePolicy::Restore,
+            );
+        };
+        let Some(dst) = bounce.bytes.get_mut(..chunk_len) else {
+            return (
+                Err(FlashError::OutOfBounds),
+                FlashCacheRestorePolicy::Restore,
+            );
+        };
+        dst.copy_from_slice(head);
         if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
             return (
                 Err(FlashError::WriteFailed),
@@ -1112,7 +1440,89 @@ fn rom_spi1_write(
                 FlashCacheRestorePolicy::KeepDisabled,
             );
         }
-        data = &data[chunk_len..];
+        data = tail;
+        if !data.is_empty() {
+            let Some(next_offset) = offset.checked_add(chunk_len as u32) else {
+                return (
+                    Err(FlashError::OutOfBounds),
+                    FlashCacheRestorePolicy::Restore,
+                );
+            };
+            offset = next_offset;
+        }
+    }
+    (Ok(()), FlashCacheRestorePolicy::Restore)
+}
+
+/// Unguarded Mask ROM SPI1 encrypted flash write; caller must suspend cache.
+#[cfg(target_arch = "xtensa")]
+fn rom_spi1_write_encrypted(
+    mut offset: u32,
+    mut data: &[u8],
+    min_offset: u32,
+) -> (Result<(), FlashError>, FlashCacheRestorePolicy) {
+    let chip_size = rom_flash_chip_size();
+    if let Err(err) = validate_rom_encrypted_write_bounds(offset, data.len(), chip_size, min_offset)
+    {
+        return (Err(err), FlashCacheRestorePolicy::Restore);
+    }
+    if data.is_empty() {
+        return (Ok(()), FlashCacheRestorePolicy::Restore);
+    }
+    let mut bounce = AlignedBounce64::new();
+    while !data.is_empty() {
+        let chunk_len = if data.len() >= 32 {
+            32
+        } else {
+            FLASH_ENCRYPT_BLOCK_SIZE
+        };
+        let Ok(chunk_len_i32) = i32::try_from(chunk_len) else {
+            return (
+                Err(FlashError::OutOfBounds),
+                FlashCacheRestorePolicy::Restore,
+            );
+        };
+        let Some((head, tail)) = data.split_at_checked(chunk_len) else {
+            return (
+                Err(FlashError::OutOfBounds),
+                FlashCacheRestorePolicy::Restore,
+            );
+        };
+        let Some(dst) = bounce.bytes.get_mut(..chunk_len) else {
+            return (
+                Err(FlashError::OutOfBounds),
+                FlashCacheRestorePolicy::Restore,
+            );
+        };
+        dst.copy_from_slice(head);
+        if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
+            return (
+                Err(FlashError::WriteFailed),
+                FlashCacheRestorePolicy::KeepDisabled,
+            );
+        }
+        // JUSTIFICATION: Mask ROM encrypted SPI flash write requires 4-byte
+        // aligned source buffer and 16-byte aligned destination and length.
+        // SAFETY: `bounce.bytes` is 4-byte aligned, `offset` and `chunk_len`
+        // are 16-byte aligned, and span was validated against `chip_size`.
+        let res = unsafe {
+            esp_rom_spiflash_write_encrypted(
+                offset,
+                bounce.bytes.as_ptr() as *const u32,
+                chunk_len_i32,
+            )
+        };
+        if res != 0 {
+            let policy = restore_policy_after_error(FlashError::WriteFailed);
+            return (Err(FlashError::WriteFailed), policy);
+        }
+        if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
+            return (
+                Err(FlashError::WriteFailed),
+                FlashCacheRestorePolicy::KeepDisabled,
+            );
+        }
+        data = tail;
         if !data.is_empty() {
             let Some(next_offset) = offset.checked_add(chunk_len as u32) else {
                 return (
@@ -1128,9 +1538,12 @@ fn rom_spi1_write(
 
 /// Unguarded Mask ROM SPI1 sector erase; caller must suspend the flash cache.
 #[cfg(target_arch = "xtensa")]
-fn rom_spi1_erase_sector(sector: u32) -> (Result<(), FlashError>, FlashCacheRestorePolicy) {
+fn rom_spi1_erase_sector_with_floor(
+    sector: u32,
+    min_sector: u32,
+) -> (Result<(), FlashError>, FlashCacheRestorePolicy) {
     let chip_size = rom_flash_chip_size();
-    if let Err(err) = validate_rom_erase_sector(sector, chip_size) {
+    if let Err(err) = validate_rom_erase_sector_with_floor(sector, chip_size, min_sector) {
         return (Err(err), FlashCacheRestorePolicy::Restore);
     }
     if wait_flash_wip_clear(FlashError::EraseFailed).is_err() {
@@ -1177,11 +1590,122 @@ impl FlashIo for RomFlash {
         with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_write(offset, data))
     }
 
+    fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::WriteFailed);
+        };
+        with_flash_cache_suspended_checked(&mut cache_ops, |_| {
+            rom_spi1_write_encrypted(offset, data, MIN_WRITABLE_FLASH_OFFSET)
+        })
+    }
+
+    fn write_encrypted_boot_region(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::WriteFailed);
+        };
+        with_flash_cache_suspended_checked(&mut cache_ops, |_| {
+            rom_spi1_write_encrypted(offset, data, BOOTLOADER_FLASH_OFFSET)
+        })
+    }
+
     fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::EraseFailed);
         };
-        with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_erase_sector(sector))
+        with_flash_cache_suspended_checked(&mut cache_ops, |_| {
+            rom_spi1_erase_sector_with_floor(sector, MIN_WRITABLE_FLASH_SECTOR)
+        })
+    }
+
+    fn erase_sector_for_encryption(&mut self, sector: u32) -> Result<(), FlashError> {
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::EraseFailed);
+        };
+        with_flash_cache_suspended_checked(&mut cache_ops, |_| {
+            rom_spi1_erase_sector_with_floor(sector, BOOTLOADER_FIRST_SECTOR)
+        })
+    }
+}
+
+/// Xtensa hardware eFuse controller for ESP32 BLK0 flash-encryption fuses.
+#[cfg(target_arch = "xtensa")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct RomEfuse;
+
+#[cfg(target_arch = "xtensa")]
+impl RomEfuse {
+    /// Creates a new [`RomEfuse`] controller handle.
+    #[must_use]
+    pub const fn new() -> Self {
+        Self
+    }
+
+    fn burn_blk0_word(word_idx: usize, value: u32) -> Result<(), FlashError> {
+        // JUSTIFICATION: Programming ESP32 eFuse BLK0 requires writing
+        // WDATA0..=6, EFUSE_CONF_REG, and EFUSE_CMD_REG via volatile MMIO.
+        // SAFETY: Addresses are fixed ESP32 eFuse controller registers and
+        // bootloader runs single-core with interrupts disabled.
+        unsafe {
+            let mut idx = 0usize;
+            while idx < 7 {
+                let wdata_addr = EFUSE_BLK0_WDATA0_REG + (idx as u32) * 4;
+                let word_val = if idx == word_idx { value } else { 0 };
+                (wdata_addr as *mut u32).write_volatile(word_val);
+                idx += 1;
+            }
+            (EFUSE_CONF_REG as *mut u32).write_volatile(EFUSE_WRITE_OP_CODE);
+            (EFUSE_CMD_REG as *mut u32).write_volatile(EFUSE_PGM_CMD_BIT);
+            let mut spins = 0u32;
+            while ((EFUSE_CMD_REG as *const u32).read_volatile() & EFUSE_PGM_CMD_BIT) != 0 {
+                spins += 1;
+                if spins > 1_000_000 {
+                    return Err(FlashError::WriteFailed);
+                }
+            }
+            (EFUSE_CONF_REG as *mut u32).write_volatile(EFUSE_READ_OP_CODE);
+            (EFUSE_CMD_REG as *mut u32).write_volatile(EFUSE_READ_CMD_BIT);
+            let mut rspins = 0u32;
+            while ((EFUSE_CMD_REG as *const u32).read_volatile() & EFUSE_READ_CMD_BIT) != 0 {
+                rspins += 1;
+                if rspins > 1_000_000 {
+                    return Err(FlashError::ReadFailed);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+impl EfuseControl for RomEfuse {
+    fn read_flash_crypt_cnt(&mut self) -> u8 {
+        // JUSTIFICATION: Reading eFuse BLK0_RDATA0 register via volatile MMIO.
+        // SAFETY: `EFUSE_BLK0_RDATA0_REG` is a fixed read-only ESP32 register.
+        let rdata0 = unsafe { (EFUSE_BLK0_RDATA0_REG as *const u32).read_volatile() };
+        ((rdata0 & EFUSE_RD_FLASH_CRYPT_CNT_MASK) >> EFUSE_RD_FLASH_CRYPT_CNT_SHIFT) as u8
+    }
+
+    fn read_flash_crypt_config(&mut self) -> u8 {
+        // JUSTIFICATION: Reading eFuse BLK0_RDATA5 register via volatile MMIO.
+        // SAFETY: `EFUSE_BLK0_RDATA5_REG` is a fixed read-only ESP32 register.
+        let rdata5 = unsafe { (EFUSE_BLK0_RDATA5_REG as *const u32).read_volatile() };
+        ((rdata5 & EFUSE_RD_FLASH_CRYPT_CONFIG_MASK) >> EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT) as u8
+    }
+
+    fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError> {
+        let masked = u32::from(config & EFUSE_FLASH_CRYPT_CONFIG_MAX);
+        if masked == 0 {
+            return Ok(());
+        }
+        Self::burn_blk0_word(5, masked << EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT)
+    }
+
+    fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError> {
+        let masked = u32::from(bit_mask & EFUSE_FLASH_CRYPT_CNT_MAX);
+        if masked == 0 {
+            return Ok(());
+        }
+        Self::burn_blk0_word(0, masked << EFUSE_RD_FLASH_CRYPT_CNT_SHIFT)
     }
 }
 
@@ -1328,7 +1852,8 @@ impl CacheControl for RomCache {
         // JUSTIFICATION: ESP32 Mask ROM UART flush drains TX FIFO before
         // boot transitions.
         // SAFETY: Calling `STATUS uart_tx_flush(uint8_t)` with valid UART ID 0.
-        // A non-zero ROM UART flush status does not alter the boot transition path.
+        // A non-zero ROM UART flush status does not alter the boot transition
+        // path.
         let _ = unsafe { uart_tx_flush(0) };
     }
 
@@ -1383,7 +1908,8 @@ mod tests {
             .expect("read");
         assert_eq!(read_bytes[0], 0xC3);
 
-        // Writing 0b1010_1010 (0xAA) should AND with 0b1100_0011 -> 0b1000_0010 (0x82).
+        // Writing 0b1010_1010 (0xAA) should AND with 0b1100_0011 -> 0b1000_0010
+        // (0x82).
         flash
             .write(MIN_WRITABLE_FLASH_OFFSET, &[0xAA, 0xFF, 0xFF, 0xFF])
             .expect("second aligned write");
@@ -1483,7 +2009,8 @@ mod tests {
     fn test_rom_flash_bounds_validators() {
         const CHIP_4M: u32 = 4 * 1024 * 1024;
 
-        // Read validation: partition table at 0x8000 allowed, overflow/OOB rejected.
+        // Read validation: partition table at 0x8000 allowed, overflow/OOB
+        // rejected.
         assert_eq!(validate_rom_read_bounds(0x8000, 32, CHIP_4M), Ok(()));
         assert_eq!(validate_rom_read_bounds(CHIP_4M - 4, 4, CHIP_4M), Ok(()));
         assert_eq!(
@@ -1837,7 +2364,8 @@ mod tests {
             Err(FlashError::OutOfBounds)
         );
 
-        // Physical flash capacity and 16 MiB hardware 8-bit page ceiling enforced.
+        // Physical flash capacity and 16 MiB hardware 8-bit page ceiling
+        // enforced.
         assert_eq!(
             validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 1, 0),
             Err(FlashError::OutOfBounds)
@@ -1965,7 +2493,8 @@ mod tests {
         assert_eq!(idle_polls, SPI_IDLE_MAX_POLLS);
         assert!(wdt_feeds > 0);
 
-        // 2. Floating MISO bus (RDSR == 0xFF) aborts early at FLASH_WIP_FLOATING_BUS_LIMIT.
+        // 2. Floating MISO bus (RDSR == 0xFF) aborts early at
+        // FLASH_WIP_FLOATING_BUS_LIMIT.
         let mut rdsr_polls = 0u32;
         let res_float = poll_flash_idle_and_wip(
             FlashError::EraseFailed,
@@ -1980,7 +2509,8 @@ mod tests {
         assert_eq!(res_float, Err(FlashError::EraseFailed));
         assert_eq!(rdsr_polls, FLASH_WIP_FLOATING_BUS_LIMIT);
 
-        // 3. Transient 0xFF followed by busy (0x01) resets floating counter and succeeds while feeding WDT.
+        // 3. Transient 0xFF followed by busy (0x01) resets floating counter and
+        // succeeds while feeding WDT.
         let mut step = 0u32;
         let mut feeds = 0u32;
         let res_ok = poll_flash_idle_and_wip(
@@ -2002,7 +2532,8 @@ mod tests {
         assert_eq!(res_ok, Ok(()));
         assert_eq!(feeds, 1);
 
-        // 4. Genuine WIP timeout (status 0x01) caps at FLASH_WIP_MAX_POLLS and feeds WDT periodically.
+        // 4. Genuine WIP timeout (status 0x01) caps at FLASH_WIP_MAX_POLLS and
+        // feeds WDT periodically.
         let mut busy_polls = 0u32;
         let mut busy_feeds = 0u32;
         let res_timeout = poll_flash_idle_and_wip(

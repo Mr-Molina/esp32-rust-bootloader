@@ -20,6 +20,7 @@ expect_used = "deny"
 panic = "deny"
 unreachable = "deny"
 undocumented_unsafe_blocks = "deny"
+indexing_slicing = "deny"
 
 [profile.release]
 opt-level = "s"

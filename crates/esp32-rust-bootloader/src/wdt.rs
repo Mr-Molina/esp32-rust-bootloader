@@ -16,16 +16,19 @@ pub const DPORT_APPCPU_RESETTING: u32 = 1 << 0;
 /// `DPORT_APPCPU_CLKGATE_EN` bit (bit 0) in `DPORT_APPCPU_CTRL_B_REG`.
 pub const DPORT_APPCPU_CLKGATE_EN: u32 = 1 << 0;
 
-/// RTC CNTL options0 register for software reset and CPU stall C0 (`soc/rtc_cntl_reg.h`).
+/// RTC CNTL options0 register for software reset and CPU stall C0
+/// (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_OPTIONS0_REG: u32 = 0x3FF4_8000;
 
 /// RTC CNTL software CPU stall register C1 (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_SW_CPU_STALL_REG: u32 = 0x3FF4_80AC;
 
-/// `RTC_CNTL_SW_STALL_APPCPU_C0` field mask (bits `[1:0]`) in `RTC_CNTL_OPTIONS0_REG`.
+/// `RTC_CNTL_SW_STALL_APPCPU_C0` field mask (bits `[1:0]`) in
+/// `RTC_CNTL_OPTIONS0_REG`.
 pub const RTC_CNTL_SW_STALL_APPCPU_C0_MASK: u32 = 0x3;
 
-/// `RTC_CNTL_SW_STALL_APPCPU_C1` field mask (bits `[25:20]`) in `RTC_CNTL_SW_CPU_STALL_REG`.
+/// `RTC_CNTL_SW_STALL_APPCPU_C1` field mask (bits `[25:20]`) in
+/// `RTC_CNTL_SW_CPU_STALL_REG`.
 pub const RTC_CNTL_SW_STALL_APPCPU_C1_MASK: u32 = 0x3F << 20;
 
 /// RTC CNTL digital power control register (`soc/rtc_cntl_reg.h`).
@@ -77,6 +80,26 @@ pub const RTC_CNTL_STORE6_REG: u32 = 0x3FF4_80B8;
 /// (CRC of RTC fast memory checked by the ROM on deep-sleep wake). Must not be
 /// written by the bootloader.
 pub const RTC_CNTL_STORE7_REG: u32 = 0x3FF4_80BC;
+
+/// RTC CNTL reset state register (`soc/rtc_cntl_reg.h`).
+pub const RTC_CNTL_RESET_STATE_REG: u32 = 0x3FF4_8034;
+
+/// Bitmask for PRO CPU reset cause in `RTC_CNTL_RESET_STATE_REG` (`[5:0]`).
+pub const RTC_CNTL_RESET_CAUSE_PROCPU_MASK: u32 = 0x3F;
+
+/// ROM/ESP-IDF alias for deep-sleep wake stub entry (`RTC_CNTL_STORE6_REG`).
+pub const RTC_ENTRY_ADDR_REG: u32 = RTC_CNTL_STORE6_REG;
+
+/// ROM/ESP-IDF alias for RTC fast memory CRC (`RTC_CNTL_STORE7_REG`).
+pub const RTC_MEMORY_CRC_REG: u32 = RTC_CNTL_STORE7_REG;
+
+/// Returns `true` when `RTC_CNTL_RESET_STATE_REG` reports `DEEPSLEEP_RESET`
+/// (`5`) for PRO CPU.
+#[inline]
+#[must_use]
+pub const fn is_procpu_deepsleep_reset(reset_state: u32) -> bool {
+    (reset_state & RTC_CNTL_RESET_CAUSE_PROCPU_MASK) == crate::mmu_jump::ROM_DEEPSLEEP_RESET
+}
 
 /// Register receiving boot stage breadcrumbs from [`record_boot_stage`].
 ///
@@ -212,7 +235,8 @@ pub enum WdtReg {
     DportAppCpuCtrlB = DPORT_APPCPU_CTRL_B_REG,
     /// RTC CNTL options0 register (`0x3FF4_8000`).
     RtcCntlOptions0 = RTC_CNTL_OPTIONS0_REG,
-    /// RTC CNTL store0 retention register (`0x3FF4_804C`, [`BOOT_BREADCRUMB_REG`]).
+    /// RTC CNTL store0 retention register (`0x3FF4_804C`,
+    /// [`BOOT_BREADCRUMB_REG`]).
     RtcCntlStore0 = RTC_CNTL_STORE0_REG,
     /// RTC CNTL digital power control register (`0x3FF4_8084`).
     RtcCntlDigPwc = RTC_CNTL_DIG_PWC_REG,
@@ -322,7 +346,8 @@ pub fn hold_app_cpu_in_reset<M: WdtMmio>(mmio: &mut M) {
 /// brownout detector.
 ///
 /// Called in early boot before the 240 MHz BBPLL ramp and 40 MHz SPI flash
-/// attach so peak early-boot current surges are protected against voltage droop.
+/// attach so peak early-boot current surges are protected against voltage
+/// droop.
 pub fn configure_brownout_and_isolation<M: WdtMmio>(mmio: &mut M) {
     let iso = mmio.read_u32(WdtReg::RtcCntlDigIso);
     mmio.write_u32(WdtReg::RtcCntlDigIso, (iso & !(1 << 29)) | (1 << 28));
@@ -466,7 +491,8 @@ impl XtensaWdtMmio {
 impl WdtMmio for XtensaWdtMmio {
     #[inline]
     fn read_u32(&self, reg: WdtReg) -> u32 {
-        // JUSTIFICATION: Reading hardware MMIO registers on physical Xtensa SoC.
+        // JUSTIFICATION: Reading hardware MMIO registers on physical Xtensa
+        // SoC.
         // SAFETY: `WdtReg` is a closed enum whose variants are verified at
         // compile time to be non-null, 4-byte-aligned ESP32 MMIO registers.
         unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
@@ -474,7 +500,8 @@ impl WdtMmio for XtensaWdtMmio {
 
     #[inline]
     fn write_u32(&mut self, reg: WdtReg, val: u32) {
-        // JUSTIFICATION: Writing hardware MMIO registers on physical Xtensa SoC.
+        // JUSTIFICATION: Writing hardware MMIO registers on physical Xtensa
+        // SoC.
         // SAFETY: `WdtReg` is a closed enum whose variants are verified at
         // compile time to be non-null, 4-byte-aligned ESP32 MMIO registers.
         unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
@@ -604,7 +631,8 @@ mod tests {
         assert_eq!(mock.log[12], (WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED));
         assert_eq!(mock.log[13], (WdtReg::RtcCntlWdtWprotect, 0));
 
-        // Verify Wi-Fi isolation and power down preserve unrelated register bits.
+        // Verify Wi-Fi isolation and power down preserve unrelated register
+        // bits.
         assert_eq!(
             mock.log[14],
             (WdtReg::RtcCntlDigIso, ISO_UNRELATED_BITS | (1 << 28))
@@ -705,7 +733,8 @@ mod tests {
             )
         );
 
-        // Verify the diverging hardware reset helper has the expected `!` signature.
+        // Verify the diverging hardware reset helper has the expected `!`
+        // signature.
         let _diverging_reset: fn(&mut MockWdtMmio) -> ! = sw_reset_and_halt::<MockWdtMmio>;
     }
 
@@ -736,7 +765,8 @@ mod tests {
         // Positive timeouts with a zero-frequency clock cannot yield a delay.
         assert_eq!(rtc_wdt_timeout_ticks(1, 0), None);
         assert_eq!(rtc_wdt_timeout_ticks(9_000, 0), None);
-        // Results that do not fit the 32-bit stage-0 hold register are rejected.
+        // Results that do not fit the 32-bit stage-0 hold register are
+        // rejected.
         assert_eq!(rtc_wdt_timeout_ticks(u32::MAX, 1_000), Some(u32::MAX));
         assert_eq!(rtc_wdt_timeout_ticks(u32::MAX, 1_001), None);
         assert_eq!(rtc_wdt_timeout_ticks(u32::MAX, u32::MAX), None);
@@ -767,7 +797,8 @@ mod tests {
         assert_eq!((cfg >> 14) & 0x7, RTC_WDT_RESET_LENGTH_3_2US);
         // System reset length (bits 11..=13) = 3.2 us.
         assert_eq!((cfg >> 11) & 0x7, RTC_WDT_RESET_LENGTH_3_2US);
-        // Flash-boot mode (bit 10) off; PRO/APP CPU reset enable (bits 9, 8) on.
+        // Flash-boot mode (bit 10) off; PRO/APP CPU reset enable (bits 9, 8)
+        // on.
         assert_eq!((cfg >> 10) & 0x1, 0);
         assert_eq!((cfg >> 9) & 0x1, 1);
         assert_eq!((cfg >> 8) & 0x1, 1);

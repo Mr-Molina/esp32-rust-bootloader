@@ -26,6 +26,18 @@ pub const GPIO_FUNC16_OUT_SEL_CFG_REG: u32 = 0x3FF4_4570;
 /// GPIO output enable set register for GPIOs 0..31 (`soc/gpio_reg.h`).
 pub const GPIO_ENABLE_W1TS_REG: u32 = 0x3FF4_4024;
 
+/// GPIO output enable clear register for GPIOs 0..31 (`soc/gpio_reg.h`).
+pub const GPIO_ENABLE_W1TC_REG: u32 = 0x3FF4_4028;
+
+/// GPIO output enable clear register for GPIOs 32..39 (`soc/gpio_reg.h`).
+pub const GPIO_ENABLE1_W1TC_REG: u32 = 0x3FF4_4034;
+
+/// GPIO input level register for GPIOs 0..31 (`soc/gpio_reg.h`).
+pub const GPIO_IN_REG: u32 = 0x3FF4_403C;
+
+/// GPIO input level register for GPIOs 32..39 (`soc/gpio_reg.h`).
+pub const GPIO_IN1_REG: u32 = 0x3FF4_4040;
+
 /// GPIO 16 simple output signal selection constant (bypass GPIO matrix).
 pub const GPIO16_SIMPLE_OUT_SIG: u32 = 0x0000_0100;
 
@@ -47,7 +59,8 @@ const fn verified_apb_mmio_addr(addr: u32) -> u32 {
 /// (PSRAM CS#) initialization.
 ///
 /// Write-only registers (`GPIO_OUT_W1TS_REG`, `GPIO_ENABLE_W1TS_REG`) are
-/// intentionally excluded so they cannot be read through [`GpioMmio::read_u32`].
+/// intentionally excluded so they cannot be read through
+/// [`GpioMmio::read_u32`].
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gpio16ReadReg {
@@ -95,7 +108,8 @@ pub enum Gpio16WriteReg {
     IoMuxGpio16 = verified_apb_mmio_addr(IO_MUX_GPIO16_REG),
     /// RTC IO digital pad hold register (`0x3FF4_8474`).
     RtcIoDigPadHold = verified_apb_mmio_addr(RTC_IO_DIG_PAD_HOLD_REG),
-    /// GPIO function output select configuration register for GPIO 16 (`0x3FF4_4570`).
+    /// GPIO function output select configuration register for GPIO 16
+    /// (`0x3FF4_4570`).
     GpioFunc16OutSelCfg = verified_apb_mmio_addr(GPIO_FUNC16_OUT_SEL_CFG_REG),
 }
 
@@ -131,27 +145,35 @@ impl Gpio16WriteReg {
 const _: () = {
     let _ = verified_apb_mmio_addr(GPIO_OUT_W1TS_REG);
     let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TS_REG);
+    let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TC_REG);
+    let _ = verified_apb_mmio_addr(GPIO_ENABLE1_W1TC_REG);
+    let _ = verified_apb_mmio_addr(GPIO_IN_REG);
+    let _ = verified_apb_mmio_addr(GPIO_IN1_REG);
 
     let mut i = 0;
-    while i < Gpio16ReadReg::ALL.len() {
-        let reg = Gpio16ReadReg::ALL[i];
+    let mut read_rest: &[Gpio16ReadReg] = &Gpio16ReadReg::ALL;
+    while let [reg, tail @ ..] = read_rest {
         assert!(reg.all_index() == i);
         let addr = verified_apb_mmio_addr(reg.addr());
-        assert!(addr == reg as u32);
+        assert!(addr == *reg as u32);
         assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
+        read_rest = tail;
         i += 1;
     }
+    assert!(i == Gpio16ReadReg::ALL.len());
 
     let mut j = 0;
-    while j < Gpio16WriteReg::ALL.len() {
-        let reg = Gpio16WriteReg::ALL[j];
+    let mut write_rest: &[Gpio16WriteReg] = &Gpio16WriteReg::ALL;
+    while let [reg, tail @ ..] = write_rest {
         assert!(reg.all_index() == j);
         let addr = verified_apb_mmio_addr(reg.addr());
-        assert!(addr == reg as u32);
+        assert!(addr == *reg as u32);
         assert!(addr != crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG);
         assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
+        write_rest = tail;
         j += 1;
     }
+    assert!(j == Gpio16WriteReg::ALL.len());
 };
 
 /// Abstract MMIO read/write access for verified GPIO 16 registers.
@@ -170,6 +192,36 @@ pub trait GpioMmio {
     /// Enables the GPIO 16 output driver by writing [`GPIO16_BIT`] (`1 << 16`)
     /// to `GPIO_ENABLE_W1TS_REG` without touching any other GPIO bit.
     fn set_gpio16_output_enable(&mut self);
+
+    /// Samples the digital input logic level (`true` = high, `false` = low)
+    /// of strap GPIO `pin` (`0..=39`).
+    ///
+    /// Returns `None` if `pin` is invalid, reserved for SPI flash or PSRAM
+    /// CS#, or not supported by the active mock/hardware target.
+    fn read_gpio_level(&mut self, pin: u8) -> Option<bool> {
+        let _ = pin;
+        None
+    }
+}
+
+/// Returns `true` if `pin` is a safe ESP32 user GPIO for boot strap sampling
+/// on the given chip package version (`pkg_ver`).
+///
+/// Rejects out-of-range pins (`>= 40`), SPI flash pins (`6..=11`), unbonded
+/// ESP32 pin numbers (`20`, `24`, `28..=31`), and GPIO 16 when it serves as
+/// PSRAM CS# (`gpio16_is_psram_cs(pkg_ver)`).
+#[must_use]
+pub const fn is_valid_strap_gpio(pin: u8, pkg_ver: u32) -> bool {
+    if pin > 39 {
+        return false;
+    }
+    if matches!(pin, 6..=11 | 20 | 24 | 28..=31) {
+        return false;
+    }
+    if pin == 16 && gpio16_is_psram_cs(pkg_ver) {
+        return false;
+    }
+    true
 }
 
 /// GPIO 16 digital pad hold bit in `RTC_IO_DIG_PAD_HOLD_REG`.
@@ -272,7 +324,8 @@ impl XtensaGpioMmio {
     /// gate GPIO 16 pin mutations on [`gpio16_is_psram_cs`] (for example via
     /// [`init_gpio16_xtensa`] / [`init_gpio16_psram_cs`]) so embedded-flash
     /// packages are never disturbed.
-    // JUSTIFICATION: Bare-metal GPIO 16 MMIO singleton cannot be verified by the
+    // JUSTIFICATION: Bare-metal GPIO 16 MMIO singleton cannot be verified by
+    // the
     // compiler to run single-core with eFuse package gating.
     #[must_use]
     pub unsafe fn take() -> Option<Self> {
@@ -331,6 +384,39 @@ impl GpioMmio for XtensaGpioMmio {
         // 4-byte-aligned APB MMIO; writing only `GPIO16_BIT` (`1 << 16`) cannot
         // affect any other GPIO pin.
         unsafe { core::ptr::write_volatile(GPIO_ENABLE_W1TS_REG as *mut u32, GPIO16_BIT) }
+    }
+
+    fn read_gpio_level(&mut self, pin: u8) -> Option<bool> {
+        let rdata3 = self.read_u32(Gpio16ReadReg::EfuseBlk0Rdata3);
+        let pkg_ver = crate::clock_spi_psram::decode_efuse_pkg_ver(rdata3);
+        if !is_valid_strap_gpio(pin, pkg_ver) {
+            return None;
+        }
+        if pin < 32 {
+            let bit = 1u32 << pin;
+            // JUSTIFICATION: Clear output enable for the strap pin and sample
+            // its input register bit on physical Xtensa hardware.
+            // SAFETY: `GPIO_ENABLE_W1TC_REG` and `GPIO_IN_REG` are
+            // compile-time-verified 4-byte-aligned APB MMIO registers, and
+            // `is_valid_strap_gpio` excludes SPI flash and PSRAM CS# pins.
+            unsafe {
+                core::ptr::write_volatile(GPIO_ENABLE_W1TC_REG as *mut u32, bit);
+                let val = core::ptr::read_volatile(GPIO_IN_REG as *const u32);
+                Some((val & bit) != 0)
+            }
+        } else {
+            let bit = 1u32 << (pin - 32);
+            // JUSTIFICATION: Clear output enable for the strap pin in bank 1
+            // and sample its input register bit on physical Xtensa hardware.
+            // SAFETY: `GPIO_ENABLE1_W1TC_REG` and `GPIO_IN1_REG` are
+            // compile-time-verified 4-byte-aligned APB MMIO registers, and
+            // `pin` is in `32..=39`.
+            unsafe {
+                core::ptr::write_volatile(GPIO_ENABLE1_W1TC_REG as *mut u32, bit);
+                let val = core::ptr::read_volatile(GPIO_IN1_REG as *const u32);
+                Some((val & bit) != 0)
+            }
+        }
     }
 }
 
@@ -423,7 +509,8 @@ mod tests {
         assert_eq!(mock.log[2], (IO_MUX_GPIO16_REG, 0x0000_2B00));
         assert_eq!(mock.log[3], (GPIO_ENABLE_W1TS_REG, 1 << 16));
         assert_eq!(mock.log[4], (RTC_IO_DIG_PAD_HOLD_REG, !(1 << 9)));
-        // GPIO16 is not an RTC pad: RTC_CNTL_HOLD_FORCE (0x3FF4_80C8) must never be written.
+        // GPIO16 is not an RTC pad: RTC_CNTL_HOLD_FORCE (0x3FF4_80C8) must
+        // never be written.
         assert!(!mock.log[..mock.log_len]
             .iter()
             .any(|&(addr, _)| addr == 0x3FF4_80C8));
@@ -500,7 +587,8 @@ mod tests {
             }
         }
 
-        // Case 1: Deep-sleep wake where GPIO16 is latched high by RTC digital hold
+        // Case 1: Deep-sleep wake where GPIO16 is latched high by RTC digital
+        // hold
         // while digital GPIO registers start cleared.
         let mut deep_sleep_wake = PadStateMock {
             efuse_rdata3: rdata3_for_pkg(0),
@@ -632,5 +720,24 @@ mod tests {
         assert!(!prod_src.contains("pub fn release_psram_cs_hold"));
         assert!(!prod_src.contains("RtcCntlHoldForce"));
         assert!(prod_src.contains("pub fn init_gpio16_xtensa(mmio: &mut XtensaGpioMmio)"));
+    }
+
+    #[test]
+    fn test_is_valid_strap_gpio_rejects_flash_unbonded_and_psram_cs_pins() {
+        // Common strap GPIOs are valid on both standard and embedded-flash packages.
+        for pin in [0u8, 2, 4, 5, 12, 13, 14, 15, 25, 32, 34, 39] {
+            assert!(is_valid_strap_gpio(pin, 0));
+            assert!(is_valid_strap_gpio(pin, 5));
+        }
+        // SPI flash pins 6..=11, unbonded 20/24/28..=31, and >= 40 are rejected.
+        for pin in [6u8, 7, 8, 9, 10, 11, 20, 24, 28, 29, 30, 31, 40, 255] {
+            assert!(!is_valid_strap_gpio(pin, 0));
+            assert!(!is_valid_strap_gpio(pin, 5));
+        }
+        // GPIO 16 is rejected on PSRAM CS# packages (0, 1, 7), allowed on others.
+        assert!(!is_valid_strap_gpio(16, 0));
+        assert!(!is_valid_strap_gpio(16, 1));
+        assert!(!is_valid_strap_gpio(16, 7));
+        assert!(is_valid_strap_gpio(16, 5));
     }
 }

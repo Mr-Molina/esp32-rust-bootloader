@@ -15,6 +15,7 @@ use core::sync::atomic::Ordering;
 use crate::image_verify::is_valid_app_ram_span;
 use crate::image_verify::is_valid_executable_addr;
 use crate::image_verify::is_valid_rtc_span;
+use crate::image_verify::is_valid_rtc_wake_stub_addr;
 use crate::image_verify::LoadableDigest;
 use crate::image_verify::SegmentKind;
 use crate::image_verify::VerifiedImage;
@@ -51,13 +52,16 @@ pub const DPORT_PRO_FLASH_MMU_TABLE: u32 = 0x3FF1_0000;
 /// Base address of APP CPU Flash MMU page table.
 pub const DPORT_APP_FLASH_MMU_TABLE: u32 = 0x3FF1_2000;
 
-/// `DPORT_{PRO,APP}_CACHE_MASK_IRAM0` (bit 0): cache window `0x4000_0000..0x4040_0000`.
+/// `DPORT_{PRO,APP}_CACHE_MASK_IRAM0` (bit 0): cache window
+/// `0x4000_0000..0x4040_0000`.
 pub const DPORT_CACHE_MASK_IRAM0: u32 = 1 << 0;
 
-/// `DPORT_{PRO,APP}_CACHE_MASK_IRAM1` (bit 1): cache window `0x4040_0000..0x4080_0000`.
+/// `DPORT_{PRO,APP}_CACHE_MASK_IRAM1` (bit 1): cache window
+/// `0x4040_0000..0x4080_0000`.
 pub const DPORT_CACHE_MASK_IRAM1: u32 = 1 << 1;
 
-/// `DPORT_{PRO,APP}_CACHE_MASK_IROM0` (bit 2): cache window `0x4080_0000..0x40C0_0000`.
+/// `DPORT_{PRO,APP}_CACHE_MASK_IROM0` (bit 2): cache window
+/// `0x4080_0000..0x40C0_0000`.
 pub const DPORT_CACHE_MASK_IROM0: u32 = 1 << 2;
 
 /// `DPORT_{PRO,APP}_CACHE_MASK_DRAM1` (bit 3): external RAM window
@@ -90,6 +94,109 @@ pub const ROM_DEEPSLEEP_RESET: u32 = 5;
 #[must_use]
 pub const fn is_deep_sleep_wake_reset(reason: u32) -> bool {
     reason == ROM_DEEPSLEEP_RESET
+}
+
+/// Length argument (`0x7FF` = `0x2000` bytes) for ROM `calc_rtc_memory_crc`.
+pub const RTC_FAST_MEM_CRC_LEN: u32 = 0x7FF;
+
+/// Outcome of evaluating an RTC deep-sleep wake stub before flash boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeStubDecision {
+    /// Reset cause is not `DEEPSLEEP_RESET`; proceed with normal flash boot.
+    NotDeepSleep,
+    /// Validated deep-sleep wake stub entry address in RTC FAST/SLOW memory.
+    ValidStub {
+        /// Validated 4-byte-aligned wake stub entry address.
+        entry_addr: u32,
+    },
+    /// Deep-sleep reset had an out-of-bounds, unaligned, or zero entry address.
+    InvalidBounds {
+        /// Rejected entry address read from `RTC_ENTRY_ADDR_REG`.
+        entry_addr: u32,
+    },
+    /// Deep-sleep wake stub entry was in bounds, but the RTC fast CRC failed.
+    CrcMismatch {
+        /// CRC value stored in `RTC_MEMORY_CRC_REG`.
+        stored_crc: u32,
+        /// Freshly computed CRC of RTC fast memory.
+        computed_crc: u32,
+    },
+}
+
+/// Hardware/mock source for deep-sleep reset cause, wake stub entry, and CRC.
+pub trait WakeStubSource {
+    /// Reads `RTC_CNTL_RESET_STATE_REG` (`0x3FF4_8034`).
+    fn read_reset_state(&self) -> u32;
+    /// Reads `RTC_ENTRY_ADDR_REG` (`RTC_CNTL_STORE6_REG`, `0x3FF4_80B8`).
+    fn read_entry_addr(&self) -> u32;
+    /// Reads `RTC_MEMORY_CRC_REG` (`RTC_CNTL_STORE7_REG`, `0x3FF4_80BC`).
+    fn read_memory_crc(&self) -> u32;
+    /// Computes the CRC32 of RTC fast memory (`0x3FF8_0000..0x3FF8_2000`).
+    fn calc_rtc_fast_crc(&self) -> u32;
+}
+
+/// Evaluates whether the bootloader should jump to an RTC deep-sleep wake stub.
+///
+/// Checks `RTC_CNTL_RESET_STATE_REG` for `DEEPSLEEP_RESET`, verifies the entry
+/// address lies in executable RTC FAST IRAM or RTC SLOW memory, and compares
+/// `RTC_MEMORY_CRC_REG` against the computed RTC fast memory CRC.
+#[must_use]
+pub fn evaluate_wake_stub<S: WakeStubSource>(src: &S) -> WakeStubDecision {
+    if !crate::wdt::is_procpu_deepsleep_reset(src.read_reset_state()) {
+        return WakeStubDecision::NotDeepSleep;
+    }
+    let entry_addr = src.read_entry_addr();
+    if !is_valid_rtc_wake_stub_addr(entry_addr) {
+        return WakeStubDecision::InvalidBounds { entry_addr };
+    }
+    let stored_crc = src.read_memory_crc();
+    let computed_crc = src.calc_rtc_fast_crc();
+    if stored_crc != computed_crc {
+        return WakeStubDecision::CrcMismatch {
+            stored_crc,
+            computed_crc,
+        };
+    }
+    WakeStubDecision::ValidStub { entry_addr }
+}
+
+/// Real ESP32 hardware wake-stub reader backed by RTC CNTL registers and ROM.
+#[cfg(target_arch = "xtensa")]
+#[derive(Debug, Default, Clone, Copy)]
+pub struct XtensaWakeStubSource;
+
+#[cfg(target_arch = "xtensa")]
+impl WakeStubSource for XtensaWakeStubSource {
+    fn read_reset_state(&self) -> u32 {
+        // JUSTIFICATION: Read-only RTC CNTL reset state MMIO register.
+        // SAFETY: `RTC_CNTL_RESET_STATE_REG` (`0x3FF4_8034`) is a valid,
+        // 4-byte-aligned ESP32 MMIO register.
+        unsafe { (crate::wdt::RTC_CNTL_RESET_STATE_REG as *const u32).read_volatile() }
+    }
+
+    fn read_entry_addr(&self) -> u32 {
+        // JUSTIFICATION: Read-only RTC retention register for wake stub entry.
+        // SAFETY: `RTC_ENTRY_ADDR_REG` (`0x3FF4_80B8`) is a valid,
+        // 4-byte-aligned ESP32 MMIO register.
+        unsafe { (crate::wdt::RTC_ENTRY_ADDR_REG as *const u32).read_volatile() }
+    }
+
+    fn read_memory_crc(&self) -> u32 {
+        // JUSTIFICATION: Read-only RTC retention register for fast memory CRC.
+        // SAFETY: `RTC_MEMORY_CRC_REG` (`0x3FF4_80BC`) is a valid,
+        // 4-byte-aligned ESP32 MMIO register.
+        unsafe { (crate::wdt::RTC_MEMORY_CRC_REG as *const u32).read_volatile() }
+    }
+
+    fn calc_rtc_fast_crc(&self) -> u32 {
+        // JUSTIFICATION: Mask ROM CRC calculation (`esp32.rom.ld`).
+        extern "C" {
+            fn calc_rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32;
+        }
+        // SAFETY: `calc_rtc_memory_crc` (ROM `0x40008170`, provided by
+        // `build.rs`) hashes `0x2000` bytes of RTC fast memory with no writes.
+        unsafe { calc_rtc_memory_crc(0, RTC_FAST_MEM_CRC_LEN) }
+    }
 }
 
 /// MMU page granularity in bytes (64 KiB).
@@ -333,10 +440,10 @@ fn prevalidate_and_plan_mmu<R: RamSink>(
                 let plan =
                     compute_mmu_mapping(seg.flash_offset(), seg.load_addr(), seg.data_len())?;
                 if plan.page_count > 0 {
-                    if plan_count >= MAX_SEGMENTS {
+                    let Some(slot) = mmu_plans.get_mut(plan_count) else {
                         return Err(BootJumpError::MmuMappingInvalid);
-                    }
-                    mmu_plans[plan_count] = Some(plan);
+                    };
+                    *slot = Some(plan);
                     plan_count += 1;
                 }
             }
@@ -363,7 +470,9 @@ fn scrub_written_spans<R: RamSink>(ram: &mut R, spans: &[(u32, u32)], count: usi
                 break;
             }
             let chunk_len = core::cmp::min(remaining as usize, zeros.bytes.len());
-            let _ = ram.write_ram(curr, &zeros.bytes[..chunk_len]);
+            if let Some(slice) = zeros.bytes.get(..chunk_len) {
+                let _ = ram.write_ram(curr, slice);
+            }
             remaining -= chunk_len as u32;
             if remaining > 0 {
                 let Some(next) = curr.checked_add(chunk_len as u32) else {
@@ -405,11 +514,11 @@ fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
             let mut curr_flash = seg.flash_offset();
             let mut curr_dst = seg.load_addr();
             let span_slot = if write && remaining > 0 {
-                if *written_count >= written_spans.len() {
-                    return Err(BootJumpError::InvalidRamWrite);
-                }
                 let slot = *written_count;
-                written_spans[slot] = (seg.load_addr(), 0);
+                let Some(entry) = written_spans.get_mut(slot) else {
+                    return Err(BootJumpError::InvalidRamWrite);
+                };
+                *entry = (seg.load_addr(), 0);
                 *written_count += 1;
                 Some(slot)
             } else {
@@ -420,13 +529,19 @@ fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
                     break;
                 }
                 let chunk_len = core::cmp::min(remaining as usize, bounce.bytes.len());
-                flash.read(curr_flash, &mut bounce.bytes[..chunk_len])?;
+                let Some(buf) = bounce.bytes.get_mut(..chunk_len) else {
+                    return Err(BootJumpError::InvalidRamWrite);
+                };
+                flash.read(curr_flash, buf)?;
                 // Hash exactly the buffer that is (or would be) written.
-                loaded_digest.update(&bounce.bytes[..chunk_len]);
+                loaded_digest.update(buf);
                 if write {
-                    ram.write_ram(curr_dst, &bounce.bytes[..chunk_len])?;
+                    ram.write_ram(curr_dst, buf)?;
                     if let Some(slot) = span_slot {
-                        written_spans[slot].1 = written_spans[slot]
+                        let Some(entry) = written_spans.get_mut(slot) else {
+                            return Err(BootJumpError::InvalidRamWrite);
+                        };
+                        entry.1 = entry
                             .1
                             .checked_add(chunk_len as u32)
                             .ok_or(BootJumpError::InvalidRamWrite)?;
@@ -619,12 +734,10 @@ pub(crate) unsafe fn write_partial_word_le(
     let count = core::cmp::min(4 - lane_offset, bytes.len());
     let mut mask = 0_u32;
     let mut patch = 0_u32;
-    let mut i = 0;
-    while i < count {
+    for (i, &b) in bytes.iter().take(count).enumerate() {
         let shift = (lane_offset + i) * 8;
         mask |= 0xFF_u32 << shift;
-        patch |= (bytes[i] as u32) << shift;
-        i += 1;
+        patch |= (b as u32) << shift;
     }
     if count == 4 {
         // JUSTIFICATION: All four byte lanes are overwritten, so a single
@@ -655,7 +768,8 @@ pub(crate) unsafe fn write_partial_word_le(
 /// - `dst_words` must be 4-byte aligned and point to valid, writable memory
 ///   of at least `bytes.len()` bytes (rounded up to a 4-byte multiple when
 ///   `bytes.len() % 4 != 0`).
-/// - The destination word range `[dst_words, dst_words + bytes.len().div_ceil(4))`
+/// - The destination word range `[dst_words, dst_words +
+/// bytes.len().div_ceil(4))`
 ///   must not overlap `bytes`.
 /// - When `bytes.len() % 4 != 0`, the partial trailing 32-bit destination
 ///   word must also be readable and initialized, because updating its written
@@ -679,30 +793,21 @@ pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) {
         "destination RAM range must not overlap source bytes"
     );
     let full_words = bytes.len() / 4;
-    let mut i = 0;
-    while i < full_words {
-        let chunk_start = i * 4;
-        let word_bytes: [u8; 4] = [
-            bytes[chunk_start],
-            bytes[chunk_start + 1],
-            bytes[chunk_start + 2],
-            bytes[chunk_start + 3],
-        ];
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    for (i, &word_bytes) in chunks.iter().enumerate() {
         let val = u32::from_le_bytes(word_bytes);
         // JUSTIFICATION: Volatile 32-bit store (s32i) avoids bus fault.
         // SAFETY: Caller guarantees dst_words.add(i) is in-bounds and writable.
         unsafe {
             dst_words.add(i).write_volatile(val);
         }
-        i += 1;
     }
-    let remainder = bytes.len() % 4;
-    if remainder > 0 {
+    if !remainder.is_empty() {
         // JUSTIFICATION: Subword tail requires 32-bit volatile RMW.
         // SAFETY: Caller guarantees dst_words.add(full_words) is readable,
         // initialized, writable, and non-overlapping with `bytes`.
         unsafe {
-            write_partial_word_le(dst_words.add(full_words), 0, &bytes[full_words * 4..]);
+            write_partial_word_le(dst_words.add(full_words), 0, remainder);
         }
     }
 }
@@ -732,7 +837,8 @@ impl XtensaRamSink {
     /// and all live Rust references lie strictly outside the ESP32 application
     /// DRAM0/IRAM0 and RTC fast/slow memory ranges accepted by
     /// [`validate_ram_write_span`] (enforced by `linkall.x`, which confines the
-    /// bootloader to `0x4007_8000..0x4008_0000` and `0x3FFF_0030..0x3FFF_7FF0`),
+    /// bootloader to `0x4007_8000..0x4008_0000` and
+    /// `0x3FFF_0030..0x3FFF_7FF0`),
     /// and that APP CPU (Core 1) is held in reset so no concurrent core
     /// accesses those spans.
     #[must_use]
@@ -896,17 +1002,50 @@ pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
         let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
     }
+    // SAFETY: Caller and `is_valid_executable_addr` validated `entry_addr`.
+    unsafe { jump_to_verified_addr_asm(entry_addr) }
+}
+
+/// Transfers control to a validated RTC deep-sleep wake stub.
+///
+/// # Safety
+///
+/// The entry address must point to a valid Xtensa Windowed ABI wake stub
+/// inside RTC FAST IRAM or RTC SLOW memory with a matching RTC memory CRC.
+// JUSTIFICATION: Target handoff requires direct machine jump to wake stub
+// with architectural interrupt masking and register-window cleanup.
+// SAFETY: Entry address is validated against `is_valid_rtc_wake_stub_addr`
+// immediately before branching.
+#[cfg(target_arch = "xtensa")]
+pub unsafe fn jump_to_wake_stub(entry_addr: u32) -> ! {
+    if !is_valid_rtc_wake_stub_addr(entry_addr) {
+        // JUSTIFICATION: Diverging fault reset on invalid wake stub address.
+        // SAFETY: Single-core PRO CPU with interrupts masked; execution
+        // diverges immediately inside `sw_reset_and_halt`.
+        let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
+        crate::wdt::sw_reset_and_halt(&mut wdt);
+    }
+    // SAFETY: Caller and `is_valid_rtc_wake_stub_addr` validated `entry_addr`.
+    unsafe { jump_to_verified_addr_asm(entry_addr) }
+}
+
+// JUSTIFICATION: Direct Xtensa assembly handoff shared by `jump_to_entry` and
+// `jump_to_wake_stub`.
+// SAFETY: Callers validate `entry_addr` against the appropriate executable
+// region before calling this function.
+#[cfg(target_arch = "xtensa")]
+unsafe fn jump_to_verified_addr_asm(entry_addr: u32) -> ! {
     // JUSTIFICATION: Replacing a windowed `callx4` with a diverging inline
     // assembly handoff masks interrupts, clears `WINDOWSTART` to
     // `1 << WINDOWBASE` so no bootloader caller frame can ever spill into
     // `0x3FFF_5FF0..0x3FFF_7FF0`, clears `PS.EXCM`/`PS.CALLINC` with
     // `PS.WOE = 1`, zeroes `a0`, synchronizes instruction/data/SR pipelines,
     // and jumps directly via `jx`.
-    // SAFETY: `entry_addr` is verified non-zero and inside executable ESP32
-    // IRAM0/IROM, caller guarantees valid Xtensa Windowed ABI code there,
+    // SAFETY: `entry_addr` is verified non-zero and inside an executable ESP32
+    // memory region, caller guarantees valid Xtensa Windowed ABI code there,
     // operands are pinned to `a8`/`a9` (untouched by the setup instructions),
     // and `options(noreturn)` guarantees modified architectural registers are
-    // never observed by compiled Rust code in `jump_to_entry`.
+    // never observed by compiled Rust code.
     unsafe {
         core::arch::asm!(
             "rsil a0, 15",
@@ -1033,7 +1172,8 @@ mod tests {
             Err(BootJumpError::InvalidRamWrite)
         );
 
-        // Zero-length spans must still enforce null, alignment, and allowlist checks
+        // Zero-length spans must still enforce null, alignment, and allowlist
+        // checks
         assert_eq!(validate_ram_write_span(0x3FFB_0000, 0), Ok(()));
         assert_eq!(validate_ram_write_span(SOC_RTC_SLOW_LOW, 0), Ok(()));
         assert_eq!(
@@ -1366,7 +1506,8 @@ mod tests {
         assert_eq!(mem_12[2], u32::from_le_bytes([9, 10, 11, 12]));
         assert_eq!(mem_12[3], 0xDEAD_BEEF);
 
-        // 10-byte write (2 full words + 2-byte tail RMW preserving upper 16 bits).
+        // 10-byte write (2 full words + 2-byte tail RMW preserving upper 16
+        // bits).
         let mut mem_10 = [0xDEAD_BEEFu32; 4];
         let payload_10: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 0x34, 0x12];
         // JUSTIFICATION: Test verifies subword RMW preserving untouched lanes.
@@ -1732,10 +1873,13 @@ mod tests {
 
     #[test]
     fn test_mmu_map_failure_resets_partial_and_asymmetric_mappings() {
-        // Test every failure point across two mapped segments (PRO0, APP0, PRO1, APP1):
-        // call 0: seg0 PRO fails; call 1: seg0 APP fails (asymmetric PRO mapped);
+        // Test every failure point across two mapped segments (PRO0, APP0,
+        // PRO1, APP1):
+        // call 0: seg0 PRO fails; call 1: seg0 APP fails (asymmetric PRO
+        // mapped);
         // call 2: seg1 PRO fails (partial seg0 mapped on both);
-        // call 3: seg1 APP fails (partial seg0 on both + asymmetric seg1 on PRO).
+        // call 3: seg1 APP fails (partial seg0 on both + asymmetric seg1 on
+        // PRO).
         for fail_on_call in 0..4 {
             let (mut flash, image) = build_two_mmu_segment_image();
             let mut cache = FailingMmuCache::failing_at(fail_on_call);
@@ -1747,7 +1891,8 @@ mod tests {
 
             assert_eq!(err, BootJumpError::MmuMapFailed);
             assert_eq!(cache.map_calls, fail_on_call + 1);
-            // Both PRO and APP MMU tables must be reset to empty after rollback.
+            // Both PRO and APP MMU tables must be reset to empty after
+            // rollback.
             assert_eq!(cache.active_map_counts, [0, 0]);
             assert_eq!(cache.active_maps[0], [None; 8]);
             assert_eq!(cache.active_maps[1], [None; 8]);
@@ -1775,7 +1920,8 @@ mod tests {
             SegmentKind::RamLoad,
         ));
 
-        // Final 1 or 2 bytes cannot fit a 3-byte Xtensa Windowed ABI ENTRY prologue.
+        // Final 1 or 2 bytes cannot fit a 3-byte Xtensa Windowed ABI ENTRY
+        // prologue.
         for bad_entry in [0x4008_003E, 0x4008_003F, 0x4008_0040] {
             let image = VerifiedImage::new_for_test(bad_entry, 1, iram_segments, 0x200);
             assert_eq!(
@@ -1905,7 +2051,8 @@ mod tests {
         const IRAM_ADDR: u32 = 0x4008_0000;
         const RTC_ADDR: u32 = SOC_RTC_SLOW_LOW;
 
-        // 1. IntegrityMismatch scrubs both RAM and RTC spans written before mismatch.
+        // 1. IntegrityMismatch scrubs both RAM and RTC spans written before
+        // mismatch.
         let (mut flash, verified) =
             verified_flash_image(&[(IRAM_ADDR, &[0xA5u8; 64]), (RTC_ADDR, &[0x5Au8; 32])]);
         // Tamper one byte in the first RAM segment after verification.
@@ -1928,7 +2075,8 @@ mod tests {
         assert_eq!(ram.ram[64], 0xCC, "unwritten RAM canary untouched");
         assert_eq!(ram.rtc[32], 0xDD, "unwritten RTC canary untouched");
 
-        // 2. Deep-sleep wake (preserve_rtc = true) never writes or scrubs RTC on failure.
+        // 2. Deep-sleep wake (preserve_rtc = true) never writes or scrubs RTC
+        // on failure.
         let mut cache_ds = RecordingCache::default();
         let mut ram_ds = AddressableRamSink::new(IRAM_ADDR, RTC_ADDR, true);
         let mut dport_ds = TestCacheMask::new();
@@ -2037,5 +2185,110 @@ mod tests {
         assert!(jump_fn.contains("jx a8"));
         assert!(!jump_fn.contains("core::mem::transmute"));
         assert!(!prod_src.contains(concat!("#", "[allow(")));
+    }
+
+    struct MockWakeStubSource {
+        reset_state: u32,
+        entry_addr: u32,
+        stored_crc: u32,
+        computed_crc: u32,
+    }
+
+    impl WakeStubSource for MockWakeStubSource {
+        fn read_reset_state(&self) -> u32 {
+            self.reset_state
+        }
+
+        fn read_entry_addr(&self) -> u32 {
+            self.entry_addr
+        }
+
+        fn read_memory_crc(&self) -> u32 {
+            self.stored_crc
+        }
+
+        fn calc_rtc_fast_crc(&self) -> u32 {
+            self.computed_crc
+        }
+    }
+
+    #[test]
+    fn test_rtc_wake_stub_addr_bounds() {
+        assert!(is_valid_rtc_wake_stub_addr(0x400C_0000));
+        assert!(is_valid_rtc_wake_stub_addr(0x400C_1FFC));
+        assert!(is_valid_rtc_wake_stub_addr(0x5000_0000));
+        assert!(is_valid_rtc_wake_stub_addr(0x5000_1FFC));
+
+        assert!(!is_valid_rtc_wake_stub_addr(0));
+        assert!(!is_valid_rtc_wake_stub_addr(0x400C_0002));
+        assert!(!is_valid_rtc_wake_stub_addr(0x400C_2000));
+        assert!(!is_valid_rtc_wake_stub_addr(0x5000_2000));
+        assert!(!is_valid_rtc_wake_stub_addr(0x3FF8_0000));
+        assert!(!is_valid_rtc_wake_stub_addr(0x4008_0000));
+        assert!(!is_valid_rtc_wake_stub_addr(0x400D_0000));
+    }
+
+    #[test]
+    fn test_evaluate_wake_stub_valid_corrupted_and_non_deepsleep() {
+        let non_ds = MockWakeStubSource {
+            reset_state: 1,
+            entry_addr: 0x400C_0100,
+            stored_crc: 0x1234_5678,
+            computed_crc: 0x1234_5678,
+        };
+        assert_eq!(evaluate_wake_stub(&non_ds), WakeStubDecision::NotDeepSleep);
+
+        let valid_fast = MockWakeStubSource {
+            reset_state: ROM_DEEPSLEEP_RESET | (14 << 6),
+            entry_addr: 0x400C_0100,
+            stored_crc: 0xCAFE_BABE,
+            computed_crc: 0xCAFE_BABE,
+        };
+        assert_eq!(
+            evaluate_wake_stub(&valid_fast),
+            WakeStubDecision::ValidStub {
+                entry_addr: 0x400C_0100
+            }
+        );
+
+        let valid_slow = MockWakeStubSource {
+            reset_state: ROM_DEEPSLEEP_RESET,
+            entry_addr: 0x5000_0400,
+            stored_crc: 0xDEAD_BEEF,
+            computed_crc: 0xDEAD_BEEF,
+        };
+        assert_eq!(
+            evaluate_wake_stub(&valid_slow),
+            WakeStubDecision::ValidStub {
+                entry_addr: 0x5000_0400
+            }
+        );
+
+        let bad_bounds = MockWakeStubSource {
+            reset_state: ROM_DEEPSLEEP_RESET,
+            entry_addr: 0x3FF8_0000,
+            stored_crc: 0xDEAD_BEEF,
+            computed_crc: 0xDEAD_BEEF,
+        };
+        assert_eq!(
+            evaluate_wake_stub(&bad_bounds),
+            WakeStubDecision::InvalidBounds {
+                entry_addr: 0x3FF8_0000
+            }
+        );
+
+        let bad_crc = MockWakeStubSource {
+            reset_state: ROM_DEEPSLEEP_RESET,
+            entry_addr: 0x400C_0100,
+            stored_crc: 0x1111_2222,
+            computed_crc: 0x3333_4444,
+        };
+        assert_eq!(
+            evaluate_wake_stub(&bad_crc),
+            WakeStubDecision::CrcMismatch {
+                stored_crc: 0x1111_2222,
+                computed_crc: 0x3333_4444
+            }
+        );
     }
 }

@@ -14,8 +14,13 @@ pub mod rom_boundary;
 pub mod wdt;
 
 #[cfg(target_arch = "xtensa")]
-pub use boot::run_xtensa_boot;
-pub use boot::{prepare_boot_image, BootError, BOOT_FAIL_PANIC};
+pub use boot::{run_xtensa_boot, run_xtensa_boot_with_hooks};
+pub use boot::{
+    ensure_flash_encryption, prepare_boot_image, prepare_boot_image_with_config,
+    prepare_boot_image_with_encryption, prepare_boot_image_with_hooks,
+    prepare_boot_image_with_log, BoardInitHooks, BootEncryptionPolicy, BootError, BootHw,
+    BootLogSink, BootStrapConfig, FlashEncryptionStatus, NoopBoardHooks, BOOT_FAIL_PANIC,
+};
 #[cfg(target_arch = "xtensa")]
 pub use clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, XtensaClockMmio};
 pub use clock_spi_psram::{
@@ -34,15 +39,17 @@ pub use mmu_jump::{
 #[cfg(target_arch = "xtensa")]
 pub use mmu_jump::{jump_to_entry, XtensaDportMask, XtensaRamSink};
 pub use otadata::{
-    crc32_esp_ota, select_and_update_otadata, select_otadata, BootCandidate, OtaImgState,
-    OtaSelectEntry, OtaSelectError, OtaSelection, MAX_BOOT_CANDIDATES,
+    commit_pending_verify_with_encryption, crc32_esp_ota, select_and_update_otadata,
+    select_otadata, select_otadata_with_encryption, BootCandidate, OtaImgState, OtaSelectEntry,
+    OtaSelectError, OtaSelection, MAX_BOOT_CANDIDATES,
 };
 pub use partitions::{
     encode_md5_entry, md5_digest, parse_partition_table, Md5Hasher, PartitionError,
-    PartitionLayout, PartitionSpan,
+    PartitionLayout, PartitionSpan, PART_FLAG_ENCRYPTED, PART_SUBTYPE_TEST,
 };
 pub use rom_boundary::{
-    AlignedBounce64, AlignedSectorBuf, CacheControl, CpuId, FlashError, FlashIo, FLASH_SECTOR_SIZE,
+    is_flash_encryption_enabled, next_flash_crypt_cnt_bit, AlignedBounce64, AlignedSectorBuf,
+    CacheControl, CpuId, EfuseControl, FlashError, FlashIo, NoopEfuse, FLASH_SECTOR_SIZE,
 };
 #[cfg(test)]
 pub use rom_boundary::{MockCache, MockFlash};

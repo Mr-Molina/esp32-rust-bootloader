@@ -58,8 +58,17 @@ pub const PART_SUBTYPE_OTA_MIN: u8 = 0x10;
 /// Maximum OTA application subtype (`0x1F`, `ota_15`).
 pub const PART_SUBTYPE_OTA_MAX: u8 = 0x1F;
 
+/// Test application subtype (`0x20`).
+pub const PART_SUBTYPE_TEST: u8 = 0x20;
+
 /// OTA selection data subtype (`0x00`).
 pub const PART_SUBTYPE_DATA_OTA: u8 = 0x00;
+
+/// Partition table entry `flags` bit 0: partition contents are encrypted.
+pub const PART_FLAG_ENCRYPTED: u32 = 1 << 0;
+
+/// Maximum number of encrypted non-OTA data partitions tracked in layout.
+pub const MAX_ENCRYPTED_DATA_PARTITIONS: usize = 8;
 
 /// Total SPI flash capacity for ESP32-WROVER 4 MiB modules (`0x0040_0000`).
 pub const FLASH_SIZE_BYTES: u32 = 4 * 1024 * 1024;
@@ -136,10 +145,16 @@ pub struct PartitionLayout {
     pub otadata: Option<PartitionSpan>,
     /// Optional factory application partition.
     pub factory: Option<PartitionSpan>,
+    /// Optional test application partition (`subtype = 0x20`).
+    pub test: Option<PartitionSpan>,
     /// Discovered OTA application slots (`ota_0` through `ota_15`).
     pub ota_slots: [Option<PartitionSpan>; 16],
     /// Total count of valid OTA slots present (`0..=16`).
     pub ota_count: u8,
+    /// Encrypted non-OTA data partitions (`PART_FLAG_ENCRYPTED`).
+    pub encrypted_data: [Option<PartitionSpan>; MAX_ENCRYPTED_DATA_PARTITIONS],
+    /// Count of encrypted non-OTA data partitions (`0..=8`).
+    pub encrypted_data_count: u8,
 }
 
 impl PartitionLayout {
@@ -149,8 +164,11 @@ impl PartitionLayout {
         Self {
             otadata: None,
             factory: None,
+            test: None,
             ota_slots: [None; 16],
             ota_count: 0,
+            encrypted_data: [None; MAX_ENCRYPTED_DATA_PARTITIONS],
+            encrypted_data_count: 0,
         }
     }
 }
@@ -266,14 +284,15 @@ impl Md5Hasher {
             } else {
                 available
             };
-            let mut i = 0;
-            while i < take {
-                self.buffer[self.buf_len + i] = data[i];
-                i += 1;
+            if let (Some(dst), Some(src)) = (
+                self.buffer.get_mut(self.buf_len..self.buf_len + take),
+                data.get(..take),
+            ) {
+                dst.copy_from_slice(src);
             }
             self.buf_len += take;
             self.byte_count = self.byte_count.wrapping_add(take as u64);
-            data = &data[take..];
+            data = data.get(take..).unwrap_or(&[]);
 
             if self.buf_len == 64 {
                 self.process_block();
@@ -286,58 +305,39 @@ impl Md5Hasher {
     #[must_use]
     pub fn finalize(mut self) -> [u8; 16] {
         let bit_len = self.byte_count.wrapping_mul(8);
-        self.buffer[self.buf_len] = 0x80;
+        if let Some(slot) = self.buffer.get_mut(self.buf_len) {
+            *slot = 0x80;
+        }
         self.buf_len += 1;
 
         if self.buf_len > 56 {
-            let mut i = self.buf_len;
-            while i < 64 {
-                self.buffer[i] = 0;
-                i += 1;
+            if let Some(tail) = self.buffer.get_mut(self.buf_len..64) {
+                tail.fill(0);
             }
             self.process_block();
             self.buf_len = 0;
         }
 
-        let mut i = self.buf_len;
-        while i < 56 {
-            self.buffer[i] = 0;
-            i += 1;
+        if let Some(tail) = self.buffer.get_mut(self.buf_len..56) {
+            tail.fill(0);
         }
 
-        let len_bytes = bit_len.to_le_bytes();
-        let mut j = 0;
-        while j < 8 {
-            self.buffer[56 + j] = len_bytes[j];
-            j += 1;
+        if let Some(len_dst) = self.buffer.get_mut(56..64) {
+            len_dst.copy_from_slice(&bit_len.to_le_bytes());
         }
         self.process_block();
 
         let mut out = [0u8; 16];
-        let mut k = 0;
-        while k < 4 {
-            let word = self.state[k].to_le_bytes();
-            out[k * 4] = word[0];
-            out[k * 4 + 1] = word[1];
-            out[k * 4 + 2] = word[2];
-            out[k * 4 + 3] = word[3];
-            k += 1;
+        for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state.iter()) {
+            *dst = word.to_le_bytes();
         }
         out
     }
 
     fn process_block(&mut self) {
         let mut m = [0u32; 16];
-        let mut j = 0;
-        while j < 16 {
-            let offset = j * 4;
-            m[j] = u32::from_le_bytes([
-                self.buffer[offset],
-                self.buffer[offset + 1],
-                self.buffer[offset + 2],
-                self.buffer[offset + 3],
-            ]);
-            j += 1;
+        for (word, chunk) in m.iter_mut().zip(self.buffer.as_chunks::<4>().0.iter()) {
+            *word = u32::from_le_bytes(*chunk);
         }
 
         let mut a = self.state[0];
@@ -345,8 +345,7 @@ impl Md5Hasher {
         let mut c = self.state[2];
         let mut d = self.state[3];
 
-        let mut i = 0;
-        while i < 64 {
+        for (i, (&k, &s)) in MD5_K.iter().zip(MD5_S.iter()).enumerate() {
             let (f, g) = if i < 16 {
                 ((b & c) | ((!b) & d), i)
             } else if i < 32 {
@@ -360,11 +359,11 @@ impl Md5Hasher {
             let temp = d;
             d = c;
             c = b;
-            let sum = a.wrapping_add(f).wrapping_add(MD5_K[i]).wrapping_add(m[g]);
-            let rotated = sum.rotate_left(MD5_S[i]);
+            let mg = m.get(g).copied().unwrap_or(0);
+            let sum = a.wrapping_add(f).wrapping_add(k).wrapping_add(mg);
+            let rotated = sum.rotate_left(s);
             b = b.wrapping_add(rotated);
             a = temp;
-            i += 1;
         }
 
         self.state[0] = self.state[0].wrapping_add(a);
@@ -399,10 +398,8 @@ pub fn encode_md5_entry(entries_bytes: &[u8]) -> [u8; 32] {
     entry[0] = magic[0];
     entry[1] = magic[1];
     let digest = md5_digest(entries_bytes);
-    let mut i = 0;
-    while i < 16 {
-        entry[16 + i] = digest[i];
-        i += 1;
+    if let Some(dst) = entry.get_mut(16..32) {
+        dst.copy_from_slice(&digest);
     }
     entry
 }
@@ -434,16 +431,20 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
             .checked_add(chunk_offset)
             .ok_or(PartitionError::InvalidTable)?;
 
-        flash.read(read_addr, &mut bounce.bytes[..32])?;
-        let entry = &bounce.bytes[..32];
+        let entry_buf = bounce
+            .bytes
+            .get_mut(..32)
+            .ok_or(PartitionError::InvalidTable)?;
+        flash.read(read_addr, entry_buf)?;
+        let entry: &[u8] = entry_buf;
 
         // Check for MD5 marker (0xEBEB) with 14-byte 0xFF padding
-        if entry[0] == 0xEB && entry[1] == 0xEB {
-            if entry[2..16] != [0xFFu8; 14] {
+        if entry.first().copied() == Some(0xEB) && entry.get(1).copied() == Some(0xEB) {
+            if entry.get(2..16) != Some(&[0xFFu8; 14][..]) {
                 return Err(PartitionError::InvalidTable);
             }
             let actual = md5.finalize();
-            if entry[16..32] != actual {
+            if entry.get(16..32) != Some(&actual[..]) {
                 return Err(PartitionError::Md5Mismatch);
             }
             md5_verified = true;
@@ -451,21 +452,42 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
         }
 
         // Check for end of table marker (0xFFFF)
-        if entry[0] == 0xFF && entry[1] == 0xFF {
+        if entry.first().copied() == Some(0xFF) && entry.get(1).copied() == Some(0xFF) {
             break;
         }
 
-        let magic = u16::from_le_bytes([entry[0], entry[1]]);
+        let magic = u16::from_le_bytes(
+            entry
+                .get(0..2)
+                .and_then(|s| <[u8; 2]>::try_from(s).ok())
+                .ok_or(PartitionError::InvalidTable)?,
+        );
         if magic != PARTITION_MAGIC {
             return Err(PartitionError::InvalidTable);
         }
 
         md5.update(entry);
 
-        let ptype = entry[2];
-        let subtype = entry[3];
-        let offset = u32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-        let size = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]);
+        let ptype = entry
+            .get(2)
+            .copied()
+            .ok_or(PartitionError::InvalidTable)?;
+        let subtype = entry
+            .get(3)
+            .copied()
+            .ok_or(PartitionError::InvalidTable)?;
+        let offset = u32::from_le_bytes(
+            entry
+                .get(4..8)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .ok_or(PartitionError::InvalidTable)?,
+        );
+        let size = u32::from_le_bytes(
+            entry
+                .get(8..12)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .ok_or(PartitionError::InvalidTable)?,
+        );
 
         // Reject zero-sized, below-0x9000, overflowing, or out-of-flash spans
         if size == 0 || offset < MIN_PARTITION_OFFSET {
@@ -492,34 +514,56 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
         // Reject duplicate app/otadata (type, subtype) entries and
         // overlapping flash spans
         let unique = requires_unique_subtype(ptype, subtype);
-        let mut prev = 0;
-        while prev < span_count {
-            if unique && seen_types[prev] == (ptype, subtype) {
+        for (&prev_type, &(prev_start, prev_end)) in seen_types
+            .iter()
+            .take(span_count)
+            .zip(spans.iter().take(span_count))
+        {
+            if unique && prev_type == (ptype, subtype) {
                 return Err(PartitionError::InvalidTable);
             }
-            let (prev_start, prev_end) = spans[prev];
             if offset < prev_end && prev_start < end {
                 return Err(PartitionError::InvalidTable);
             }
-            prev += 1;
         }
-        spans[span_count] = (offset, end);
-        seen_types[span_count] = (ptype, subtype);
+        let Some(span_slot) = spans.get_mut(span_count) else {
+            return Err(PartitionError::InvalidTable);
+        };
+        *span_slot = (offset, end);
+        let Some(type_slot) = seen_types.get_mut(span_count) else {
+            return Err(PartitionError::InvalidTable);
+        };
+        *type_slot = (ptype, subtype);
         span_count += 1;
 
         let span = PartitionSpan { offset, size };
+        let flags = u32::from_le_bytes(
+            entry
+                .get(28..32)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .ok_or(PartitionError::InvalidTable)?,
+        );
 
         if ptype == PART_TYPE_DATA && subtype == PART_SUBTYPE_DATA_OTA {
             layout.otadata = Some(span);
+        } else if ptype == PART_TYPE_DATA && (flags & PART_FLAG_ENCRYPTED) != 0 {
+            let idx = layout.encrypted_data_count as usize;
+            if let Some(enc_slot) = layout.encrypted_data.get_mut(idx) {
+                *enc_slot = Some(span);
+                layout.encrypted_data_count += 1;
+            }
         } else if ptype == PART_TYPE_APP && subtype == PART_SUBTYPE_FACTORY {
             layout.factory = Some(span);
+            app_found = true;
+        } else if ptype == PART_TYPE_APP && subtype == PART_SUBTYPE_TEST {
+            layout.test = Some(span);
             app_found = true;
         } else if ptype == PART_TYPE_APP
             && (PART_SUBTYPE_OTA_MIN..=PART_SUBTYPE_OTA_MAX).contains(&subtype)
         {
             let slot = (subtype - PART_SUBTYPE_OTA_MIN) as usize;
-            if slot < 16 {
-                layout.ota_slots[slot] = Some(span);
+            if let Some(ota_slot) = layout.ota_slots.get_mut(slot) {
+                *ota_slot = Some(span);
                 let next_count = (slot + 1) as u8;
                 if next_count > layout.ota_count {
                     layout.ota_count = next_count;
@@ -540,12 +584,10 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
     }
 
     // Require contiguous OTA slots 0..ota_count so modulo selection is sound
-    let mut slot = 0;
-    while slot < layout.ota_count as usize {
-        if layout.ota_slots[slot].is_none() {
+    for slot_entry in layout.ota_slots.iter().take(layout.ota_count as usize) {
+        if slot_entry.is_none() {
             return Err(PartitionError::InvalidTable);
         }
-        slot += 1;
     }
 
     Ok(layout)
@@ -1138,5 +1180,42 @@ mod tests {
                 Err(PartitionError::InvalidTable)
             );
         }
+    }
+
+    #[test]
+    fn parse_partition_table_recognizes_unique_test_app_partition() {
+        let mut raw = [0xFFu8; 96];
+        let test_app = make_entry(PART_TYPE_APP, PART_SUBTYPE_TEST, 0x30_0000, 0x10_0000);
+        let md5 = encode_md5_entry(&test_app);
+        raw[0..32].copy_from_slice(&test_app);
+        raw[32..64].copy_from_slice(&md5);
+
+        let mut flash = MockFlash::<9>::with_capacity_bytes(FLASH_SIZE_BYTES);
+        flash
+            .write_raw(PARTITION_TABLE_OFFSET, &raw[..64])
+            .expect("write test table");
+        let layout = parse_partition_table(&mut flash).expect("test partition valid");
+        assert_eq!(
+            layout.test,
+            Some(PartitionSpan {
+                offset: 0x30_0000,
+                size: 0x10_0000,
+            })
+        );
+        assert_eq!(layout.factory, None);
+        assert_eq!(layout.ota_count, 0);
+
+        // Duplicate Test subtype must be rejected.
+        let dup_test = make_entry(PART_TYPE_APP, PART_SUBTYPE_TEST, 0x20_0000, 0x10_0000);
+        raw[32..64].copy_from_slice(&dup_test);
+        let md5_dup = encode_md5_entry(&raw[..64]);
+        raw[64..96].copy_from_slice(&md5_dup);
+        flash
+            .write_raw(PARTITION_TABLE_OFFSET, &raw)
+            .expect("write dup test table");
+        assert_eq!(
+            parse_partition_table(&mut flash),
+            Err(PartitionError::InvalidTable)
+        );
     }
 }

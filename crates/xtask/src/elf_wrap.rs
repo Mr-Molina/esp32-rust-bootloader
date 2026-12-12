@@ -99,7 +99,8 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
 
 /// `IO_MUX_GPIO16_REG` MMIO address (`soc/io_mux_reg.h`).
 pub const IO_MUX_GPIO16_REG_ADDR: u32 = 0x3FF4_904C;
-/// GPIO 16 IO_MUX pull-up configuration word (`FUN_PU | FUN_IE | DRV=2 | MCU_SEL=2`).
+/// GPIO 16 IO_MUX pull-up configuration word (`FUN_PU | FUN_IE | DRV=2 |
+/// MCU_SEL=2`).
 pub const GPIO16_PULLUP_CFG_VALUE: u32 = 0x0000_2B00;
 /// Substring of the (mangled) function symbol(s) expected to perform the
 /// GPIO 16 initialization (`init_gpio16_xtensa` / `init_gpio16_psram_cs`).
@@ -152,7 +153,8 @@ pub struct Gpio16StoreEvidence {
 ///
 /// # Errors
 /// Returns an error if the ELF is malformed, has no section headers or no
-/// `.symtab`, a named init function cannot be decoded, or no such store is found.
+/// `.symtab`, a named init function cannot be decoded, or no such store is
+/// found.
 pub fn verify_gpio16_pullup_in_elf(elf_bytes: &[u8]) -> Result<Gpio16StoreEvidence, String> {
     let hdr = parse_elf32_header(elf_bytes)?;
     if hdr.e_machine != EM_XTENSA {
@@ -273,7 +275,10 @@ fn collect_function_symbols(
         let st_name = read_u32_le(syms, base)? as usize;
         let st_value = read_u32_le(syms, base + 4)?;
         let st_size = read_u32_le(syms, base + 8)?;
-        let st_info = syms[base + 12];
+        let st_info = syms
+            .get(base + 12)
+            .copied()
+            .ok_or_else(|| "Truncated symbol entry".to_string())?;
         let st_shndx = read_u16_le(syms, base + 14)?;
         if st_info & 0xF != STT_FUNC || st_size == 0 || st_shndx == 0 {
             continue;
@@ -320,7 +325,8 @@ fn read_loaded_u32(segments: &[PtLoad<'_>], addr: u32) -> Option<u32> {
         .filter(|s| s.flags & PF_R != 0)
         .find_map(|s| {
             let b = segment_slice(s, addr, 4)?;
-            Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+            let arr: [u8; 4] = b.try_into().ok()?;
+            Some(u32::from_le_bytes(arr))
         })
 }
 
@@ -424,10 +430,10 @@ fn decode_xtensa(code: &[u8], off: usize, pc: u32) -> Result<(usize, XtInsn), St
     let bytes = code
         .get(off..off + len)
         .ok_or_else(|| format!("truncated instruction at {pc:#010x}"))?;
-    let word = if len == 2 {
-        u32::from(bytes[0]) | (u32::from(bytes[1]) << 8)
-    } else {
-        u32::from(bytes[0]) | (u32::from(bytes[1]) << 8) | (u32::from(bytes[2]) << 16)
+    let word = match bytes {
+        [b0, b1] => u32::from(*b0) | (u32::from(*b1) << 8),
+        [b0, b1, b2] => u32::from(*b0) | (u32::from(*b1) << 8) | (u32::from(*b2) << 16),
+        _ => return Err(format!("truncated instruction at {pc:#010x}")),
     };
     let t = ((word >> 4) & 0xF) as usize;
     let s = ((word >> 8) & 0xF) as usize;
@@ -659,23 +665,70 @@ fn find_constant_stores(
             regs = [None; 16];
         }
         match insn {
-            XtInsn::L32r { t, literal_addr } => regs[t] = read_loaded_u32(segments, literal_addr),
-            XtInsn::Movi { t, imm } => regs[t] = Some(imm),
-            XtInsn::AddImm { dst, src, imm } => regs[dst] = regs[src].map(|v| v.wrapping_add(imm)),
+            XtInsn::L32r { t, literal_addr } => {
+                let val = read_loaded_u32(segments, literal_addr);
+                if let Some(slot) = regs.get_mut(t) {
+                    *slot = val;
+                }
+            }
+            XtInsn::Movi { t, imm } => {
+                if let Some(slot) = regs.get_mut(t) {
+                    *slot = Some(imm);
+                }
+            }
+            XtInsn::AddImm { dst, src, imm } => {
+                let val = regs.get(src).copied().flatten().map(|v| v.wrapping_add(imm));
+                if let Some(slot) = regs.get_mut(dst) {
+                    *slot = val;
+                }
+            }
             XtInsn::Add { dst, a, b } => {
-                regs[dst] = regs[a].zip(regs[b]).map(|(x, y)| x.wrapping_add(y));
+                let val = regs
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .zip(regs.get(b).copied().flatten())
+                    .map(|(x, y)| x.wrapping_add(y));
+                if let Some(slot) = regs.get_mut(dst) {
+                    *slot = val;
+                }
             }
-            XtInsn::Or { dst, a, b } => regs[dst] = regs[a].zip(regs[b]).map(|(x, y)| x | y),
+            XtInsn::Or { dst, a, b } => {
+                let val = regs
+                    .get(a)
+                    .copied()
+                    .flatten()
+                    .zip(regs.get(b).copied().flatten())
+                    .map(|(x, y)| x | y);
+                if let Some(slot) = regs.get_mut(dst) {
+                    *slot = val;
+                }
+            }
             XtInsn::Slli { dst, src, shift } => {
-                regs[dst] = regs[src].map(|v| v.checked_shl(shift).unwrap_or(0));
+                let val = regs
+                    .get(src)
+                    .copied()
+                    .flatten()
+                    .map(|v| v.checked_shl(shift).unwrap_or(0));
+                if let Some(slot) = regs.get_mut(dst) {
+                    *slot = val;
+                }
             }
-            XtInsn::Mov { dst, src } => regs[dst] = regs[src],
+            XtInsn::Mov { dst, src } => {
+                let val = regs.get(src).copied().flatten();
+                if let Some(slot) = regs.get_mut(dst) {
+                    *slot = val;
+                }
+            }
             XtInsn::Store32 {
                 base,
                 value,
                 offset,
             } => {
-                if let (Some(b), Some(v)) = (regs[base], regs[value]) {
+                if let (Some(b), Some(v)) = (
+                    regs.get(base).copied().flatten(),
+                    regs.get(value).copied().flatten(),
+                ) {
                     stores.push(ConstStore {
                         pc,
                         addr: b.wrapping_add(offset),
@@ -683,7 +736,11 @@ fn find_constant_stores(
                     });
                 }
             }
-            XtInsn::Write(reg) => regs[reg] = None,
+            XtInsn::Write(reg) => {
+                if let Some(slot) = regs.get_mut(reg) {
+                    *slot = None;
+                }
+            }
             XtInsn::NoWrite | XtInsn::Branch { .. } | XtInsn::Loop { .. } => {}
             XtInsn::Call { preserved, .. } => {
                 for reg in regs.iter_mut().skip(preserved) {
@@ -801,23 +858,33 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
         ));
     }
 
-    let magic = image[0];
+    let magic = image
+        .first()
+        .copied()
+        .ok_or_else(|| "Truncated image header".to_string())?;
     if magic != ESP_IMAGE_HEADER_MAGIC {
         return Err(format!(
             "Invalid image magic {magic:#04x} (expected {ESP_IMAGE_HEADER_MAGIC:#04x})"
         ));
     }
 
-    let segment_count = image[1];
+    let segment_count = image
+        .get(1)
+        .copied()
+        .ok_or_else(|| "Truncated image header".to_string())?;
     if !(1..=16).contains(&segment_count) {
         return Err(format!(
             "Invalid segment count {segment_count} (must be 1..=16)"
         ));
     }
 
-    let header_entry = u32::from_le_bytes([image[4], image[5], image[6], image[7]]);
+    let header_entry = read_u32_le(image, 4)?;
     let entry_addr = entry_override.unwrap_or(header_entry);
-    let hash_appended = match image[23] {
+    let hash_byte = image
+        .get(23)
+        .copied()
+        .ok_or_else(|| "Truncated image header".to_string())?;
+    let hash_appended = match hash_byte {
         0 => false,
         1 => true,
         other => {
@@ -841,18 +908,8 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
                 "Truncated segment {seg_idx} header at offset {offset}"
             ));
         }
-        let load_addr = u32::from_le_bytes([
-            image[offset],
-            image[offset + 1],
-            image[offset + 2],
-            image[offset + 3],
-        ]);
-        let data_len = u32::from_le_bytes([
-            image[offset + 4],
-            image[offset + 5],
-            image[offset + 6],
-            image[offset + 7],
-        ]) as usize;
+        let load_addr = read_u32_le(image, offset)?;
+        let data_len = read_u32_le(image, offset + 4)? as usize;
 
         if !load_addr.is_multiple_of(4) {
             return Err(format!(
@@ -896,7 +953,9 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
         ));
     }
 
-    let actual_chk = image[chk_offset];
+    let actual_chk = image.get(chk_offset).copied().ok_or_else(|| {
+        format!("Image truncated before checksum byte at offset {chk_offset}")
+    })?;
     if actual_chk != xor_chk {
         return Err(format!(
             "Checksum mismatch: computed {xor_chk:#04x}, image has {actual_chk:#04x}"
@@ -910,13 +969,13 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
         let hash_end = hash_start
             .checked_add(32)
             .ok_or_else(|| "Image SHA-256 end offset overflow".to_string())?;
-        if hash_end > image.len() {
-            return Err(format!(
-                "Image truncated before 32-byte SHA-256 digest at offset {hash_start}"
-            ));
-        }
-        let expected_hash = &image[hash_start..hash_end];
-        let computed_hash = Sha256::try_digest(&image[..=chk_offset]).map_err(|e| e.to_string())?;
+        let expected_hash = image.get(hash_start..hash_end).ok_or_else(|| {
+            format!("Image truncated before 32-byte SHA-256 digest at offset {hash_start}")
+        })?;
+        let hashed_slice = image.get(..=chk_offset).ok_or_else(|| {
+            format!("Image truncated before checksum byte at offset {chk_offset}")
+        })?;
+        let computed_hash = Sha256::try_digest(hashed_slice).map_err(|e| e.to_string())?;
         if computed_hash != expected_hash {
             return Err("Appended SHA-256 digest mismatch".to_string());
         }
@@ -1098,21 +1157,24 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
     elf.extend_from_slice(&total_sections_u16.to_le_bytes());
     elf.extend_from_slice(&shstrtab_sec_idx.to_le_bytes());
 
-    for (i, seg) in segments.iter().enumerate() {
-        let seg_flags = regions[i].phdr_flags();
+    for ((seg, region), (&seg_off_u32, &seg_len_u32)) in segments
+        .iter()
+        .zip(regions.iter())
+        .zip(seg_offsets_u32.iter().zip(seg_lens_u32.iter()))
+    {
+        let seg_flags = region.phdr_flags();
 
         elf.extend_from_slice(&PT_LOAD.to_le_bytes());
-        elf.extend_from_slice(&seg_offsets_u32[i].to_le_bytes());
+        elf.extend_from_slice(&seg_off_u32.to_le_bytes());
         elf.extend_from_slice(&seg.load_addr.to_le_bytes());
         elf.extend_from_slice(&seg.load_addr.to_le_bytes());
-        elf.extend_from_slice(&seg_lens_u32[i].to_le_bytes());
-        elf.extend_from_slice(&seg_lens_u32[i].to_le_bytes());
+        elf.extend_from_slice(&seg_len_u32.to_le_bytes());
+        elf.extend_from_slice(&seg_len_u32.to_le_bytes());
         elf.extend_from_slice(&seg_flags.to_le_bytes());
         elf.extend_from_slice(&4u32.to_le_bytes());
     }
 
-    for (i, seg) in segments.iter().enumerate() {
-        let target_off = seg_offsets[i];
+    for (seg, &target_off) in segments.iter().zip(seg_offsets.iter()) {
         while elf.len() < target_off {
             elf.push(0);
         }
@@ -1140,15 +1202,20 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
 
     elf.extend_from_slice(&[0u8; 40]);
 
-    for (i, seg) in segments.iter().enumerate() {
-        let sec_flags = regions[i].shdr_flags();
+    for (((seg, region), &sh_name), (&seg_off_u32, &seg_len_u32)) in segments
+        .iter()
+        .zip(regions.iter())
+        .zip(seg_sh_names.iter())
+        .zip(seg_offsets_u32.iter().zip(seg_lens_u32.iter()))
+    {
+        let sec_flags = region.shdr_flags();
 
-        elf.extend_from_slice(&seg_sh_names[i].to_le_bytes());
+        elf.extend_from_slice(&sh_name.to_le_bytes());
         elf.extend_from_slice(&SHT_PROGBITS.to_le_bytes());
         elf.extend_from_slice(&sec_flags.to_le_bytes());
         elf.extend_from_slice(&seg.load_addr.to_le_bytes());
-        elf.extend_from_slice(&seg_offsets_u32[i].to_le_bytes());
-        elf.extend_from_slice(&seg_lens_u32[i].to_le_bytes());
+        elf.extend_from_slice(&seg_off_u32.to_le_bytes());
+        elf.extend_from_slice(&seg_len_u32.to_le_bytes());
         elf.extend_from_slice(&0u32.to_le_bytes());
         elf.extend_from_slice(&0u32.to_le_bytes());
         elf.extend_from_slice(&4u32.to_le_bytes());
@@ -1202,11 +1269,11 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     let mut entry_override: Option<u32> = None;
 
     let mut i = 0;
-    while i < args.len() {
-        let Some(flag) = args[i].to_str() else {
+    while let Some(arg) = args.get(i) {
+        let Some(flag) = arg.to_str() else {
             return Err(format!(
                 "Invalid non-UTF-8 option '{}' for wrap-esp-image-elf",
-                args[i].to_string_lossy()
+                arg.to_string_lossy()
             ));
         };
         match flag {
@@ -1275,18 +1342,7 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
         input.display(),
         output.display(),
         elf_bytes.len(),
-        entry_override.unwrap_or_else(|| {
-            if image_bytes.len() >= 8 {
-                u32::from_le_bytes([
-                    image_bytes[4],
-                    image_bytes[5],
-                    image_bytes[6],
-                    image_bytes[7],
-                ])
-            } else {
-                0
-            }
-        })
+        entry_override.unwrap_or_else(|| read_u32_le(&image_bytes, 4).unwrap_or(0))
     );
 
     Ok(())
@@ -1338,25 +1394,25 @@ fn parse_elf32_header(elf_bytes: &[u8]) -> Result<Elf32Header, String> {
             elf_bytes.len()
         ));
     }
-    if &elf_bytes[0..4] != b"\x7fELF" {
+    if elf_bytes.get(0..4) != Some(b"\x7fELF") {
         return Err("Invalid ELF magic (expected \\x7fELF)".to_string());
     }
-    if elf_bytes[4] != ELFCLASS32 {
+    let ei_class = elf_bytes.get(4).copied().unwrap_or(0);
+    if ei_class != ELFCLASS32 {
         return Err(format!(
-            "Unsupported ELF class {} (expected ELFCLASS32={ELFCLASS32})",
-            elf_bytes[4]
+            "Unsupported ELF class {ei_class} (expected ELFCLASS32={ELFCLASS32})"
         ));
     }
-    if elf_bytes[5] != ELFDATA2LSB {
+    let ei_data = elf_bytes.get(5).copied().unwrap_or(0);
+    if ei_data != ELFDATA2LSB {
         return Err(format!(
-            "Unsupported ELF endianness {} (expected ELFDATA2LSB={ELFDATA2LSB})",
-            elf_bytes[5]
+            "Unsupported ELF endianness {ei_data} (expected ELFDATA2LSB={ELFDATA2LSB})"
         ));
     }
-    if elf_bytes[6] != EV_CURRENT {
+    let ei_version = elf_bytes.get(6).copied().unwrap_or(0);
+    if ei_version != EV_CURRENT {
         return Err(format!(
-            "Unsupported ELF ident version {} (expected EV_CURRENT={EV_CURRENT})",
-            elf_bytes[6]
+            "Unsupported ELF ident version {ei_version} (expected EV_CURRENT={EV_CURRENT})"
         ));
     }
     let e_type = read_u16_le(elf_bytes, 16)?;
@@ -1464,7 +1520,8 @@ fn validate_shdr_table(hdr: &Elf32Header, file_len: usize) -> Result<(), String>
 }
 
 /// A loadable `PT_LOAD` segment of an ELF32 executable, including `NOLOAD`
-/// segments (`p_filesz == 0 && p_memsz > 0`, which carry an empty `data` slice).
+/// segments (`p_filesz == 0 && p_memsz > 0`, which carry an empty `data`
+/// slice).
 #[derive(Debug, Clone, Copy)]
 struct PtLoad<'a> {
     index: usize,
@@ -1560,8 +1617,9 @@ fn validate_non_overlapping_pt_load(segments: &[PtLoad<'_>]) -> Result<(), Strin
     }
     spans.sort_unstable();
     for pair in spans.windows(2) {
-        let (a_start, a_end, a_idx) = pair[0];
-        let (b_start, b_end, b_idx) = pair[1];
+        let [(a_start, a_end, a_idx), (b_start, b_end, b_idx)] = pair else {
+            continue;
+        };
         if a_end > b_start {
             return Err(format!(
                 "PT_LOAD[{a_idx}] [{a_start:#010x}..{a_end:#010x}) and PT_LOAD[{b_idx}] \
@@ -1572,12 +1630,16 @@ fn validate_non_overlapping_pt_load(segments: &[PtLoad<'_>]) -> Result<(), Strin
     Ok(())
 }
 
-/// ESP32 2nd-stage bootloader IRAM window (`iram_seg` in the crate's `build.rs`).
+/// ESP32 2nd-stage bootloader IRAM window (`iram_seg` in the crate's
+/// `build.rs`).
 pub const BOOTLOADER_IRAM: std::ops::Range<u32> = 0x4007_8000..0x4008_0000;
-/// Lowest DRAM address reserved for the bootloader stack (`_stack_bottom` in `build.rs`).
+/// Lowest DRAM address reserved for the bootloader stack (`_stack_bottom` in
+/// `build.rs`).
 pub const BOOTLOADER_STACK_BOTTOM: u32 = 0x3FFF_5FF0;
-/// ESP32 2nd-stage bootloader DRAM window (`dram_seg` in the crate's `build.rs`:
-/// reserves `0x3FFF_0000..0x3FFF_0030` below and the stack `0x3FFF_5FF0..0x3FFF_8000` above).
+/// ESP32 2nd-stage bootloader DRAM window (`dram_seg` in the crate's
+/// `build.rs`:
+/// reserves `0x3FFF_0000..0x3FFF_0030` below and the stack
+/// `0x3FFF_5FF0..0x3FFF_8000` above).
 pub const BOOTLOADER_DRAM: std::ops::Range<u32> = 0x3FFF_0030..BOOTLOADER_STACK_BOTTOM;
 
 fn padded_len(len: usize) -> Result<usize, String> {
@@ -1628,8 +1690,9 @@ fn validate_bootloader_layout(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<(
 
     spans.sort_unstable();
     for pair in spans.windows(2) {
-        let (a_start, a_end, a_idx) = pair[0];
-        let (b_start, b_end, b_idx) = pair[1];
+        let [(a_start, a_end, a_idx), (b_start, b_end, b_idx)] = pair else {
+            continue;
+        };
         if a_end > b_start {
             return Err(format!(
                 "PT_LOAD[{a_idx}] [{a_start:#010x}..{a_end:#010x}) and PT_LOAD[{b_idx}] \
@@ -1748,7 +1811,7 @@ fn cstr_at(table: &[u8], off: usize) -> Result<&[u8], String> {
         .get(off..)
         .ok_or_else(|| format!("String table offset {off} out of bounds ({})", table.len()))?;
     let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
-    Ok(&tail[..end])
+    Ok(tail.get(..end).unwrap_or(tail))
 }
 
 /// Parsed ELF32 section header (fields used by xtask).
@@ -1835,26 +1898,34 @@ fn section_data<'a>(
 pub fn verify_elf_no_gcc_comment(elf_bytes: &[u8]) -> Result<(), String> {
     let hdr = parse_elf32_header(elf_bytes)?;
     let shdrs = read_section_headers(elf_bytes, &hdr)?;
-    if hdr.e_shstrndx == 0 || hdr.e_shstrndx >= shdrs.len() {
+    let shstr_hdr = shdrs.get(hdr.e_shstrndx).ok_or_else(|| {
+        format!(
+            "Invalid e_shstrndx {} for {} sections",
+            hdr.e_shstrndx,
+            shdrs.len()
+        )
+    })?;
+    if hdr.e_shstrndx == 0 {
         return Err(format!(
             "Invalid e_shstrndx {} for {} sections",
             hdr.e_shstrndx,
             shdrs.len()
         ));
     }
-    if shdrs[hdr.e_shstrndx].sh_type != SHT_STRTAB {
+    if shstr_hdr.sh_type != SHT_STRTAB {
         return Err(format!(
             "e_shstrndx {} has section type {} (expected SHT_STRTAB={SHT_STRTAB})",
-            hdr.e_shstrndx, shdrs[hdr.e_shstrndx].sh_type
+            hdr.e_shstrndx, shstr_hdr.sh_type
         ));
     }
-    let shstrtab = section_data(elf_bytes, &shdrs[hdr.e_shstrndx], ".shstrtab")?;
+    let shstrtab = section_data(elf_bytes, shstr_hdr, ".shstrtab")?;
 
     for sh in &shdrs {
         if sh.flags & SHF_COMPRESSED != 0 {
             let name = String::from_utf8_lossy(cstr_at(shstrtab, sh.name)?).into_owned();
             return Err(format!(
-                "ELF section '{name}' is compressed (SHF_COMPRESSED); cannot verify absence of 'GCC:'"
+                "ELF section '{name}' is compressed (SHF_COMPRESSED); \
+                 cannot verify absence of 'GCC:'"
             ));
         }
         if sh.flags & SHF_ALLOC != 0 {
@@ -2002,11 +2073,11 @@ fn parse_build_bootloader_args(args: &[OsString]) -> Result<Option<BuildBootload
     let mut out_override: Option<PathBuf> = None;
     let mut i = 0;
 
-    while i < args.len() {
-        let Some(flag) = args[i].to_str() else {
+    while let Some(arg) = args.get(i) {
+        let Some(flag) = arg.to_str() else {
             return Err(format!(
                 "Invalid non-UTF-8 option '{}' for build-bootloader",
-                args[i].to_string_lossy()
+                arg.to_string_lossy()
             ));
         };
         match flag {
@@ -2492,13 +2563,20 @@ impl JsonParser<'_> {
                 self.pos += 1;
             }
         }
-        let text = std::str::from_utf8(&self.bytes[start..self.pos])
-            .map_err(|_| self.err("invalid UTF-8 in number"))?;
+        let slice = self
+            .bytes
+            .get(start..self.pos)
+            .ok_or_else(|| self.err("invalid number span"))?;
+        let text = std::str::from_utf8(slice).map_err(|_| self.err("invalid UTF-8 in number"))?;
         Ok(JsonValue::Number(text.to_owned()))
     }
 
     fn literal(&mut self, word: &str, val: JsonValue) -> Result<JsonValue, String> {
-        if self.bytes[self.pos..].starts_with(word.as_bytes()) {
+        if self
+            .bytes
+            .get(self.pos..)
+            .is_some_and(|s| s.starts_with(word.as_bytes()))
+        {
             self.pos += word.len();
             Ok(val)
         } else {
@@ -3231,7 +3309,8 @@ mod tests {
 
     #[test]
     fn gpio16_check_rejects_static_table_only_in_rodata() {
-        // A data-only table like the former gpio16.rs GPIO16_INVARIANT_WORDS: the words
+        // A data-only table like the former gpio16.rs GPIO16_INVARIANT_WORDS:
+        // the words
         // live in a data segment, but no code stores 0x2B00 to the register.
         let table: [u32; 7] = [
             0x3FF4_904C,
@@ -3269,7 +3348,8 @@ mod tests {
             size: len,
         });
         let elf = fx.build();
-        // The table bytes are present in the image, as the old check required ...
+        // The table bytes are present in the image, as the old check required
+        // ...
         assert!(contains_subslice(&elf, b"\x4c\x90\xf4\x3f"));
         assert!(contains_subslice(&elf, b"\x00\x2b\x00\x00"));
         // ... but there is no store, so the new check must fail.
@@ -3597,7 +3677,8 @@ mod tests {
         assert!(pack_esp_bootloader_bin(&last).is_ok());
     }
 
-    /// `(description, e_entry, [(vaddr, flags, len)], expected error fragment)`.
+    /// `(description, e_entry, [(vaddr, flags, len)], expected error
+    /// fragment)`.
     type LayoutCase = (
         &'static str,
         u32,
@@ -3692,13 +3773,18 @@ mod tests {
     fn find_bootloader_executable_uses_cargo_json_artifact() {
         let stdout = concat!(
             "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/crates/esp32-rust-bootloader#0.1.0\",",
-            "\"target\":{\"kind\":[\"custom-build\"],\"name\":\"build-script-build\"},\"executable\":null,\"fresh\":true}\n",
-            "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/crates/esp32-rust-bootloader#0.1.0\",",
-            "\"target\":{\"kind\":[\"lib\"],\"name\":\"esp32_rust_bootloader\"},\"executable\":null,\"fresh\":false}\n",
+            "\"target\":{\"kind\":[\"custom-build\"],\"name\":\"build-script-build\"},",
+            "\"executable\":null,\"fresh\":true}\n",
+            "{\"reason\":\"compiler-artifact\",",
+            "\"package_id\":\"path+file:///w/crates/esp32-rust-bootloader#0.1.0\",",
+            "\"target\":{\"kind\":[\"lib\"],\"name\":\"esp32_rust_bootloader\"},",
+            "\"executable\":null,\"fresh\":false}\n",
             "not json at all\n",
-            "{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file:///w/crates/esp32-rust-bootloader#0.1.0\",",
+            "{\"reason\":\"compiler-artifact\",",
+            "\"package_id\":\"path+file:///w/crates/esp32-rust-bootloader#0.1.0\",",
             "\"target\":{\"kind\":[\"bin\"],\"name\":\"esp32-rust-bootloader\"},",
-            "\"executable\":\"C:\\\\custom tgt\\\\xtensa-esp32-none-elf\\\\release\\\\esp32-rust-bootloader\",\"fresh\":false}\n",
+            "\"executable\":\"C:\\\\custom tgt\\\\xtensa-esp32-none-elf\\\\",
+            "release\\\\esp32-rust-bootloader\",\"fresh\":false}\n",
             "{\"reason\":\"build-finished\",\"success\":true}\n",
         );
         let art = find_bootloader_executable(stdout).expect("artifact");
@@ -3712,8 +3798,12 @@ mod tests {
         assert!(find_bootloader_executable(none).is_err());
 
         let dup = concat!(
-            "{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"esp32-rust-bootloader\"},\"executable\":\"/a/x\",\"fresh\":true}\n",
-            "{\"reason\":\"compiler-artifact\",\"target\":{\"kind\":[\"bin\"],\"name\":\"esp32-rust-bootloader\"},\"executable\":\"/b/x\",\"fresh\":true}\n",
+            "{\"reason\":\"compiler-artifact\",",
+            "\"target\":{\"kind\":[\"bin\"],\"name\":\"esp32-rust-bootloader\"},",
+            "\"executable\":\"/a/x\",\"fresh\":true}\n",
+            "{\"reason\":\"compiler-artifact\",",
+            "\"target\":{\"kind\":[\"bin\"],\"name\":\"esp32-rust-bootloader\"},",
+            "\"executable\":\"/b/x\",\"fresh\":true}\n",
         );
         assert!(find_bootloader_executable(dup).is_err());
     }
@@ -4117,7 +4207,8 @@ mod tests {
             decode_xtensa(&break_n, 0, IRAM).expect("break.n").1,
             XtInsn::ClobberAll
         );
-        // NOP.N with s=0 (0xF03D) is NoWrite; s=1 (0xF13D) is reserved -> ClobberAll.
+        // NOP.N with s=0 (0xF03D) is NoWrite; s=1 (0xF13D) is reserved ->
+        // ClobberAll.
         let nop_n = ins16(0xF03D);
         assert_eq!(
             decode_xtensa(&nop_n, 0, IRAM).expect("nop.n").1,
@@ -4128,7 +4219,8 @@ mod tests {
             decode_xtensa(&bad_nop_n, 0, IRAM).expect("bad nop.n").1,
             XtInsn::ClobberAll
         );
-        // Reserved SYNC encoding (r=2, s=1, t=12) -> ClobberAll; valid MEMW (r=2, s=0, t=12) -> NoWrite.
+        // Reserved SYNC encoding (r=2, s=1, t=12) -> ClobberAll; valid MEMW
+        // (r=2, s=0, t=12) -> NoWrite.
         let bad_sync = ins24(0x21C0);
         assert_eq!(
             decode_xtensa(&bad_sync, 0, IRAM).expect("bad sync").1,
@@ -4144,7 +4236,8 @@ mod tests {
             XtInsn::NoWrite
         );
 
-        // Reserved SLLI with op2=0, t=0 (shift=32) must clobber instead of fabricating 0.
+        // Reserved SLLI with op2=0, t=0 (shift=32) must clobber instead of
+        // fabricating 0.
         let reserved_slli = ins24((1 << 16) | (2 << 12) | (2 << 8));
         assert_eq!(
             decode_xtensa(&reserved_slli, 0, IRAM)
@@ -4153,7 +4246,8 @@ mod tests {
             XtInsn::ClobberAll
         );
 
-        // Direct intra-function CALL8 targeting a mid-instruction address fails closed.
+        // Direct intra-function CALL8 targeting a mid-instruction address fails
+        // closed.
         let mid_call = fixture_with_function(
             INIT_SYM,
             &[IO_MUX_GPIO16_REG_ADDR, GPIO16_PULLUP_CFG_VALUE],
@@ -4161,7 +4255,9 @@ mod tests {
                 let mut c = Vec::new();
                 c.extend_from_slice(&x_entry_a1_32()); // pc+0..3
                 let call_pc = pc + c.len() as u32; // pc+3
-                                                   // Next instruction starts at pc+6 (3 bytes); target pc+8 is mid-instruction!
+                                                   // Next instruction starts at
+                                                   // pc+6 (3 bytes); target
+                                                   // pc+8 is mid-instruction!
                 c.extend_from_slice(&x_call8(call_pc, pc + 8));
                 c.extend_from_slice(&x_l32r(8, pc + c.len() as u32, lit(0))); // pc+6..9
                 c.extend_from_slice(&x_l32r(9, pc + c.len() as u32, lit(1)));
@@ -4173,7 +4269,8 @@ mod tests {
         let err = verify_gpio16_pullup_in_elf(&mid_call).expect_err("mid-insn call8 target");
         assert!(err.contains("instruction boundary"), "{err}");
 
-        // Direct intra-function CALL8 targeting a valid boundary resets registers at that label.
+        // Direct intra-function CALL8 targeting a valid boundary resets
+        // registers at that label.
         let local_call = fixture_with_function(
             INIT_SYM,
             &[IO_MUX_GPIO16_REG_ADDR, GPIO16_PULLUP_CFG_VALUE],
@@ -4183,7 +4280,10 @@ mod tests {
                 c.extend_from_slice(&x_l32r(2, pc + c.len() as u32, lit(0))); // pc+3..6
                 c.extend_from_slice(&x_l32r(3, pc + c.len() as u32, lit(1))); // pc+6..9
                 let call_pc = pc + c.len() as u32; // pc+9
-                                                   // Target pc+12 (aligned to 4: pc is IRAM+8 which is 4-byte aligned, so pc+12 is aligned)
+                                                   // Target pc+12 (aligned to
+                                                   // 4: pc is IRAM+8 which is
+                                                   // 4-byte aligned, so pc+12
+                                                   // is aligned)
                 c.extend_from_slice(&x_call8(call_pc, pc + 12)); // pc+9..12
                 c.extend_from_slice(&x_s32i(3, 2, 0)); // pc+12..15 (call target -> regs reset!)
                 c.extend_from_slice(&x_retw_n());
@@ -4211,7 +4311,8 @@ mod tests {
         let err = wrap_esp_image_to_elf(&wraps, None).expect_err("32-bit wraparound");
         assert!(err.contains("wraps past 32-bit"), "{err}");
 
-        // Segment reaching exact u32::MAX + 1 assigns section 1 for entry_addr == u32::MAX.
+        // Segment reaching exact u32::MAX + 1 assigns section 1 for entry_addr
+        // == u32::MAX.
         let top_img = build_raw_esp_image(0xFFFF_FFFF, 0, &[(0xFFFF_FFFC, &[1, 2, 3, 4])]);
         let top_elf = wrap_esp_image_to_elf(&top_img, None).expect("exact top of 32-bit space");
         let hdr = parse_elf32_header(&top_elf).expect("hdr");
@@ -4371,7 +4472,8 @@ mod tests {
             data: &data,
         };
 
-        // Exact end of the 32-bit address space [0xFFFF_FFFC..=0xFFFF_FFFF] is valid.
+        // Exact end of the 32-bit address space [0xFFFF_FFFC..=0xFFFF_FFFF] is
+        // valid.
         assert_eq!(segment_slice(&seg, 0xFFFF_FFFC, 4), Some(&data[12..16]));
         assert_eq!(segment_slice(&seg, 0xFFFF_FFFF, 1), Some(&data[15..16]));
         assert_eq!(segment_slice(&seg, 0xFFFF_FFF0, 16), Some(&data[0..16]));
@@ -4385,8 +4487,10 @@ mod tests {
         assert_eq!(read_loaded_u32(&[seg], 0xFFFF_FFFC), Some(0xAAAA_AAAA));
     }
 
-    /// Builds a minimal ELF32 with explicit `(vaddr, flags, filesz, memsz)` `PT_LOAD`
-    /// program headers (supporting `NOLOAD` segments where `filesz == 0 && memsz > 0`).
+    /// Builds a minimal ELF32 with explicit `(vaddr, flags, filesz, memsz)`
+    /// `PT_LOAD`
+    /// program headers (supporting `NOLOAD` segments where `filesz == 0 &&
+    /// memsz > 0`).
     fn layout_elf_with_memsz(entry: u32, segs: &[(u32, u32, usize, u32)]) -> Vec<u8> {
         let phnum = segs.len();
         let mut elf = vec![0u8; ELF_EHDR_SIZE + phnum * ELF_PHDR_SIZE];
@@ -4447,7 +4551,8 @@ mod tests {
 
     #[test]
     fn packer_validates_noload_segments_and_enforces_dram_stack_and_floor_bounds() {
-        // Valid IRAM + DRAM data + NOLOAD .bss ending exactly at BOOTLOADER_STACK_BOTTOM
+        // Valid IRAM + DRAM data + NOLOAD .bss ending exactly at
+        // BOOTLOADER_STACK_BOTTOM
         // (plus a zero-sized dummy PT_LOAD that is ignored).
         let valid_noload = layout_elf_with_memsz(
             0x4007_8000,

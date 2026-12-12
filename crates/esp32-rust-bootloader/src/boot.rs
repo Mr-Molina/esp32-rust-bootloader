@@ -54,21 +54,41 @@ use crate::gpio16::GpioMmio;
 #[cfg(target_arch = "xtensa")]
 use crate::gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 use crate::image_verify::verify_app_image;
+use crate::mmu_jump::evaluate_wake_stub;
 use crate::mmu_jump::load_ram_and_map_mmu;
 use crate::mmu_jump::BootJumpError;
 use crate::mmu_jump::CacheMaskControl;
 use crate::mmu_jump::RamSink;
+use crate::mmu_jump::WakeStubDecision;
+use crate::mmu_jump::WakeStubSource;
 #[cfg(target_arch = "xtensa")]
-use crate::mmu_jump::{jump_to_entry, XtensaDportMask, XtensaRamSink};
-use crate::otadata::commit_pending_verify;
-use crate::otadata::select_otadata;
+use crate::mmu_jump::{
+    jump_to_entry, jump_to_wake_stub, XtensaDportMask, XtensaRamSink, XtensaWakeStubSource,
+};
+use crate::otadata::commit_pending_verify_with_encryption;
+use crate::otadata::select_otadata_with_encryption;
+use crate::otadata::BootCandidate;
 use crate::otadata::OtaSelectError;
+use crate::otadata::OtaSelection;
 use crate::partitions::parse_partition_table;
 use crate::partitions::PartitionError;
+use crate::partitions::PartitionLayout;
+use crate::partitions::PartitionSpan;
+use crate::partitions::PARTITION_TABLE_OFFSET;
+use crate::rom_boundary::is_flash_encryption_enabled;
+use crate::rom_boundary::next_flash_crypt_cnt_bit;
+use crate::rom_boundary::AlignedSectorBuf;
 use crate::rom_boundary::CacheControl;
+use crate::rom_boundary::EfuseControl;
+use crate::rom_boundary::FlashError;
 use crate::rom_boundary::FlashIo;
+use crate::rom_boundary::NoopEfuse;
+use crate::rom_boundary::BOOTLOADER_FLASH_OFFSET;
+use crate::rom_boundary::BOOTLOADER_REGION_SIZE;
+use crate::rom_boundary::EFUSE_FLASH_CRYPT_CONFIG_MAX;
+use crate::rom_boundary::FLASH_SECTOR_SIZE;
 #[cfg(target_arch = "xtensa")]
-use crate::rom_boundary::{RomCache, RomFlash};
+use crate::rom_boundary::{RomCache, RomEfuse, RomFlash};
 use crate::wdt::configure_watchdogs_and_isolation;
 use crate::wdt::record_boot_stage;
 use crate::wdt::rtc_wdt_feed;
@@ -78,7 +98,8 @@ use crate::wdt::WdtReg;
 #[cfg(target_arch = "xtensa")]
 use crate::wdt::{configure_brownout_and_isolation, hold_app_cpu_in_reset, XtensaWdtMmio};
 
-/// Breadcrumb recorded in `BOOT_BREADCRUMB_REG` (`RTC_CNTL_STORE0`) after early hardware setup.
+/// Breadcrumb recorded in `BOOT_BREADCRUMB_REG` (`RTC_CNTL_STORE0`) after early
+/// hardware setup.
 pub const BOOT_STAGE_EARLY_HW: u32 = 0xB007_0001;
 
 /// Breadcrumb recorded after partition table parsing succeeds.
@@ -134,6 +155,9 @@ pub const BOOT_FAIL_NO_BOOTABLE_IMAGE: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRU
 
 /// Failure: bootloader panic handler was invoked before reset.
 pub const BOOT_FAIL_PANIC: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x07;
+
+/// Failure: flash encryption eFuse setup or migration failed.
+pub const BOOT_FAIL_FLASH_ENCRYPTION: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x08;
 
 /// Returns `code` with the candidate `index` placed in bits `12:8`.
 ///
@@ -209,6 +233,128 @@ pub enum BootError {
     IntegrityFault,
     /// Early clock or flash attach hardware initialization failed.
     HardwareInit,
+    /// Flash encryption eFuse setup or sector migration failed.
+    FlashEncryptionFailed,
+    /// First-boot flash encryption finished; caller must reset into encrypted
+    /// mode.
+    FlashEncryptionRebootRequired,
+}
+
+/// First-boot flash encryption policy when `FLASH_CRYPT_CNT` parity is even.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BootEncryptionPolicy {
+    /// Leave plaintext flash unencrypted when `FLASH_CRYPT_CNT` is even.
+    Disabled,
+    /// Encrypt flash in-place and burn `FLASH_CRYPT_CNT` when parity is even.
+    EnforceFirstBoot,
+}
+
+/// Result of evaluating or migrating flash encryption state during boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashEncryptionStatus {
+    /// Flash encryption is disabled (`FLASH_CRYPT_CNT` even, policy disabled).
+    Disabled,
+    /// Flash encryption is already active (`FLASH_CRYPT_CNT` odd).
+    AlreadyEncrypted,
+    /// First-boot migration encrypted flash and burned `FLASH_CRYPT_CNT`.
+    MigratedAndRebootRequired,
+}
+
+/// Compile-time UART0 boot log verbosity level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum BootLogLevel {
+    /// No UART0 boot log output (`log-none`).
+    None = 0,
+    /// Emit only fatal/error boot messages (`log-error`).
+    Error = 1,
+    /// Emit informational boot progress and error messages (`log-info`).
+    Info = 2,
+}
+
+/// Active compile-time boot log level selected via Cargo features.
+///
+/// Precedence when multiple features are enabled (e.g. `--all-features`):
+/// `log-info` > `log-error` > `log-none`.
+pub const ACTIVE_BOOT_LOG_LEVEL: BootLogLevel = if cfg!(feature = "log-info") {
+    BootLogLevel::Info
+} else if cfg!(feature = "log-error") {
+    BootLogLevel::Error
+} else {
+    BootLogLevel::None
+};
+
+/// Sink for compile-time gated UART0 boot-status messages.
+pub trait BootLogSink {
+    /// Emits a boot-status message line at the given `level`.
+    fn log_boot(&mut self, level: BootLogLevel, msg: &str);
+}
+
+/// Zero-overhead no-op boot log sink for disabled logging or host calls.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopBootLog;
+
+impl BootLogSink for NoopBootLog {
+    #[inline(always)]
+    fn log_boot(&mut self, _level: BootLogLevel, _msg: &str) {}
+}
+
+#[inline(always)]
+fn emit_boot_log<L: BootLogSink>(log: &mut L, level: BootLogLevel, msg: &str) {
+    let enabled = matches!(
+        (ACTIVE_BOOT_LOG_LEVEL, level),
+        (BootLogLevel::Info, BootLogLevel::Info | BootLogLevel::Error)
+            | (BootLogLevel::Error, BootLogLevel::Error)
+    );
+    if enabled {
+        log.log_boot(level, msg);
+    }
+}
+
+#[cfg(all(target_arch = "xtensa", any(feature = "log-error", feature = "log-info")))]
+// JUSTIFICATION: Mask ROM UART0 formatted print emits boot status lines when
+// `log-error` or `log-info` is enabled.
+// SAFETY: Matches ESP32 Mask ROM `int ets_printf(const char *fmt, ...)` symbol
+// provided by `linkall.x` (`0x40007d54`).
+extern "C" {
+    fn ets_printf(fmt: *const core::ffi::c_char, ...) -> i32;
+}
+
+#[cfg(target_arch = "xtensa")]
+struct RomBootLog;
+
+#[cfg(target_arch = "xtensa")]
+impl BootLogSink for RomBootLog {
+    #[inline(always)]
+    fn log_boot(&mut self, _level: BootLogLevel, msg: &str) {
+        #[cfg(any(feature = "log-error", feature = "log-info"))]
+        {
+            const FMT: &[u8] = b"%s\n\0";
+            let mut buf = [0u8; 64];
+            let src = msg.as_bytes();
+            let max_copy = buf.len().saturating_sub(1);
+            let len = src.len().min(max_copy);
+            if let (Some(dst_slice), Some(src_slice)) = (buf.get_mut(..len), src.get(..len)) {
+                dst_slice.copy_from_slice(src_slice);
+            }
+            if let Some(nul) = buf.get_mut(len) {
+                *nul = 0;
+            }
+            // JUSTIFICATION: Emit compile-time gated boot status line over
+            // UART0 via Mask ROM `ets_printf`.
+            // SAFETY: `FMT` is a static NUL-terminated `"%s\n"` format string
+            // and `buf` is a NUL-terminated stack byte array.
+            unsafe {
+                let _ = ets_printf(
+                    FMT.as_ptr().cast::<core::ffi::c_char>(),
+                    buf.as_ptr().cast::<core::ffi::c_char>(),
+                );
+            }
+        }
+        #[cfg(not(any(feature = "log-error", feature = "log-info")))]
+        {
+            let _ = msg;
+        }
+    }
 }
 
 impl From<PartitionError> for BootError {
@@ -223,6 +369,323 @@ impl From<OtaSelectError> for BootError {
     fn from(err: OtaSelectError) -> Self {
         Self::OtaSelect(err)
     }
+}
+
+/// Mutable hardware trait references required by [`prepare_boot_image_with_log`].
+pub struct BootHw<'a, G, W, K, F, C, R, D> {
+    /// GPIO16 PSRAM CS# MMIO interface.
+    pub gpio: &'a mut G,
+    /// Watchdog and reset-breadcrumb MMIO interface.
+    pub wdt: &'a mut W,
+    /// Clock and UART0 baud MMIO interface.
+    pub clk: &'a mut K,
+    /// Mask ROM SPI flash I/O interface.
+    pub flash: &'a mut F,
+    /// Mask ROM flash cache and UART0 flush interface.
+    pub cache: &'a mut C,
+    /// Verified application RAM load sink.
+    pub ram: &'a mut R,
+    /// DPORT cache MMU mask interface.
+    pub dport: &'a mut D,
+}
+
+/// Active-low GPIO strap configuration sampled before `select_otadata` to
+/// force a `Factory` or `Test` application partition boot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct BootStrapConfig {
+    /// Optional GPIO pin (`0..=39`) that forces a `Factory` boot when low.
+    pub factory_gpio: Option<u8>,
+    /// Optional GPIO pin (`0..=39`) that forces a `Test` boot when low.
+    pub test_gpio: Option<u8>,
+}
+
+impl BootStrapConfig {
+    /// Default configuration with both GPIO boot triggers disabled.
+    pub const NONE: Self = Self {
+        factory_gpio: None,
+        test_gpio: None,
+    };
+}
+
+/// Extension hooks for board-specific early initialization (such as PMIC
+/// power rails or custom pin setup) without forking the bootloader.
+pub trait BoardInitHooks {
+    /// Runs before bootloader hardware initialization (`GPIO16`, watchdogs,
+    /// clocks, and flash/partition setup).
+    fn before_init(&mut self) {}
+
+    /// Runs after bootloader hardware initialization and application image
+    /// verification succeed, immediately before jumping to the application.
+    fn after_init(&mut self) {}
+}
+
+/// Default zero-sized no-op implementation of [`BoardInitHooks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NoopBoardHooks;
+
+impl BoardInitHooks for NoopBoardHooks {}
+
+fn sample_strap_override<G: GpioMmio>(
+    gpio: &mut G,
+    layout: &PartitionLayout,
+    strap: BootStrapConfig,
+) -> Option<(PartitionSpan, &'static str)> {
+    if let (Some(pin), Some(test_span)) = (strap.test_gpio, layout.test) {
+        if gpio.read_gpio_level(pin) == Some(false) {
+            return Some((test_span, "I: boot: strap test"));
+        }
+    }
+    if let (Some(pin), Some(factory_span)) = (strap.factory_gpio, layout.factory) {
+        if gpio.read_gpio_level(pin) == Some(false) {
+            return Some((factory_span, "I: boot: strap factory"));
+        }
+    }
+    None
+}
+
+fn encrypt_span_in_place<F: FlashIo>(
+    flash: &mut F,
+    offset: u32,
+    size: u32,
+    boot_region: bool,
+    skip_if_erased: bool,
+    require_magic: Option<&[u8]>,
+    sector_buf: &mut AlignedSectorBuf,
+) -> Result<(), FlashError> {
+    let sector_size = FLASH_SECTOR_SIZE as u32;
+    if size == 0 || (offset & (sector_size - 1)) != 0 || (size & (sector_size - 1)) != 0 {
+        return Err(FlashError::UnalignedLength);
+    }
+    let end = offset.checked_add(size).ok_or(FlashError::OutOfBounds)?;
+    let mut cur = offset;
+    let mut is_first = true;
+    while cur < end {
+        flash.read(cur, &mut sector_buf.bytes)?;
+        if is_first {
+            is_first = false;
+            if let Some(magic) = require_magic {
+                if sector_buf.bytes.get(..magic.len()) != Some(magic) {
+                    return Ok(());
+                }
+            }
+        }
+        if skip_if_erased && sector_buf.bytes.iter().all(|&b| b == 0xFF) {
+            cur = cur.checked_add(sector_size).ok_or(FlashError::OutOfBounds)?;
+            continue;
+        }
+        let sec_idx = cur / sector_size;
+        if boot_region {
+            flash.erase_sector_for_encryption(sec_idx)?;
+            flash.write_encrypted_boot_region(cur, &sector_buf.bytes)?;
+        } else {
+            flash.erase_sector(sec_idx)?;
+            flash.write_encrypted(cur, &sector_buf.bytes)?;
+        }
+        cur = cur.checked_add(sector_size).ok_or(FlashError::OutOfBounds)?;
+    }
+    Ok(())
+}
+
+/// Checks `FLASH_CRYPT_CNT` and performs power-loss-safe first-boot in-place
+/// flash encryption when `policy` is [`BootEncryptionPolicy::EnforceFirstBoot`].
+///
+/// # Errors
+///
+/// Returns [`BootError::FlashEncryptionFailed`] if `FLASH_CRYPT_CNT` is
+/// saturated (`0x7F`), eFuse burning fails, or sector encryption fails.
+pub fn ensure_flash_encryption<F: FlashIo, E: EfuseControl, W: WdtMmio, L: BootLogSink>(
+    flash: &mut F,
+    efuse: &mut E,
+    wdt: &mut W,
+    log: &mut L,
+    layout: &PartitionLayout,
+    policy: BootEncryptionPolicy,
+) -> Result<FlashEncryptionStatus, BootError> {
+    let cnt = efuse.read_flash_crypt_cnt();
+    if is_flash_encryption_enabled(cnt) {
+        emit_boot_log(log, BootLogLevel::Info, "I: boot: flash enc on");
+        return Ok(FlashEncryptionStatus::AlreadyEncrypted);
+    }
+    if matches!(policy, BootEncryptionPolicy::Disabled) {
+        return Ok(FlashEncryptionStatus::Disabled);
+    }
+    let Some(next_bit) = next_flash_crypt_cnt_bit(cnt) else {
+        return Err(BootError::FlashEncryptionFailed);
+    };
+    if efuse.read_flash_crypt_config() != EFUSE_FLASH_CRYPT_CONFIG_MAX {
+        efuse
+            .burn_flash_crypt_config(EFUSE_FLASH_CRYPT_CONFIG_MAX)
+            .map_err(|_| BootError::FlashEncryptionFailed)?;
+    }
+    let mut sector_buf = AlignedSectorBuf::new();
+    let app_magic = [0xE9u8];
+    let app_spans = [layout.factory, layout.test];
+    for span in app_spans.into_iter().flatten() {
+        rtc_wdt_feed(wdt);
+        encrypt_span_in_place(
+            flash,
+            span.offset,
+            span.size,
+            false,
+            true,
+            Some(&app_magic),
+            &mut sector_buf,
+        )
+        .map_err(|_| BootError::FlashEncryptionFailed)?;
+    }
+    for span in layout.ota_slots.iter().flatten() {
+        rtc_wdt_feed(wdt);
+        encrypt_span_in_place(
+            flash,
+            span.offset,
+            span.size,
+            false,
+            true,
+            Some(&app_magic),
+            &mut sector_buf,
+        )
+        .map_err(|_| BootError::FlashEncryptionFailed)?;
+    }
+    for span in layout
+        .encrypted_data
+        .iter()
+        .take(layout.encrypted_data_count as usize)
+        .flatten()
+    {
+        rtc_wdt_feed(wdt);
+        encrypt_span_in_place(
+            flash,
+            span.offset,
+            span.size,
+            false,
+            true,
+            None,
+            &mut sector_buf,
+        )
+        .map_err(|_| BootError::FlashEncryptionFailed)?;
+    }
+    if let Some(otadata) = layout.otadata {
+        rtc_wdt_feed(wdt);
+        encrypt_span_in_place(
+            flash,
+            otadata.offset,
+            otadata.size,
+            false,
+            true,
+            None,
+            &mut sector_buf,
+        )
+        .map_err(|_| BootError::FlashEncryptionFailed)?;
+    }
+    let part_magic = [0xAAu8, 0x50u8];
+    rtc_wdt_feed(wdt);
+    encrypt_span_in_place(
+        flash,
+        PARTITION_TABLE_OFFSET,
+        FLASH_SECTOR_SIZE as u32,
+        true,
+        false,
+        Some(&part_magic),
+        &mut sector_buf,
+    )
+    .map_err(|_| BootError::FlashEncryptionFailed)?;
+
+    rtc_wdt_feed(wdt);
+    encrypt_span_in_place(
+        flash,
+        BOOTLOADER_FLASH_OFFSET,
+        BOOTLOADER_REGION_SIZE,
+        true,
+        false,
+        Some(&app_magic),
+        &mut sector_buf,
+    )
+    .map_err(|_| BootError::FlashEncryptionFailed)?;
+
+    efuse
+        .burn_flash_crypt_cnt_bit(next_bit)
+        .map_err(|_| BootError::FlashEncryptionFailed)?;
+    emit_boot_log(log, BootLogLevel::Info, "I: boot: flash enc done");
+    Ok(FlashEncryptionStatus::MigratedAndRebootRequired)
+}
+
+fn boot_candidates<G, W, K, F, C, R, D, L>(
+    hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
+    log: &mut L,
+    candidates: &[Option<BootCandidate>],
+    sel_for_commit: Option<&OtaSelection>,
+    mut flags: u32,
+    encrypted: bool,
+) -> Result<u32, BootError>
+where
+    W: WdtMmio,
+    F: FlashIo,
+    C: CacheControl,
+    R: RamSink,
+    D: CacheMaskControl,
+    L: BootLogSink,
+{
+    for (index, slot) in candidates.iter().enumerate() {
+        let Some(cand) = slot else {
+            continue;
+        };
+        // Each candidate gets a full RTC WDT budget for verify + load.
+        rtc_wdt_feed(hw.wdt);
+
+        let failure = match verify_app_image(hw.flash, cand.span.offset, cand.span.size) {
+            Ok(verified) => {
+                match load_ram_and_map_mmu(hw.flash, hw.cache, hw.ram, hw.dport, &verified) {
+                    Ok(()) => {
+                        if let Some(commit) =
+                            sel_for_commit.and_then(|sel| sel.pending_verify_for(cand))
+                        {
+                            if commit_pending_verify_with_encryption(hw.flash, &commit, encrypted)
+                                .is_err()
+                            {
+                                flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
+                            }
+                        }
+                        record_boot_stage(hw.wdt, BOOT_STAGE_IMAGE_LOADED | flags);
+                        emit_boot_log(log, BootLogLevel::Info, "I: boot: img ok");
+                        return Ok(verified.entry_addr());
+                    }
+                    Err(BootJumpError::IntegrityMismatch) => {
+                        // TOCTOU flash tampering detected after RAM scrubbing:
+                        // fail immediately so the caller resets instead of
+                        // falling through in-place.
+                        record_boot_stage(
+                            hw.wdt,
+                            candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, index) | flags,
+                        );
+                        emit_boot_log(log, BootLogLevel::Error, "E: boot: load");
+                        return Err(BootError::IntegrityFault);
+                    }
+                    Err(_) => {
+                        emit_boot_log(log, BootLogLevel::Error, "E: boot: load");
+                        BOOT_FAIL_LOAD_MAP
+                    }
+                }
+            }
+            Err(_) => {
+                emit_boot_log(log, BootLogLevel::Error, "E: boot: verify");
+                BOOT_FAIL_VERIFY
+            }
+        };
+
+        // Deliberately no otadata write here: like ESP-IDF, a verify/load
+        // failure only falls through to the next candidate. Persisting it
+        // (e.g. marking the slot Invalid or committing PendingVerify before
+        // verification) would let a single transient flash read error
+        // permanently brick or downgrade a valid image. Rollback of
+        // unconfirmed updates is handled by PendingVerify -> Aborted in
+        // otadata selection, while New -> PendingVerify is persisted only
+        // after the matching candidate verifies and loads cleanly.
+        record_boot_stage(hw.wdt, candidate_breadcrumb(failure, index) | flags);
+    }
+
+    record_boot_stage(hw.wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | flags);
+    emit_boot_log(log, BootLogLevel::Error, "E: boot: no img");
+    Err(BootError::NoBootableImage)
 }
 
 /// Orchestrates the 2nd-stage bootloader sequence and returns the verified
@@ -258,25 +721,180 @@ where
     R: RamSink,
     D: CacheMaskControl,
 {
+    #[cfg(target_arch = "xtensa")]
+    let mut log = RomBootLog;
+    #[cfg(not(target_arch = "xtensa"))]
+    let mut log = NoopBootLog;
+    let mut hw = BootHw {
+        gpio,
+        wdt,
+        clk,
+        flash,
+        cache,
+        ram,
+        dport,
+    };
+    prepare_boot_image_with_log(&mut hw, &mut log)
+}
+
+/// Orchestrates the 2nd-stage bootloader sequence with a custom [`BootLogSink`]
+/// and returns the verified application entry point address.
+///
+/// # Errors
+///
+/// Same error contract as [`prepare_boot_image`].
+pub fn prepare_boot_image_with_log<G, W, K, F, C, R, D, L>(
+    hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
+    log: &mut L,
+) -> Result<u32, BootError>
+where
+    G: GpioMmio,
+    W: WdtMmio,
+    K: ClockMmio,
+    F: FlashIo,
+    C: CacheControl,
+    R: RamSink,
+    D: CacheMaskControl,
+    L: BootLogSink,
+{
+    prepare_boot_image_with_config(hw, log, BootStrapConfig::NONE)
+}
+
+/// Orchestrates the 2nd-stage bootloader sequence with a custom [`BootLogSink`]
+/// and [`BootStrapConfig`], returning the verified application entry point.
+///
+/// # Errors
+///
+/// Same error contract as [`prepare_boot_image`].
+pub fn prepare_boot_image_with_config<G, W, K, F, C, R, D, L>(
+    hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
+    log: &mut L,
+    strap: BootStrapConfig,
+) -> Result<u32, BootError>
+where
+    G: GpioMmio,
+    W: WdtMmio,
+    K: ClockMmio,
+    F: FlashIo,
+    C: CacheControl,
+    R: RamSink,
+    D: CacheMaskControl,
+    L: BootLogSink,
+{
+    prepare_boot_image_with_hooks(hw, log, strap, &mut NoopBoardHooks)
+}
+
+/// Orchestrates the 2nd-stage bootloader sequence with a custom
+/// [`BootLogSink`], [`BootStrapConfig`], and [`BoardInitHooks`], returning the
+/// verified application entry point.
+///
+/// # Errors
+///
+/// Same error contract as [`prepare_boot_image`].
+pub fn prepare_boot_image_with_hooks<G, W, K, F, C, R, D, L, H>(
+    hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
+    log: &mut L,
+    strap: BootStrapConfig,
+    hooks: &mut H,
+) -> Result<u32, BootError>
+where
+    G: GpioMmio,
+    W: WdtMmio,
+    K: ClockMmio,
+    F: FlashIo,
+    C: CacheControl,
+    R: RamSink,
+    D: CacheMaskControl,
+    L: BootLogSink,
+    H: BoardInitHooks,
+{
+    prepare_boot_image_with_encryption(
+        hw,
+        &mut NoopEfuse,
+        log,
+        strap,
+        BootEncryptionPolicy::Disabled,
+        hooks,
+    )
+}
+
+/// Orchestrates the 2nd-stage bootloader sequence with eFuse flash-encryption
+/// checking/migration, returning the verified application entry point.
+///
+/// # Errors
+///
+/// Same error contract as [`prepare_boot_image`], plus
+/// [`BootError::FlashEncryptionFailed`] and
+/// [`BootError::FlashEncryptionRebootRequired`].
+pub fn prepare_boot_image_with_encryption<G, W, K, F, C, R, D, E, L, H>(
+    hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
+    efuse: &mut E,
+    log: &mut L,
+    strap: BootStrapConfig,
+    enc_policy: BootEncryptionPolicy,
+    hooks: &mut H,
+) -> Result<u32, BootError>
+where
+    G: GpioMmio,
+    W: WdtMmio,
+    K: ClockMmio,
+    F: FlashIo,
+    C: CacheControl,
+    R: RamSink,
+    D: CacheMaskControl,
+    E: EfuseControl,
+    L: BootLogSink,
+    H: BoardInitHooks,
+{
+    hooks.before_init();
     // On Xtensa, `run_xtensa_boot` and `attach_flash_4mb_dio` already drove
     // GPIO16; re-asserting the same idempotent configuration here keeps this
     // function self-contained for host use and is harmless on hardware.
-    init_gpio16_psram_cs(gpio);
-    configure_watchdogs_and_isolation(wdt);
-    record_boot_stage(wdt, BOOT_STAGE_EARLY_HW);
+    init_gpio16_psram_cs(hw.gpio);
+    configure_watchdogs_and_isolation(hw.wdt);
+    record_boot_stage(hw.wdt, BOOT_STAGE_EARLY_HW);
+    emit_boot_log(log, BootLogLevel::Info, "I: boot: early hw");
 
-    configure_ticks_apb(clk, 40, 80, 80);
+    configure_ticks_apb(hw.clk, 40, 80, 80);
 
-    let layout = match parse_partition_table(flash) {
+    let layout = match parse_partition_table(hw.flash) {
         Ok(layout) => layout,
         Err(err) => {
-            record_boot_stage(wdt, BOOT_FAIL_PARTITION_TABLE);
+            record_boot_stage(hw.wdt, BOOT_FAIL_PARTITION_TABLE);
+            emit_boot_log(log, BootLogLevel::Error, "E: boot: part");
             return Err(err.into());
         }
     };
-    record_boot_stage(wdt, BOOT_STAGE_PARTITION_OK);
+    record_boot_stage(hw.wdt, BOOT_STAGE_PARTITION_OK);
+    emit_boot_log(log, BootLogLevel::Info, "I: boot: part ok");
 
-    let sel = match select_otadata(flash, &layout) {
+    let enc_status =
+        match ensure_flash_encryption(hw.flash, efuse, hw.wdt, log, &layout, enc_policy) {
+        Ok(status) => status,
+        Err(err) => {
+            record_boot_stage(hw.wdt, BOOT_FAIL_FLASH_ENCRYPTION);
+            emit_boot_log(log, BootLogLevel::Error, "E: boot: flash enc");
+            return Err(err);
+        }
+    };
+    if matches!(enc_status, FlashEncryptionStatus::MigratedAndRebootRequired) {
+        return Err(BootError::FlashEncryptionRebootRequired);
+    }
+    let encrypted = matches!(enc_status, FlashEncryptionStatus::AlreadyEncrypted);
+
+    if let Some((span, msg)) = sample_strap_override(hw.gpio, &layout, strap) {
+        emit_boot_log(log, BootLogLevel::Info, msg);
+        let forced = [Some(BootCandidate {
+            is_ota: false,
+            slot_index: 0,
+            span,
+        })];
+        let entry_addr = boot_candidates(hw, log, &forced, None, 0, encrypted)?;
+        hooks.after_init();
+        return Ok(entry_addr);
+    }
+
+    let sel = match select_otadata_with_encryption(hw.flash, &layout, encrypted) {
         Ok(sel) => sel,
         Err(err) => {
             // A write/erase error here means a rollback transition failed and
@@ -286,60 +904,22 @@ where
             } else {
                 0
             };
-            record_boot_stage(wdt, BOOT_FAIL_OTADATA | flags);
+            record_boot_stage(hw.wdt, BOOT_FAIL_OTADATA | flags);
+            emit_boot_log(log, BootLogLevel::Error, "E: boot: ota");
             return Err(err.into());
         }
     };
-    let mut flags = if sel.write_error.is_some() {
+    let flags = if sel.write_error.is_some() {
         BOOT_FLAG_OTADATA_WRITE_ERROR
     } else {
         0
     };
-    record_boot_stage(wdt, BOOT_STAGE_OTADATA_OK | flags);
+    record_boot_stage(hw.wdt, BOOT_STAGE_OTADATA_OK | flags);
+    emit_boot_log(log, BootLogLevel::Info, "I: boot: ota ok");
 
-    for (index, slot) in sel.candidates.iter().enumerate() {
-        let Some(cand) = slot else {
-            continue;
-        };
-        // Each candidate gets a full RTC WDT budget for verify + load.
-        rtc_wdt_feed(wdt);
-
-        let failure = match verify_app_image(flash, cand.span.offset, cand.span.size) {
-            Ok(verified) => match load_ram_and_map_mmu(flash, cache, ram, dport, &verified) {
-                Ok(()) => {
-                    if let Some(commit) = sel.pending_verify_for(cand) {
-                        if commit_pending_verify(flash, &commit).is_err() {
-                            flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
-                        }
-                    }
-                    record_boot_stage(wdt, BOOT_STAGE_IMAGE_LOADED | flags);
-                    return Ok(verified.entry_addr());
-                }
-                Err(BootJumpError::IntegrityMismatch) => {
-                    // TOCTOU flash tampering detected after RAM scrubbing:
-                    // fail immediately so the caller resets instead of falling
-                    // through in-place.
-                    record_boot_stage(wdt, candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, index) | flags);
-                    return Err(BootError::IntegrityFault);
-                }
-                Err(_) => BOOT_FAIL_LOAD_MAP,
-            },
-            Err(_) => BOOT_FAIL_VERIFY,
-        };
-
-        // Deliberately no otadata write here: like ESP-IDF, a verify/load
-        // failure only falls through to the next candidate. Persisting it
-        // (e.g. marking the slot Invalid or committing PendingVerify before
-        // verification) would let a single transient flash read error
-        // permanently brick or downgrade a valid image. Rollback of
-        // unconfirmed updates is handled by PendingVerify -> Aborted in
-        // otadata selection, while New -> PendingVerify is persisted only
-        // after the matching candidate verifies and loads cleanly.
-        record_boot_stage(wdt, candidate_breadcrumb(failure, index) | flags);
-    }
-
-    record_boot_stage(wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | flags);
-    Err(BootError::NoBootableImage)
+    let entry_addr = boot_candidates(hw, log, &sel.candidates, Some(&sel), flags, encrypted)?;
+    hooks.after_init();
+    Ok(entry_addr)
 }
 
 #[cfg(target_arch = "xtensa")]
@@ -367,10 +947,46 @@ fn fatal_reset_xtensa(wdt: &mut XtensaWdtMmio) -> ! {
     }
 }
 
+/// Checks for a valid deep-sleep wake stub before normal flash boot.
+///
+/// Returns `Some(entry_addr)` when `DEEPSLEEP_RESET` is active and both the
+/// RTC memory bounds and CRC match; logs an error and returns `None` to fall
+/// back to flash boot if the stub is corrupted or out of bounds.
+pub fn select_wake_stub_entry<S: WakeStubSource, L: BootLogSink>(
+    src: &S,
+    log: &mut L,
+) -> Option<u32> {
+    match evaluate_wake_stub(src) {
+        WakeStubDecision::NotDeepSleep => None,
+        WakeStubDecision::ValidStub { entry_addr } => {
+            emit_boot_log(log, BootLogLevel::Info, "I: boot: wake stub");
+            Some(entry_addr)
+        }
+        WakeStubDecision::InvalidBounds { .. } => {
+            emit_boot_log(log, BootLogLevel::Error, "E: boot: wake stub bounds");
+            None
+        }
+        WakeStubDecision::CrcMismatch { .. } => {
+            emit_boot_log(log, BootLogLevel::Error, "E: boot: wake stub crc");
+            None
+        }
+    }
+}
+
 /// Executes the full Xtensa hardware 2nd-stage boot sequence and jumps to the
 /// verified application image, or triggers a software reset on error.
 #[cfg(target_arch = "xtensa")]
 pub fn run_xtensa_boot() -> ! {
+    run_xtensa_boot_with_hooks(&mut NoopBoardHooks)
+}
+
+/// Executes the full Xtensa hardware 2nd-stage boot sequence with custom
+/// [`BoardInitHooks`] and jumps to the verified application image, or triggers
+/// a software reset on error.
+#[cfg(target_arch = "xtensa")]
+#[inline(always)]
+pub fn run_xtensa_boot_with_hooks<H: BoardInitHooks>(hooks: &mut H) -> ! {
+    hooks.before_init();
     // Init ordering (C1S1-INIT-07), do not reorder without hardware testing:
     // 1. GPIO16 (PSRAM CS#) is parked high first, before anything can touch
     //    the SPI bus; self-guarded by eFuse package version.
@@ -448,22 +1064,59 @@ pub fn run_xtensa_boot() -> ! {
     )
     else {
         record_boot_stage(&mut wdt, BOOT_FAIL_HW_INIT);
+        let mut log = RomBootLog;
+        emit_boot_log(&mut log, BootLogLevel::Error, "E: boot: hw init");
         fatal_reset_xtensa(&mut wdt);
     };
     cache.flush_uart0();
+    let wake_src = XtensaWakeStubSource;
+    let mut wake_log = RomBootLog;
+    if let Some(wake_entry) = select_wake_stub_entry(&wake_src, &mut wake_log) {
+        if matches!(ACTIVE_BOOT_LOG_LEVEL, BootLogLevel::Info) {
+            cache.flush_uart0();
+        }
+        // JUSTIFICATION: Validated deep-sleep wake stub handoff.
+        // SAFETY: `select_wake_stub_entry` verified `DEEPSLEEP_RESET`, RTC
+        // FAST/SLOW entry bounds, and `RTC_MEMORY_CRC_REG`.
+        unsafe { jump_to_wake_stub(wake_entry) }
+    }
     configure_bbpll_240m_apb_80m(&mut clk, &mut wdt);
 
     if attach_flash_4mb_dio(&mut gpio, &mut clk, &mut flash, &mut cache).is_err() {
         record_boot_stage(&mut wdt, BOOT_FAIL_HW_INIT);
+        let mut log = RomBootLog;
+        emit_boot_log(&mut log, BootLogLevel::Error, "E: boot: hw init");
         cache.flush_uart0();
         fatal_reset_xtensa(&mut wdt);
     }
 
-    match prepare_boot_image(
-        &mut gpio, &mut wdt, &mut clk, &mut flash, &mut cache, &mut ram, &mut dport,
+    let mut efuse = RomEfuse::new();
+    let mut log = RomBootLog;
+    let mut hw = BootHw {
+        gpio: &mut gpio,
+        wdt: &mut wdt,
+        clk: &mut clk,
+        flash: &mut flash,
+        cache: &mut cache,
+        ram: &mut ram,
+        dport: &mut dport,
+    };
+    match prepare_boot_image_with_encryption(
+        &mut hw,
+        &mut efuse,
+        &mut log,
+        BootStrapConfig::NONE,
+        BootEncryptionPolicy::Disabled,
+        hooks,
     ) {
         Ok(entry_addr) => {
+            hooks.after_init();
             record_jump_entry_breadcrumb(&mut wdt);
+            let mut log = RomBootLog;
+            emit_boot_log(&mut log, BootLogLevel::Info, "I: boot: jump");
+            if matches!(ACTIVE_BOOT_LOG_LEVEL, BootLogLevel::Info) {
+                cache.flush_uart0();
+            }
             // JUSTIFICATION: Final bootloader handoff requires a direct machine
             // jump to the verified application entry point.
             // SAFETY: `prepare_boot_image` verified the image headers, XOR
@@ -498,7 +1151,6 @@ mod tests {
     use crate::partitions::PART_SUBTYPE_OTA_MIN;
     use crate::partitions::PART_TYPE_APP;
     use crate::partitions::PART_TYPE_DATA;
-    use crate::rom_boundary::validate_rom_erase_sector;
     use crate::rom_boundary::validate_rom_read_bounds;
     use crate::rom_boundary::validate_rom_write_bounds;
     use crate::rom_boundary::AlignedBounce64;
@@ -526,6 +1178,7 @@ mod tests {
         writes: usize,
         saw_pullup: bool,
         saw_enable: bool,
+        strap_levels: [Option<bool>; 40],
     }
 
     impl MockGpio {
@@ -534,6 +1187,7 @@ mod tests {
                 writes: 0,
                 saw_pullup: false,
                 saw_enable: false,
+                strap_levels: [None; 40],
             }
         }
     }
@@ -557,6 +1211,10 @@ mod tests {
         fn set_gpio16_output_enable(&mut self) {
             self.writes += 1;
             self.saw_enable = true;
+        }
+
+        fn read_gpio_level(&mut self, pin: u8) -> Option<bool> {
+            self.strap_levels.get(pin as usize).copied().flatten()
         }
     }
 
@@ -962,7 +1620,8 @@ mod tests {
     struct SparseFlash<const N: usize> {
         sectors: [SparseSector; N],
         count: usize,
-        /// Configured flash chip capacity in bytes (mirrors `g_rom_flashchip.chip_size`).
+        /// Configured flash chip capacity in bytes (mirrors
+        /// `g_rom_flashchip.chip_size`).
         chip_size: u32,
         /// Successful `FlashIo::write` calls (offset of the last one).
         writes: usize,
@@ -1089,8 +1748,78 @@ mod tests {
             Ok(())
         }
 
+        fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            self.write_encrypted_with_floor(
+                offset,
+                data,
+                crate::rom_boundary::MIN_WRITABLE_FLASH_OFFSET,
+            )
+        }
+
+        fn write_encrypted_boot_region(
+            &mut self,
+            offset: u32,
+            data: &[u8],
+        ) -> Result<(), FlashError> {
+            self.write_encrypted_with_floor(offset, data, BOOTLOADER_FLASH_OFFSET)
+        }
+
         fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
-            validate_rom_erase_sector(sector, self.chip_size)?;
+            self.erase_sector_with_floor(
+                sector,
+                crate::rom_boundary::MIN_WRITABLE_FLASH_SECTOR,
+            )
+        }
+
+        fn erase_sector_for_encryption(&mut self, sector: u32) -> Result<(), FlashError> {
+            self.erase_sector_with_floor(
+                sector,
+                crate::rom_boundary::BOOTLOADER_FIRST_SECTOR,
+            )
+        }
+    }
+
+    impl<const N: usize> SparseFlash<N> {
+        fn write_encrypted_with_floor(
+            &mut self,
+            offset: u32,
+            data: &[u8],
+            min_offset: u32,
+        ) -> Result<(), FlashError> {
+            crate::rom_boundary::validate_rom_encrypted_write_bounds(
+                offset,
+                data.len(),
+                self.chip_size,
+                min_offset,
+            )?;
+            if self.fail_writes {
+                return Err(FlashError::WriteFailed);
+            }
+            self.writes += 1;
+            self.last_write_offset = offset;
+            for (i, &b) in data.iter().enumerate() {
+                let curr = (offset as usize)
+                    .checked_add(i)
+                    .ok_or(FlashError::OutOfBounds)?;
+                let sec = (curr / FLASH_SECTOR_SIZE) as u32;
+                let sec_off = curr % FLASH_SECTOR_SIZE;
+                let key = 0xA5u8.wrapping_add(((curr >> 4) as u8).wrapping_mul(17));
+                let buf = self.get_or_create_sector(sec);
+                buf[sec_off] &= b ^ key;
+            }
+            Ok(())
+        }
+
+        fn erase_sector_with_floor(
+            &mut self,
+            sector: u32,
+            min_sector: u32,
+        ) -> Result<(), FlashError> {
+            crate::rom_boundary::validate_rom_erase_sector_with_floor(
+                sector,
+                self.chip_size,
+                min_sector,
+            )?;
             if self.fail_writes {
                 return Err(FlashError::EraseFailed);
             }
@@ -1670,7 +2399,8 @@ mod tests {
     fn new_candidate_transient_verify_error_preserves_new_and_boots_on_retry() {
         let mut flash = SparseFlash::<8>::new();
         write_standard_partitions(&mut flash);
-        // seq=1 -> ota_0 New; seq=2 is not present; ota_1 holds a valid fallback.
+        // seq=1 -> ota_0 New; seq=2 is not present; ota_1 holds a valid
+        // fallback.
         flash.write_raw(
             OTADATA_OFFSET,
             &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
@@ -1680,7 +2410,8 @@ mod tests {
         flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
         flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
 
-        // Boot 1: single transient flash read error during verify_app_image on ota_0.
+        // Boot 1: single transient flash read error during verify_app_image on
+        // ota_0.
         {
             let mut flaky = FlakyFlash {
                 inner: &mut flash,
@@ -1692,7 +2423,8 @@ mod tests {
             assert_eq!(&m.ram.data[..32], &[0xB2; 32]);
         }
 
-        // ota_0 never booted, so otadata must remain New with zero erases/writes.
+        // ota_0 never booted, so otadata must remain New with zero
+        // erases/writes.
         assert_eq!(flash.erases, 0);
         assert_eq!(flash.writes, 0);
         assert_eq!(
@@ -1700,7 +2432,8 @@ mod tests {
             OtaImgState::New
         );
 
-        // Boot 2: fault gone -> ota_0 verifies, loads, and transitions to PendingVerify.
+        // Boot 2: fault gone -> ota_0 verifies, loads, and transitions to
+        // PendingVerify.
         let mut m = Mocks::new();
         assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
         assert_eq!(&m.ram.data[..32], &[0xA1; 32]);
@@ -1805,7 +2538,8 @@ mod tests {
             OtaImgState::New
         );
 
-        // Boot 2: fault gone -> ota_0 verifies, loads, and commits PendingVerify.
+        // Boot 2: fault gone -> ota_0 verifies, loads, and commits
+        // PendingVerify.
         let mut m = Mocks::new();
         assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
         assert_eq!(
@@ -2020,7 +2754,8 @@ mod tests {
         flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
         flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
 
-        // Segment 0 is DROM (32 B at +24+8), Segment 1 is RAM (32 B at +24+8+32+8 = +72).
+        // Segment 0 is DROM (32 B at +24+8), Segment 1 is RAM (32 B at
+        // +24+8+32+8 = +72).
         let mut tamper_flash = TamperOnSecondReadFlash {
             inner: &mut flash,
             target_offset: OTA0_OFFSET + 72,
@@ -2204,5 +2939,720 @@ mod tests {
         assert!(bbpll_pos < attach_pos);
         assert!(!xtensa_boot.contains("XtensaGpioMmio;"));
         assert!(!xtensa_boot.contains("XtensaClockMmio;"));
+    }
+
+    struct CaptureBootLog {
+        buf: [u8; 512],
+        len: usize,
+        count: usize,
+        saw_error: bool,
+        saw_info: bool,
+    }
+
+    impl CaptureBootLog {
+        const fn new() -> Self {
+            Self {
+                buf: [0u8; 512],
+                len: 0,
+                count: 0,
+                saw_error: false,
+                saw_info: false,
+            }
+        }
+
+        fn as_str(&self) -> &str {
+            let slice = self.buf.get(..self.len).unwrap_or(&[]);
+            core::str::from_utf8(slice).unwrap_or("")
+        }
+    }
+
+    impl BootLogSink for CaptureBootLog {
+        fn log_boot(&mut self, level: BootLogLevel, msg: &str) {
+            self.count += 1;
+            match level {
+                BootLogLevel::None => {}
+                BootLogLevel::Error => self.saw_error = true,
+                BootLogLevel::Info => self.saw_info = true,
+            }
+            let bytes = msg.as_bytes();
+            let avail = self.buf.len().saturating_sub(self.len);
+            let copy_len = bytes.len().min(avail);
+            if let (Some(dst), Some(src)) = (
+                self.buf.get_mut(self.len..self.len + copy_len),
+                bytes.get(..copy_len),
+            ) {
+                dst.copy_from_slice(src);
+                self.len += copy_len;
+            }
+            if let Some(nl) = self.buf.get_mut(self.len) {
+                *nl = b'\n';
+                self.len += 1;
+            }
+        }
+    }
+
+    #[test]
+    fn active_boot_log_level_matches_cargo_features() {
+        let expected = if cfg!(feature = "log-info") {
+            BootLogLevel::Info
+        } else if cfg!(feature = "log-error") {
+            BootLogLevel::Error
+        } else {
+            BootLogLevel::None
+        };
+        assert_eq!(ACTIVE_BOOT_LOG_LEVEL, expected);
+    }
+
+    #[test]
+    fn boot_log_filters_success_path_by_compile_time_level() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        let (img, img_len) = build_app_image(0x4008_1000, 0xA5);
+        flash.write_raw(OTA0_OFFSET, &img.bytes[..img_len]);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::Valid).to_bytes(),
+        );
+
+        let mut gpio = MockGpio::new();
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut log = CaptureBootLog::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+
+        let entry =
+            prepare_boot_image_with_log(&mut hw, &mut log).expect("valid boot must succeed");
+        assert_eq!(entry, 0x4008_1000);
+
+        match ACTIVE_BOOT_LOG_LEVEL {
+            BootLogLevel::None | BootLogLevel::Error => {
+                assert_eq!(log.count, 0);
+                assert!(!log.saw_info);
+                assert!(!log.saw_error);
+            }
+            BootLogLevel::Info => {
+                assert_eq!(log.count, 4);
+                assert!(log.saw_info);
+                assert!(!log.saw_error);
+                let out = log.as_str();
+                assert!(out.contains("I: boot: early hw\n"), "{out}");
+                assert!(out.contains("I: boot: part ok\n"), "{out}");
+                assert!(out.contains("I: boot: ota ok\n"), "{out}");
+                assert!(out.contains("I: boot: img ok\n"), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn boot_log_filters_error_path_by_compile_time_level() {
+        let mut flash = SparseFlash::<4>::new();
+        let mut gpio = MockGpio::new();
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut log = CaptureBootLog::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+
+        let err = prepare_boot_image_with_log(&mut hw, &mut log)
+            .expect_err("empty flash must fail partition parsing");
+        assert!(matches!(err, BootError::Partition(_)));
+
+        let out = log.as_str();
+        match ACTIVE_BOOT_LOG_LEVEL {
+            BootLogLevel::None => {
+                assert_eq!(log.count, 0);
+            }
+            BootLogLevel::Error => {
+                assert_eq!(log.count, 1);
+                assert!(!log.saw_info);
+                assert!(log.saw_error);
+                assert_eq!(out, "E: boot: part\n");
+            }
+            BootLogLevel::Info => {
+                assert_eq!(log.count, 2);
+                assert!(log.saw_info);
+                assert!(log.saw_error);
+                assert_eq!(out, "I: boot: early hw\nE: boot: part\n");
+            }
+        }
+    }
+
+    fn write_partitions_with_factory_and_test(
+        flash: &mut SparseFlash<10>,
+        include_factory: bool,
+        include_test: bool,
+    ) {
+        let mut table = [0xFFu8; 5 * 32];
+        let mut count = 0usize;
+
+        let otadata = make_part_entry(
+            PART_TYPE_DATA,
+            PART_SUBTYPE_DATA_OTA,
+            OTADATA_OFFSET,
+            OTADATA_SIZE,
+        );
+        table[count * 32..(count + 1) * 32].copy_from_slice(&otadata);
+        count += 1;
+
+        if include_factory {
+            let factory = make_part_entry(
+                PART_TYPE_APP,
+                PART_SUBTYPE_FACTORY,
+                0x3_0000,
+                0x1_0000,
+            );
+            table[count * 32..(count + 1) * 32].copy_from_slice(&factory);
+            count += 1;
+        }
+
+        if include_test {
+            let test = make_part_entry(
+                PART_TYPE_APP,
+                crate::partitions::PART_SUBTYPE_TEST,
+                0x4_0000,
+                0x1_0000,
+            );
+            table[count * 32..(count + 1) * 32].copy_from_slice(&test);
+            count += 1;
+        }
+
+        let ota0 = make_part_entry(PART_TYPE_APP, PART_SUBTYPE_OTA_MIN, OTA0_OFFSET, OTA0_SIZE);
+        table[count * 32..(count + 1) * 32].copy_from_slice(&ota0);
+        count += 1;
+
+        let md5 = encode_md5_entry(&table[..count * 32]);
+        table[count * 32..(count + 1) * 32].copy_from_slice(&md5);
+        count += 1;
+
+        flash.write_raw(PARTITION_TABLE_OFFSET, &table[..count * 32]);
+    }
+
+    #[test]
+    fn strap_gpio_low_forces_factory_or_test_before_otadata() {
+        let mut flash = SparseFlash::<10>::new();
+        write_partitions_with_factory_and_test(&mut flash, true, true);
+        let (ota0_img, ota0_len) = build_app_image(0x4008_1000, 0x11);
+        let (factory_img, factory_len) = build_app_image(0x4008_2000, 0x22);
+        let (test_img, test_len) = build_app_image(0x4008_3000, 0x33);
+        flash.write_raw(OTA0_OFFSET, &ota0_img.bytes[..ota0_len]);
+        flash.write_raw(0x3_0000, &factory_img.bytes[..factory_len]);
+        flash.write_raw(0x4_0000, &test_img.bytes[..test_len]);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+
+        let strap = BootStrapConfig {
+            factory_gpio: Some(0),
+            test_gpio: Some(2),
+        };
+
+        // Both pins high -> normal OTADATA selection picks OTA0.
+        let mut gpio = MockGpio::new();
+        gpio.strap_levels[0] = Some(true);
+        gpio.strap_levels[2] = Some(true);
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut log = CaptureBootLog::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let entry = prepare_boot_image_with_config(&mut hw, &mut log, strap)
+            .expect("high straps must boot OTA0");
+        assert_eq!(entry, 0x4008_1000);
+
+        // Factory strap low -> boots Factory without committing PendingVerify.
+        let writes_before_factory = flash.writes;
+        let mut gpio = MockGpio::new();
+        gpio.strap_levels[0] = Some(false);
+        gpio.strap_levels[2] = Some(true);
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut log = CaptureBootLog::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let entry = prepare_boot_image_with_config(&mut hw, &mut log, strap)
+            .expect("factory strap low must boot Factory");
+        assert_eq!(entry, 0x4008_2000);
+        assert_eq!(flash.writes, writes_before_factory);
+        if matches!(ACTIVE_BOOT_LOG_LEVEL, BootLogLevel::Info) {
+            assert!(log.as_str().contains("I: boot: strap factory\n"));
+        }
+
+        // Test strap low -> boots Test partition.
+        let writes_before_test = flash.writes;
+        let mut gpio = MockGpio::new();
+        gpio.strap_levels[0] = Some(true);
+        gpio.strap_levels[2] = Some(false);
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut log = CaptureBootLog::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let entry = prepare_boot_image_with_config(&mut hw, &mut log, strap)
+            .expect("test strap low must boot Test");
+        assert_eq!(entry, 0x4008_3000);
+        assert_eq!(flash.writes, writes_before_test);
+        if matches!(ACTIVE_BOOT_LOG_LEVEL, BootLogLevel::Info) {
+            assert!(log.as_str().contains("I: boot: strap test\n"));
+        }
+    }
+
+    #[test]
+    fn strap_gpio_low_falls_back_to_otadata_when_target_slot_missing() {
+        let mut flash = SparseFlash::<10>::new();
+        write_partitions_with_factory_and_test(&mut flash, false, false);
+        let (ota0_img, ota0_len) = build_app_image(0x4008_1000, 0x44);
+        flash.write_raw(OTA0_OFFSET, &ota0_img.bytes[..ota0_len]);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::Valid).to_bytes(),
+        );
+
+        let strap = BootStrapConfig {
+            factory_gpio: Some(0),
+            test_gpio: Some(2),
+        };
+        let mut gpio = MockGpio::new();
+        gpio.strap_levels[0] = Some(false);
+        gpio.strap_levels[2] = Some(false);
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut log = CaptureBootLog::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let entry = prepare_boot_image_with_config(&mut hw, &mut log, strap)
+            .expect("missing factory and test slots must fall back to OTA0");
+        assert_eq!(entry, 0x4008_1000);
+    }
+
+    struct MockBootWakeSource {
+        reset_state: u32,
+        entry_addr: u32,
+        stored_crc: u32,
+        computed_crc: u32,
+    }
+
+    impl WakeStubSource for MockBootWakeSource {
+        fn read_reset_state(&self) -> u32 {
+            self.reset_state
+        }
+
+        fn read_entry_addr(&self) -> u32 {
+            self.entry_addr
+        }
+
+        fn read_memory_crc(&self) -> u32 {
+            self.stored_crc
+        }
+
+        fn calc_rtc_fast_crc(&self) -> u32 {
+            self.computed_crc
+        }
+    }
+
+    #[test]
+    fn select_wake_stub_entry_handles_valid_corrupt_and_cold_boot() {
+        let mut log = CaptureBootLog::new();
+        let cold = MockBootWakeSource {
+            reset_state: 1,
+            entry_addr: 0x400C_0100,
+            stored_crc: 0x1234_5678,
+            computed_crc: 0x1234_5678,
+        };
+        assert_eq!(select_wake_stub_entry(&cold, &mut log), None);
+        assert_eq!(log.count, 0);
+
+        let valid = MockBootWakeSource {
+            reset_state: crate::mmu_jump::ROM_DEEPSLEEP_RESET,
+            entry_addr: 0x400C_0100,
+            stored_crc: 0xA5A5_5A5A,
+            computed_crc: 0xA5A5_5A5A,
+        };
+        assert_eq!(
+            select_wake_stub_entry(&valid, &mut log),
+            Some(0x400C_0100)
+        );
+        if matches!(ACTIVE_BOOT_LOG_LEVEL, BootLogLevel::Info) {
+            assert!(log.saw_info);
+            assert!(log.as_str().contains("I: boot: wake stub"));
+        }
+
+        let mut err_log = CaptureBootLog::new();
+        let bad_crc = MockBootWakeSource {
+            reset_state: crate::mmu_jump::ROM_DEEPSLEEP_RESET,
+            entry_addr: 0x400C_0100,
+            stored_crc: 0x1111_2222,
+            computed_crc: 0x3333_4444,
+        };
+        assert_eq!(select_wake_stub_entry(&bad_crc, &mut err_log), None);
+        if !matches!(ACTIVE_BOOT_LOG_LEVEL, BootLogLevel::None) {
+            assert!(err_log.saw_error);
+            assert!(err_log.as_str().contains("E: boot: wake stub crc"));
+        }
+
+        let mut bounds_log = CaptureBootLog::new();
+        let bad_bounds = MockBootWakeSource {
+            reset_state: crate::mmu_jump::ROM_DEEPSLEEP_RESET,
+            entry_addr: 0x3FF8_0000,
+            stored_crc: 0xA5A5_5A5A,
+            computed_crc: 0xA5A5_5A5A,
+        };
+        assert_eq!(select_wake_stub_entry(&bad_bounds, &mut bounds_log), None);
+        if !matches!(ACTIVE_BOOT_LOG_LEVEL, BootLogLevel::None) {
+            assert!(bounds_log.saw_error);
+            assert!(bounds_log.as_str().contains("E: boot: wake stub bounds"));
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum HookEvent {
+        Before,
+        After,
+    }
+
+    struct RecordingHooks {
+        events: [Option<HookEvent>; 4],
+        len: usize,
+    }
+
+    impl RecordingHooks {
+        const fn new() -> Self {
+            Self {
+                events: [None; 4],
+                len: 0,
+            }
+        }
+
+        fn push(&mut self, ev: HookEvent) {
+            if let Some(slot) = self.events.get_mut(self.len) {
+                *slot = Some(ev);
+                self.len += 1;
+            }
+        }
+    }
+
+    impl BoardInitHooks for RecordingHooks {
+        fn before_init(&mut self) {
+            self.push(HookEvent::Before);
+        }
+
+        fn after_init(&mut self) {
+            self.push(HookEvent::After);
+        }
+    }
+
+    #[test]
+    fn board_init_hooks_noop_is_zero_sized_and_invocation_order_is_enforced() {
+        assert_eq!(core::mem::size_of::<NoopBoardHooks>(), 0);
+
+        let mut flash = SparseFlash::<8>::new();
+        write_realistic_5_entry_partitions(&mut flash);
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        flash.write_raw(REALISTIC_OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(
+            REALISTIC_OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::Valid).to_bytes(),
+        );
+
+        let mut gpio = MockGpio::new();
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut log = CaptureBootLog::new();
+        let mut hooks = RecordingHooks::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let entry = prepare_boot_image_with_hooks(
+            &mut hw,
+            &mut log,
+            BootStrapConfig::NONE,
+            &mut hooks,
+        )
+        .expect("valid image must boot with hooks");
+        assert_eq!(entry, 0x4008_1000);
+        assert_eq!(hooks.len, 2);
+        assert_eq!(hooks.events[0], Some(HookEvent::Before));
+        assert_eq!(hooks.events[1], Some(HookEvent::After));
+
+        // Failure before jump must run `before_init` but skip `after_init`.
+        let mut empty_flash = SparseFlash::<2>::with_chip_size(0x4_0000);
+        let mut gpio = MockGpio::new();
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut log = CaptureBootLog::new();
+        let mut fail_hooks = RecordingHooks::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut empty_flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        assert!(prepare_boot_image_with_hooks(
+            &mut hw,
+            &mut log,
+            BootStrapConfig::NONE,
+            &mut fail_hooks,
+        )
+        .is_err());
+        assert_eq!(fail_hooks.len, 1);
+        assert_eq!(fail_hooks.events[0], Some(HookEvent::Before));
+    }
+
+    #[test]
+    fn flash_crypt_cnt_parity_and_next_bit_progression() {
+        use crate::rom_boundary::{is_flash_encryption_enabled, next_flash_crypt_cnt_bit};
+        assert!(!is_flash_encryption_enabled(0x00));
+        assert!(is_flash_encryption_enabled(0x01));
+        assert!(!is_flash_encryption_enabled(0x03));
+        assert!(is_flash_encryption_enabled(0x07));
+        assert!(is_flash_encryption_enabled(0x7F));
+        assert_eq!(next_flash_crypt_cnt_bit(0x00), Some(0x01));
+        assert_eq!(next_flash_crypt_cnt_bit(0x01), Some(0x02));
+        assert_eq!(next_flash_crypt_cnt_bit(0x03), Some(0x04));
+        assert_eq!(next_flash_crypt_cnt_bit(0x7E), Some(0x01));
+        assert_eq!(next_flash_crypt_cnt_bit(0x7F), None);
+    }
+
+    #[test]
+    fn first_boot_flash_encryption_migrates_in_power_loss_safe_order() {
+        use crate::rom_boundary::{MockEfuse, EFUSE_FLASH_CRYPT_CONFIG_MAX};
+        let mut flash = SparseFlash::<32>::new();
+        // Write plaintext bootloader header at 0x1000.
+        flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9, 0x01, 0x02, 0x10]);
+        // Write partition table (with encrypted data partition) + factory app.
+        let mut enc_data_entry = [0u8; 32];
+        enc_data_entry[0..2].copy_from_slice(&0x50AAu16.to_le_bytes());
+        enc_data_entry[2] = crate::partitions::PART_TYPE_DATA;
+        enc_data_entry[3] = 0x02; // nvs
+        enc_data_entry[4..8].copy_from_slice(&0x9000u32.to_le_bytes());
+        enc_data_entry[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
+        enc_data_entry[28..32]
+            .copy_from_slice(&crate::partitions::PART_FLAG_ENCRYPTED.to_le_bytes());
+
+        let mut app_entry = [0u8; 32];
+        app_entry[0..2].copy_from_slice(&0x50AAu16.to_le_bytes());
+        app_entry[2] = crate::partitions::PART_TYPE_APP;
+        app_entry[3] = crate::partitions::PART_SUBTYPE_FACTORY;
+        app_entry[4..8].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        app_entry[8..12].copy_from_slice(&0x1_0000u32.to_le_bytes());
+
+        let mut table = [0u8; 96];
+        table[0..32].copy_from_slice(&enc_data_entry);
+        table[32..64].copy_from_slice(&app_entry);
+        let md5_entry = crate::partitions::encode_md5_entry(&table[..64]);
+        table[64..96].copy_from_slice(&md5_entry);
+        flash.write_raw(PARTITION_TABLE_OFFSET, &table);
+        flash.write_raw(0x9000, &[0x11, 0x22, 0x33, 0x44]);
+        flash.write_raw(0x1_0000, &[0xE9, 0x01, 0x02, 0x10]);
+
+        let mut gpio = MockGpio::new();
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut efuse = MockEfuse::new();
+        let mut log = CaptureBootLog::new();
+        let mut hooks = RecordingHooks::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+
+        let res = prepare_boot_image_with_encryption(
+            &mut hw,
+            &mut efuse,
+            &mut log,
+            BootStrapConfig::NONE,
+            BootEncryptionPolicy::EnforceFirstBoot,
+            &mut hooks,
+        );
+        assert_eq!(res, Err(BootError::FlashEncryptionRebootRequired));
+        assert_eq!(efuse.flash_crypt_config, EFUSE_FLASH_CRYPT_CONFIG_MAX);
+        assert_eq!(efuse.flash_crypt_cnt, 0x01);
+        assert_eq!(efuse.burn_count, 2);
+
+        // Verify bootloader, partition table, data, and app are no longer
+        // plaintext on flash.
+        let mut hdr = [0u8; 4];
+        flash.read(BOOTLOADER_FLASH_OFFSET, &mut hdr).unwrap();
+        assert_ne!(hdr[0], 0xE9);
+        flash.read(PARTITION_TABLE_OFFSET, &mut hdr).unwrap();
+        assert_ne!(&hdr[0..2], &[0xAA, 0x50]);
+        flash.read(0x9000, &mut hdr).unwrap();
+        assert_ne!(hdr, [0x11, 0x22, 0x33, 0x44]);
+        flash.read(0x1_0000, &mut hdr).unwrap();
+        assert_ne!(hdr[0], 0xE9);
+    }
+
+    #[test]
+    fn interrupted_flash_encryption_resume_does_not_double_encrypt() {
+        use crate::rom_boundary::MockEfuse;
+        let mut flash = SparseFlash::<32>::new();
+        flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9, 0x01, 0x02, 0x10]);
+        // Simulate a partition table + factory app where the app was already
+        // encrypted before a power loss (non-0xE9 first byte).
+        let mut app_entry = [0u8; 32];
+        app_entry[0..2].copy_from_slice(&0x50AAu16.to_le_bytes());
+        app_entry[2] = crate::partitions::PART_TYPE_APP;
+        app_entry[3] = crate::partitions::PART_SUBTYPE_FACTORY;
+        app_entry[4..8].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        app_entry[8..12].copy_from_slice(&0x1_0000u32.to_le_bytes());
+        let md5_entry = crate::partitions::encode_md5_entry(&app_entry);
+        flash.write_raw(PARTITION_TABLE_OFFSET, &app_entry);
+        flash.write_raw(PARTITION_TABLE_OFFSET + 32, &md5_entry);
+        let pre_encrypted_app = [0x4C, 0x99, 0x3A, 0x7F];
+        flash.write_raw(0x1_0000, &pre_encrypted_app);
+
+        let layout = crate::partitions::parse_partition_table(&mut flash).unwrap();
+        let mut efuse = MockEfuse::new();
+        let mut wdt = MockWdt::new();
+        let mut log = CaptureBootLog::new();
+        let status = ensure_flash_encryption(
+            &mut flash,
+            &mut efuse,
+            &mut wdt,
+            &mut log,
+            &layout,
+            BootEncryptionPolicy::EnforceFirstBoot,
+        )
+        .expect("resume migration");
+        assert_eq!(status, FlashEncryptionStatus::MigratedAndRebootRequired);
+        assert_eq!(efuse.flash_crypt_cnt, 0x01);
+
+        // Pre-encrypted app bytes must be untouched (not double-encrypted).
+        let mut app_hdr = [0u8; 4];
+        flash.read(0x1_0000, &mut app_hdr).unwrap();
+        assert_eq!(app_hdr, pre_encrypted_app);
+    }
+
+    #[test]
+    fn already_encrypted_boot_uses_encrypted_otadata_writes() {
+        use crate::rom_boundary::MockEfuse;
+        let mut flash = SparseFlash::<8>::new();
+        write_realistic_5_entry_partitions(&mut flash);
+        let (ota0_img, ota0_len) = build_app_image(0x4008_1234, 0x11);
+        flash.write_raw(REALISTIC_OTA0_OFFSET, &ota0_img.bytes[..ota0_len]);
+        let ota0_new = crate::otadata::OtaSelectEntry::new(1, crate::otadata::OtaImgState::New);
+        flash.write_raw(REALISTIC_OTADATA_OFFSET, &ota0_new.to_bytes());
+
+        let mut gpio = MockGpio::new();
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut efuse = MockEfuse::new();
+        efuse.flash_crypt_cnt = 0x01;
+        efuse.flash_crypt_config = 0x0F;
+        let mut log = CaptureBootLog::new();
+        let mut hooks = RecordingHooks::new();
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+
+        let entry = prepare_boot_image_with_encryption(
+            &mut hw,
+            &mut efuse,
+            &mut log,
+            BootStrapConfig::NONE,
+            BootEncryptionPolicy::EnforceFirstBoot,
+            &mut hooks,
+        )
+        .expect("boot with active flash encryption");
+        assert_eq!(entry, 0x4008_1234);
+        assert_eq!(efuse.burn_count, 0);
+
+        // Verify PendingVerify was written encrypted (first 4 bytes != seq 1 LE).
+        let mut raw_ota = [0u8; 32];
+        flash.read(REALISTIC_OTADATA_OFFSET, &mut raw_ota).unwrap();
+        assert_ne!(raw_ota[0..4], 1u32.to_le_bytes());
     }
 }

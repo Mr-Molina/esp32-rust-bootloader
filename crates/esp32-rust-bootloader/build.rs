@@ -37,6 +37,7 @@ PROVIDE(esp_rom_spiflash_config_clk = 0x40062bc8);
 PROVIDE(esp_rom_spiflash_config_param = 0x40063238);
 PROVIDE(esp_rom_spiflash_read = 0x40062ed8);
 PROVIDE(esp_rom_spiflash_write = 0x40062d50);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x40062e78);
 PROVIDE(esp_rom_spiflash_erase_sector = 0x40062ccc);
 PROVIDE(esp_rom_spiflash_read_status = 0x4006226c);
 PROVIDE(esp_rom_spiflash_write_status = 0x400622f0);
@@ -50,6 +51,7 @@ PROVIDE(gpio_matrix_out = 0x40009f0c);
 PROVIDE(g_rom_flashchip = 0x3ffae270);
 PROVIDE(g_rom_spiflash_dummy_len_plus = 0x3ffae290);
 PROVIDE(rtc_get_reset_reason = 0x400081d4);
+PROVIDE(calc_rtc_memory_crc = 0x40008170);
 SECTIONS
 {
   .iram.text : ALIGN(4)
@@ -150,7 +152,8 @@ impl fmt::Display for BuildError {
             Self::MissingTarget => write!(f, "TARGET environment variable is not set"),
             Self::UnsupportedXtensaTarget(triple) => write!(
                 f,
-                "unsupported Xtensa target '{triple}'; ESP32 Mask ROM linker script only supports '{SUPPORTED_XTENSA_TARGET}'"
+                "unsupported Xtensa target '{triple}'; ESP32 Mask ROM linker script only \
+                 supports '{SUPPORTED_XTENSA_TARGET}'"
             ),
             Self::MissingOutDir => write!(f, "OUT_DIR environment variable is not set"),
             Self::InvalidOutDir => write!(
