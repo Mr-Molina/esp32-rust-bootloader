@@ -10,8 +10,8 @@ pub const IO_MUX_GPIO16_REG: u32 = 0x3FF4_904C;
 /// GPIO 16 pull-up configuration: FUN_PU + FUN_IE + DRV=2 + MCU_SEL=2 GPIO.
 pub const GPIO16_PULLUP_CFG: u32 = 0x0000_2B00;
 
-/// RTC CNTL hold force register (`soc/rtc_cntl_reg.h`).
-pub const RTC_CNTL_HOLD_FORCE_REG: u32 = 0x3FF4_80C8;
+/// Bitmask selecting GPIO 16 in `GPIO_OUT_W1TS_REG` and `GPIO_ENABLE_W1TS_REG`.
+pub const GPIO16_BIT: u32 = 1 << 16;
 
 /// RTC IO digital pad hold register (`soc/rtc_io_reg.h`).
 pub const RTC_IO_DIG_PAD_HOLD_REG: u32 = 0x3FF4_8474;
@@ -29,63 +29,147 @@ pub const GPIO_ENABLE_W1TS_REG: u32 = 0x3FF4_4024;
 /// GPIO 16 simple output signal selection constant (bypass GPIO matrix).
 pub const GPIO16_SIMPLE_OUT_SIG: u32 = 0x0000_0100;
 
-/// Verified 4-byte-aligned ESP32 MMIO registers accessed during early GPIO 16
-/// (PSRAM CS#) initialization.
-#[repr(u32)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Gpio16Reg {
-    /// IO MUX configuration register for GPIO 16 (`0x3FF4_904C`).
-    IoMuxGpio16 = IO_MUX_GPIO16_REG,
-    /// RTC CNTL hold force register (`0x3FF4_80C8`).
-    RtcCntlHoldForce = RTC_CNTL_HOLD_FORCE_REG,
-    /// RTC IO digital pad hold register (`0x3FF4_8474`).
-    RtcIoDigPadHold = RTC_IO_DIG_PAD_HOLD_REG,
-    /// GPIO output set register for GPIOs 0..31 (`0x3FF4_4008`).
-    GpioOutW1ts = GPIO_OUT_W1TS_REG,
-    /// GPIO function output select configuration register for GPIO 16 (`0x3FF4_4570`).
-    GpioFunc16OutSelCfg = GPIO_FUNC16_OUT_SEL_CFG_REG,
-    /// GPIO output enable set register for GPIOs 0..31 (`0x3FF4_4024`).
-    GpioEnableW1ts = GPIO_ENABLE_W1TS_REG,
-    /// eFuse block 0 read data register 3 (`0x3FF5_A00C`), holding the chip
-    /// package version (read-only).
-    EfuseBlk0Rdata3 = crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG,
+/// Inclusive start of the ESP32 APB peripheral MMIO aperture (`soc/soc.h`).
+const ESP32_APB_MMIO_START: u32 = 0x3FF4_0000;
+
+/// Inclusive end of the ESP32 APB peripheral MMIO aperture (`soc/soc.h`).
+const ESP32_APB_MMIO_END: u32 = 0x3FF7_FFFF;
+
+/// Verifies at compile time that `addr` is 4-byte aligned and falls within the
+/// ESP32 APB peripheral MMIO aperture (`0x3FF4_0000..=0x3FF7_FFFF`).
+const fn verified_apb_mmio_addr(addr: u32) -> u32 {
+    assert!(addr >= ESP32_APB_MMIO_START && addr <= ESP32_APB_MMIO_END);
+    assert!((addr & 0x3) == 0);
+    addr
 }
 
-impl Gpio16Reg {
+/// Verified readable ESP32 MMIO registers accessed during early GPIO 16
+/// (PSRAM CS#) initialization.
+///
+/// Write-only registers (`GPIO_OUT_W1TS_REG`, `GPIO_ENABLE_W1TS_REG`) are
+/// intentionally excluded so they cannot be read through [`GpioMmio::read_u32`].
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gpio16ReadReg {
+    /// RTC IO digital pad hold register (`0x3FF4_8474`).
+    RtcIoDigPadHold = verified_apb_mmio_addr(RTC_IO_DIG_PAD_HOLD_REG),
+    /// eFuse block 0 read data register 3 (`0x3FF5_A00C`), holding the chip
+    /// package version (read-only).
+    EfuseBlk0Rdata3 = verified_apb_mmio_addr(crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG),
+}
+
+impl Gpio16ReadReg {
+    /// All readable GPIO 16 registers, verified exhaustively at compile time.
+    pub const ALL: [Self; 2] = [Self::RtcIoDigPadHold, Self::EfuseBlk0Rdata3];
+
     /// Returns the verified 4-byte-aligned physical MMIO address for this
     /// register.
     #[must_use]
     #[inline]
     pub const fn addr(self) -> u32 {
-        self as u32
+        match self {
+            Self::RtcIoDigPadHold => RTC_IO_DIG_PAD_HOLD_REG,
+            Self::EfuseBlk0Rdata3 => crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG,
+        }
+    }
+
+    const fn all_index(self) -> usize {
+        match self {
+            Self::RtcIoDigPadHold => 0,
+            Self::EfuseBlk0Rdata3 => 1,
+        }
+    }
+}
+
+/// Verified writable ESP32 MMIO registers accessed during early GPIO 16
+/// (PSRAM CS#) initialization.
+///
+/// Read-only `EFUSE_BLK0_RDATA3_REG` and multi-pin write-only W1TS registers
+/// (`GPIO_OUT_W1TS_REG`, `GPIO_ENABLE_W1TS_REG`) are excluded; GPIO 16 output
+/// latch and output enable are exposed only via bit-16-scoped [`GpioMmio`]
+/// operations.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gpio16WriteReg {
+    /// IO MUX configuration register for GPIO 16 (`0x3FF4_904C`).
+    IoMuxGpio16 = verified_apb_mmio_addr(IO_MUX_GPIO16_REG),
+    /// RTC IO digital pad hold register (`0x3FF4_8474`).
+    RtcIoDigPadHold = verified_apb_mmio_addr(RTC_IO_DIG_PAD_HOLD_REG),
+    /// GPIO function output select configuration register for GPIO 16 (`0x3FF4_4570`).
+    GpioFunc16OutSelCfg = verified_apb_mmio_addr(GPIO_FUNC16_OUT_SEL_CFG_REG),
+}
+
+impl Gpio16WriteReg {
+    /// All writable GPIO 16 registers, verified exhaustively at compile time.
+    pub const ALL: [Self; 3] = [
+        Self::IoMuxGpio16,
+        Self::RtcIoDigPadHold,
+        Self::GpioFunc16OutSelCfg,
+    ];
+
+    /// Returns the verified 4-byte-aligned physical MMIO address for this
+    /// register.
+    #[must_use]
+    #[inline]
+    pub const fn addr(self) -> u32 {
+        match self {
+            Self::IoMuxGpio16 => IO_MUX_GPIO16_REG,
+            Self::RtcIoDigPadHold => RTC_IO_DIG_PAD_HOLD_REG,
+            Self::GpioFunc16OutSelCfg => GPIO_FUNC16_OUT_SEL_CFG_REG,
+        }
+    }
+
+    const fn all_index(self) -> usize {
+        match self {
+            Self::IoMuxGpio16 => 0,
+            Self::RtcIoDigPadHold => 1,
+            Self::GpioFunc16OutSelCfg => 2,
+        }
     }
 }
 
 const _: () = {
-    const ALL_REGS: [Gpio16Reg; 7] = [
-        Gpio16Reg::IoMuxGpio16,
-        Gpio16Reg::RtcCntlHoldForce,
-        Gpio16Reg::RtcIoDigPadHold,
-        Gpio16Reg::GpioOutW1ts,
-        Gpio16Reg::GpioFunc16OutSelCfg,
-        Gpio16Reg::GpioEnableW1ts,
-        Gpio16Reg::EfuseBlk0Rdata3,
-    ];
+    let _ = verified_apb_mmio_addr(GPIO_OUT_W1TS_REG);
+    let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TS_REG);
+
     let mut i = 0;
-    while i < ALL_REGS.len() {
-        let addr = ALL_REGS[i].addr();
-        assert!(addr != 0 && (addr & 0x3) == 0);
+    while i < Gpio16ReadReg::ALL.len() {
+        let reg = Gpio16ReadReg::ALL[i];
+        assert!(reg.all_index() == i);
+        let addr = verified_apb_mmio_addr(reg.addr());
+        assert!(addr == reg as u32);
+        assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
         i += 1;
+    }
+
+    let mut j = 0;
+    while j < Gpio16WriteReg::ALL.len() {
+        let reg = Gpio16WriteReg::ALL[j];
+        assert!(reg.all_index() == j);
+        let addr = verified_apb_mmio_addr(reg.addr());
+        assert!(addr == reg as u32);
+        assert!(addr != crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG);
+        assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
+        j += 1;
     }
 };
 
 /// Abstract MMIO read/write access for verified GPIO 16 registers.
 pub trait GpioMmio {
-    /// Reads a 32-bit value from the specified GPIO 16 MMIO register.
-    fn read_u32(&self, reg: Gpio16Reg) -> u32;
+    /// Reads a 32-bit value from a verified readable GPIO 16 / eFuse MMIO
+    /// register.
+    fn read_u32(&self, reg: Gpio16ReadReg) -> u32;
 
-    /// Writes a 32-bit value to the specified GPIO 16 MMIO register.
-    fn write_u32(&mut self, reg: Gpio16Reg, val: u32);
+    /// Writes a 32-bit value to a verified writable GPIO 16 MMIO register.
+    fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32);
+
+    /// Sets GPIO 16 high by writing [`GPIO16_BIT`] (`1 << 16`) to
+    /// `GPIO_OUT_W1TS_REG` without touching any other GPIO bit.
+    fn set_gpio16_out_high(&mut self);
+
+    /// Enables the GPIO 16 output driver by writing [`GPIO16_BIT`] (`1 << 16`)
+    /// to `GPIO_ENABLE_W1TS_REG` without touching any other GPIO bit.
+    fn set_gpio16_output_enable(&mut self);
 }
 
 /// GPIO 16 digital pad hold bit in `RTC_IO_DIG_PAD_HOLD_REG`.
@@ -112,12 +196,12 @@ pub const fn gpio16_is_psram_cs(pkg_ver: u32) -> bool {
 /// Releases any deep-sleep digital pad hold on GPIO 16 (PSRAM CS#).
 ///
 /// Clears only GPIO16's bit in `RTC_IO_DIG_PAD_HOLD_REG`; all other pads'
-/// hold bits are preserved. `RTC_CNTL_HOLD_FORCE_REG` only covers RTC pads
-/// and is intentionally left untouched.
-pub fn release_psram_cs_hold<M: GpioMmio>(mmio: &mut M) {
-    let rtc_pad = mmio.read_u32(Gpio16Reg::RtcIoDigPadHold);
+/// hold bits are preserved. Callers must have already verified
+/// [`gpio16_is_psram_cs`] for the chip package.
+fn release_psram_cs_hold<M: GpioMmio>(mmio: &mut M) {
+    let rtc_pad = mmio.read_u32(Gpio16ReadReg::RtcIoDigPadHold);
     mmio.write_u32(
-        Gpio16Reg::RtcIoDigPadHold,
+        Gpio16WriteReg::RtcIoDigPadHold,
         rtc_pad & !GPIO16_DIG_PAD_HOLD_BIT,
     );
 }
@@ -136,10 +220,10 @@ pub fn release_psram_cs_hold<M: GpioMmio>(mmio: &mut M) {
 /// 5. Release deep-sleep digital pad hold last so the pad transitions
 ///    glitch-free from latched hold to active-high drive.
 fn drive_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) {
-    mmio.write_u32(Gpio16Reg::GpioOutW1ts, 1 << 16);
-    mmio.write_u32(Gpio16Reg::GpioFunc16OutSelCfg, GPIO16_SIMPLE_OUT_SIG);
-    mmio.write_u32(Gpio16Reg::IoMuxGpio16, GPIO16_PULLUP_CFG);
-    mmio.write_u32(Gpio16Reg::GpioEnableW1ts, 1 << 16);
+    mmio.set_gpio16_out_high();
+    mmio.write_u32(Gpio16WriteReg::GpioFunc16OutSelCfg, GPIO16_SIMPLE_OUT_SIG);
+    mmio.write_u32(Gpio16WriteReg::IoMuxGpio16, GPIO16_PULLUP_CFG);
+    mmio.set_gpio16_output_enable();
     release_psram_cs_hold(mmio);
 }
 
@@ -150,7 +234,7 @@ fn drive_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) {
 /// ESP32-PICO-D4 / D2WD, where GPIO16 belongs to the embedded flash bus) was
 /// left untouched.
 pub fn init_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) -> bool {
-    let rdata3 = mmio.read_u32(Gpio16Reg::EfuseBlk0Rdata3);
+    let rdata3 = mmio.read_u32(Gpio16ReadReg::EfuseBlk0Rdata3);
     let pkg_ver = crate::clock_spi_psram::decode_efuse_pkg_ver(rdata3);
     if !gpio16_is_psram_cs(pkg_ver) {
         return false;
@@ -160,42 +244,106 @@ pub fn init_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) -> bool {
 }
 
 #[cfg(target_arch = "xtensa")]
-/// Real hardware MMIO accessor for Xtensa target.
-pub struct XtensaGpioMmio;
+use core::marker::PhantomData;
+#[cfg(target_arch = "xtensa")]
+use core::sync::atomic::{AtomicBool, Ordering};
 
 #[cfg(target_arch = "xtensa")]
-impl GpioMmio for XtensaGpioMmio {
-    #[inline]
-    fn read_u32(&self, reg: Gpio16Reg) -> u32 {
-        // JUSTIFICATION: Reading verified hardware MMIO registers on physical
-        // Xtensa SoC during early GPIO 16 (PSRAM CS#) initialization.
-        // SAFETY: `Gpio16Reg` is a closed `#[repr(u32)]` enum restricted to
-        // compile-time-verified, non-null, 4-byte-aligned ESP32 MMIO registers.
-        unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
-    }
+static XTENSA_GPIO_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
-    #[inline]
-    fn write_u32(&mut self, reg: Gpio16Reg, val: u32) {
-        // JUSTIFICATION: Writing verified hardware MMIO registers on physical
-        // Xtensa SoC during early GPIO 16 (PSRAM CS#) initialization.
-        // SAFETY: `Gpio16Reg` is a closed `#[repr(u32)]` enum restricted to
-        // compile-time-verified, non-null, 4-byte-aligned ESP32 MMIO registers.
-        unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
+#[cfg(target_arch = "xtensa")]
+/// Real hardware MMIO singleton accessor for Xtensa GPIO 16 registers
+/// (`!Send + !Sync`).
+#[derive(Debug)]
+pub struct XtensaGpioMmio {
+    _private: (),
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+#[cfg(target_arch = "xtensa")]
+impl XtensaGpioMmio {
+    /// Claims exclusive ownership of the Xtensa GPIO 16 MMIO singleton.
+    ///
+    /// Returns `None` if the singleton has already been claimed.
+    ///
+    /// # Safety
+    ///
+    /// Caller must run single-core on PRO CPU with interrupts masked and must
+    /// gate GPIO 16 pin mutations on [`gpio16_is_psram_cs`] (for example via
+    /// [`init_gpio16_xtensa`] / [`init_gpio16_psram_cs`]) so embedded-flash
+    /// packages are never disturbed.
+    #[must_use]
+    pub unsafe fn take() -> Option<Self> {
+        if XTENSA_GPIO_MMIO_TAKEN
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            Some(Self {
+                _private: (),
+                _not_send_sync: PhantomData,
+            })
+        } else {
+            None
+        }
     }
 }
 
 #[cfg(target_arch = "xtensa")]
-/// Initializes GPIO 16 on physical Xtensa hardware. Self-guarding: reads the
-/// eFuse package version first and leaves GPIO16 untouched on packages where
-/// it is not PSRAM CS# (see [`init_gpio16_psram_cs`]).
+impl GpioMmio for XtensaGpioMmio {
+    #[inline]
+    fn read_u32(&self, reg: Gpio16ReadReg) -> u32 {
+        // JUSTIFICATION: Reading verified readable hardware MMIO registers on
+        // physical Xtensa SoC during early GPIO 16 (PSRAM CS#) initialization.
+        // SAFETY: `Gpio16ReadReg` is a closed `#[repr(u32)]` enum verified at
+        // compile time to lie within the ESP32 APB MMIO range with 4-byte
+        // alignment, and `XtensaGpioMmio::take` enforces singleton ownership.
+        unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
+    }
+
+    #[inline]
+    fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32) {
+        // JUSTIFICATION: Writing verified writable hardware MMIO registers on
+        // physical Xtensa SoC during early GPIO 16 (PSRAM CS#) initialization.
+        // SAFETY: `Gpio16WriteReg` is a closed `#[repr(u32)]` enum verified at
+        // compile time to exclude read-only eFuse and multi-pin W1TS registers,
+        // and `&mut self` on the `XtensaGpioMmio` singleton guarantees
+        // exclusive RMW access.
+        unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
+    }
+
+    #[inline]
+    fn set_gpio16_out_high(&mut self) {
+        // JUSTIFICATION: Pre-latching GPIO 16 high via the write-only W1TS
+        // register before enabling the output driver.
+        // SAFETY: `GPIO_OUT_W1TS_REG` is compile-time-verified 4-byte-aligned
+        // APB MMIO; writing only `GPIO16_BIT` (`1 << 16`) cannot affect any
+        // other GPIO pin.
+        unsafe { core::ptr::write_volatile(GPIO_OUT_W1TS_REG as *mut u32, GPIO16_BIT) }
+    }
+
+    #[inline]
+    fn set_gpio16_output_enable(&mut self) {
+        // JUSTIFICATION: Enabling the GPIO 16 output driver via the write-only
+        // W1TS register after pre-latching the output high.
+        // SAFETY: `GPIO_ENABLE_W1TS_REG` is compile-time-verified
+        // 4-byte-aligned APB MMIO; writing only `GPIO16_BIT` (`1 << 16`) cannot
+        // affect any other GPIO pin.
+        unsafe { core::ptr::write_volatile(GPIO_ENABLE_W1TS_REG as *mut u32, GPIO16_BIT) }
+    }
+}
+
+#[cfg(target_arch = "xtensa")]
+/// Initializes GPIO 16 on physical Xtensa hardware using the exclusive
+/// [`XtensaGpioMmio`] singleton. Self-guarding: reads the eFuse package version
+/// first and leaves GPIO16 untouched on packages where it is not PSRAM CS# (see
+/// [`init_gpio16_psram_cs`]).
 ///
 /// `#[inline(never)]` keeps this a distinct, named function in the ELF so the
 /// xtask GPIO16 check can locate the `0x2B00` store to `IO_MUX_GPIO16_REG`
 /// by symbol.
 #[inline(never)]
-pub fn init_gpio16_xtensa() {
-    let mut mmio = XtensaGpioMmio;
-    let _ = init_gpio16_psram_cs(&mut mmio);
+pub fn init_gpio16_xtensa(mmio: &mut XtensaGpioMmio) {
+    let _ = init_gpio16_psram_cs(mmio);
 }
 
 #[cfg(test)]
@@ -212,17 +360,15 @@ mod tests {
 
     struct MockGpioMmio {
         rtc_pad_val: u32,
-        rtc_cntl_val: u32,
         efuse_rdata3: u32,
         log: [(u32, u32); 8],
         log_len: usize,
     }
 
     impl MockGpioMmio {
-        const fn new(rtc_pad_val: u32, rtc_cntl_val: u32) -> Self {
+        const fn new(rtc_pad_val: u32) -> Self {
             Self {
                 rtc_pad_val,
-                rtc_cntl_val,
                 efuse_rdata3: 0,
                 log: [(0, 0); 8],
                 log_len: 0,
@@ -230,33 +376,43 @@ mod tests {
         }
 
         const fn with_pkg(pkg_ver: u32) -> Self {
-            let mut m = Self::new(0xFFFF_FFFF, 0xFFFF_FFFF);
+            let mut m = Self::new(0xFFFF_FFFF);
             m.efuse_rdata3 = rdata3_for_pkg(pkg_ver);
             m
         }
-    }
 
-    impl GpioMmio for MockGpioMmio {
-        fn read_u32(&self, reg: Gpio16Reg) -> u32 {
-            match reg {
-                Gpio16Reg::RtcIoDigPadHold => self.rtc_pad_val,
-                Gpio16Reg::RtcCntlHoldForce => self.rtc_cntl_val,
-                Gpio16Reg::EfuseBlk0Rdata3 => self.efuse_rdata3,
-                _ => 0,
-            }
-        }
-
-        fn write_u32(&mut self, reg: Gpio16Reg, val: u32) {
+        fn push_log(&mut self, addr: u32, val: u32) {
             if self.log_len < self.log.len() {
-                self.log[self.log_len] = (reg.addr(), val);
+                self.log[self.log_len] = (addr, val);
                 self.log_len += 1;
             }
         }
     }
 
+    impl GpioMmio for MockGpioMmio {
+        fn read_u32(&self, reg: Gpio16ReadReg) -> u32 {
+            match reg {
+                Gpio16ReadReg::RtcIoDigPadHold => self.rtc_pad_val,
+                Gpio16ReadReg::EfuseBlk0Rdata3 => self.efuse_rdata3,
+            }
+        }
+
+        fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32) {
+            self.push_log(reg.addr(), val);
+        }
+
+        fn set_gpio16_out_high(&mut self) {
+            self.push_log(GPIO_OUT_W1TS_REG, GPIO16_BIT);
+        }
+
+        fn set_gpio16_output_enable(&mut self) {
+            self.push_log(GPIO_ENABLE_W1TS_REG, GPIO16_BIT);
+        }
+    }
+
     #[test]
     fn test_gpio16_init_sequence() {
-        let mut mock = MockGpioMmio::new(0xFFFF_FFFF, 0xFFFF_FFFF);
+        let mut mock = MockGpioMmio::new(0xFFFF_FFFF);
         assert!(init_gpio16_psram_cs(&mut mock));
 
         assert_eq!(mock.log_len, 5);
@@ -265,10 +421,10 @@ mod tests {
         assert_eq!(mock.log[2], (IO_MUX_GPIO16_REG, 0x0000_2B00));
         assert_eq!(mock.log[3], (GPIO_ENABLE_W1TS_REG, 1 << 16));
         assert_eq!(mock.log[4], (RTC_IO_DIG_PAD_HOLD_REG, !(1 << 9)));
-        // GPIO16 is not an RTC pad: RTC_CNTL_HOLD_FORCE must never be written.
+        // GPIO16 is not an RTC pad: RTC_CNTL_HOLD_FORCE (0x3FF4_80C8) must never be written.
         assert!(!mock.log[..mock.log_len]
             .iter()
-            .any(|&(addr, _)| addr == RTC_CNTL_HOLD_FORCE_REG));
+            .any(|&(addr, _)| addr == 0x3FF4_80C8));
     }
 
     #[test]
@@ -296,37 +452,24 @@ mod tests {
         }
 
         impl GpioMmio for PadStateMock {
-            fn read_u32(&self, reg: Gpio16Reg) -> u32 {
+            fn read_u32(&self, reg: Gpio16ReadReg) -> u32 {
                 match reg {
-                    Gpio16Reg::RtcIoDigPadHold => self.rtc_pad_hold,
-                    Gpio16Reg::EfuseBlk0Rdata3 => self.efuse_rdata3,
-                    _ => 0,
+                    Gpio16ReadReg::RtcIoDigPadHold => self.rtc_pad_hold,
+                    Gpio16ReadReg::EfuseBlk0Rdata3 => self.efuse_rdata3,
                 }
             }
 
-            fn write_u32(&mut self, reg: Gpio16Reg, val: u32) {
+            fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32) {
                 match reg {
-                    Gpio16Reg::GpioOutW1ts => {
-                        if (val & (1 << 16)) != 0 {
-                            self.gpio_out_16 = true;
-                        }
-                        self.assert_cs_not_glitched("GpioOutW1ts");
-                    }
-                    Gpio16Reg::GpioFunc16OutSelCfg => {
+                    Gpio16WriteReg::GpioFunc16OutSelCfg => {
                         self.func16_simple_out = val == GPIO16_SIMPLE_OUT_SIG;
                         self.assert_cs_not_glitched("GpioFunc16OutSelCfg");
                     }
-                    Gpio16Reg::IoMuxGpio16 => {
+                    Gpio16WriteReg::IoMuxGpio16 => {
                         self.io_mux_configured = val == GPIO16_PULLUP_CFG;
                         self.assert_cs_not_glitched("IoMuxGpio16");
                     }
-                    Gpio16Reg::GpioEnableW1ts => {
-                        if (val & (1 << 16)) != 0 {
-                            self.gpio_enable_16 = true;
-                        }
-                        self.assert_cs_not_glitched("GpioEnableW1ts");
-                    }
-                    Gpio16Reg::RtcIoDigPadHold => {
+                    Gpio16WriteReg::RtcIoDigPadHold => {
                         let releasing = (self.rtc_pad_hold & GPIO16_DIG_PAD_HOLD_BIT) != 0
                             && (val & GPIO16_DIG_PAD_HOLD_BIT) == 0;
                         if releasing {
@@ -341,10 +484,17 @@ mod tests {
                         self.rtc_pad_hold = val;
                         self.assert_cs_not_glitched("RtcIoDigPadHold");
                     }
-                    Gpio16Reg::RtcCntlHoldForce | Gpio16Reg::EfuseBlk0Rdata3 => {
-                        panic!("unexpected write to {reg:?}");
-                    }
                 }
+            }
+
+            fn set_gpio16_out_high(&mut self) {
+                self.gpio_out_16 = true;
+                self.assert_cs_not_glitched("GpioOutW1ts");
+            }
+
+            fn set_gpio16_output_enable(&mut self) {
+                self.gpio_enable_16 = true;
+                self.assert_cs_not_glitched("GpioEnableW1ts");
             }
         }
 
@@ -388,7 +538,7 @@ mod tests {
         // GPIO23 -> BIT(16).
         assert_eq!(GPIO16_DIG_PAD_HOLD_BIT, 1 << 9);
 
-        let mut mock = MockGpioMmio::new(0xFFFF_FFFF, 0xFFFF_FFFF);
+        let mut mock = MockGpioMmio::new(0xFFFF_FFFF);
         release_psram_cs_hold(&mut mock);
         assert_eq!(mock.log_len, 1);
         let (addr, written) = mock.log[0];
@@ -399,7 +549,7 @@ mod tests {
         assert_ne!(written & (1 << 16), 0, "GPIO23 hold must be preserved");
 
         // No hold bits set: release must not set any.
-        let mut clear = MockGpioMmio::new(0, 0);
+        let mut clear = MockGpioMmio::new(0);
         release_psram_cs_hold(&mut clear);
         assert_eq!(clear.log_len, 1);
         assert_eq!(clear.log[0], (RTC_IO_DIG_PAD_HOLD_REG, 0));
@@ -437,19 +587,48 @@ mod tests {
     }
 
     #[test]
-    fn test_gpio16_reg_discriminants_are_verified_aligned_addrs() {
-        let pairs = [
-            (Gpio16Reg::IoMuxGpio16, IO_MUX_GPIO16_REG),
-            (Gpio16Reg::RtcCntlHoldForce, RTC_CNTL_HOLD_FORCE_REG),
-            (Gpio16Reg::RtcIoDigPadHold, RTC_IO_DIG_PAD_HOLD_REG),
-            (Gpio16Reg::GpioOutW1ts, GPIO_OUT_W1TS_REG),
-            (Gpio16Reg::GpioFunc16OutSelCfg, GPIO_FUNC16_OUT_SEL_CFG_REG),
-            (Gpio16Reg::GpioEnableW1ts, GPIO_ENABLE_W1TS_REG),
-            (Gpio16Reg::EfuseBlk0Rdata3, EFUSE_BLK0_RDATA3_REG),
+    fn test_gpio16_reg_discriminants_are_verified_apb_aligned_and_partitioned() {
+        let read_pairs = [
+            (Gpio16ReadReg::RtcIoDigPadHold, RTC_IO_DIG_PAD_HOLD_REG),
+            (Gpio16ReadReg::EfuseBlk0Rdata3, EFUSE_BLK0_RDATA3_REG),
         ];
-        for (reg, expected) in pairs {
+        assert_eq!(read_pairs.len(), Gpio16ReadReg::ALL.len());
+        for (reg, expected) in read_pairs {
             assert_eq!(reg.addr(), expected);
             assert_eq!(reg.addr() & 0x3, 0);
+            assert!((ESP32_APB_MMIO_START..=ESP32_APB_MMIO_END).contains(&reg.addr()));
         }
+
+        let write_pairs = [
+            (Gpio16WriteReg::IoMuxGpio16, IO_MUX_GPIO16_REG),
+            (Gpio16WriteReg::RtcIoDigPadHold, RTC_IO_DIG_PAD_HOLD_REG),
+            (
+                Gpio16WriteReg::GpioFunc16OutSelCfg,
+                GPIO_FUNC16_OUT_SEL_CFG_REG,
+            ),
+        ];
+        assert_eq!(write_pairs.len(), Gpio16WriteReg::ALL.len());
+        for (reg, expected) in write_pairs {
+            assert_eq!(reg.addr(), expected);
+            assert_eq!(reg.addr() & 0x3, 0);
+            assert!((ESP32_APB_MMIO_START..=ESP32_APB_MMIO_END).contains(&reg.addr()));
+            assert_ne!(reg.addr(), EFUSE_BLK0_RDATA3_REG);
+            assert_ne!(reg.addr(), GPIO_OUT_W1TS_REG);
+            assert_ne!(reg.addr(), GPIO_ENABLE_W1TS_REG);
+        }
+    }
+
+    #[test]
+    fn test_xtensa_gpio_mmio_singleton_and_private_hold_release() {
+        let prod_src = include_str!("gpio16.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("gpio16.rs production source");
+        assert!(!prod_src.contains("pub struct XtensaGpioMmio;"));
+        assert!(prod_src.contains("static XTENSA_GPIO_MMIO_TAKEN: AtomicBool"));
+        assert!(prod_src.contains("pub unsafe fn take() -> Option<Self>"));
+        assert!(!prod_src.contains("pub fn release_psram_cs_hold"));
+        assert!(!prod_src.contains("RtcCntlHoldForce"));
+        assert!(prod_src.contains("pub fn init_gpio16_xtensa(mmio: &mut XtensaGpioMmio)"));
     }
 }

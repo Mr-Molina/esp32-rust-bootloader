@@ -1210,6 +1210,41 @@ impl RomCache {
             None
         }
     }
+
+    /// Disables the PRO CPU flash cache under [`RomCacheLock`], runs `op`, and
+    /// unconditionally flushes the PRO CPU flash cache before releasing the
+    /// lock.
+    ///
+    /// Returns `None` if [`RomCacheLock`] is already held.
+    pub(crate) fn with_pro_cache_disabled<T>(&mut self, op: impl FnOnce() -> T) -> Option<T> {
+        struct ProCacheFlushGuard {
+            _lock: RomCacheLock,
+        }
+
+        impl Drop for ProCacheFlushGuard {
+            fn drop(&mut self) {
+                // JUSTIFICATION: SPI flash attachment requires invalidating PRO
+                // cache lines on every exit path before releasing
+                // `RomCacheLock`.
+                // SAFETY: `CpuId::Pro` is validated (`0`) and `self._lock`
+                // enforces exclusive cache control.
+                unsafe {
+                    Cache_Flush_rom(CpuId::Pro.as_u32());
+                }
+            }
+        }
+
+        let lock = RomCacheLock::try_acquire()?;
+        // JUSTIFICATION: PRO flash cache must be disabled before reconfiguring
+        // SPI0/SPI1 timing or calling Mask ROM SPI flash setup routines.
+        // SAFETY: `CpuId::Pro` is validated (`0`), `lock` enforces exclusive
+        // cache control, and the 2nd-stage bootloader runs from IRAM/DRAM.
+        unsafe {
+            Cache_Read_Disable_rom(CpuId::Pro.as_u32());
+        }
+        let _guard = ProCacheFlushGuard { _lock: lock };
+        Some(op())
+    }
 }
 
 #[cfg(target_arch = "xtensa")]

@@ -389,9 +389,15 @@ pub fn run_xtensa_boot() -> ! {
     //    PLL), and arming it after the PLL/flash-attach delays keeps the full
     //    timeout budget for partition/otadata/image work. It is fed again
     //    before every candidate image.
-    init_gpio16_xtensa();
+    // JUSTIFICATION: Claiming the GPIO 16 MMIO singleton first so PSRAM CS#
+    // is parked high before any SPI, WDT, or DPORT mutation.
+    // SAFETY: Single-core PRO CPU with interrupts masked in `_start`;
+    // `init_gpio16_xtensa` gates GPIO 16 writes on `gpio16_is_psram_cs`.
+    let mut gpio_opt = unsafe { XtensaGpioMmio::take() };
+    if let Some(gpio) = gpio_opt.as_mut() {
+        init_gpio16_xtensa(gpio);
+    }
 
-    let mut gpio = XtensaGpioMmio;
     let (mut wdt, wdt_ok) = match XtensaWdtMmio::take() {
         Some(wdt) => (wdt, true),
         None => (
@@ -410,7 +416,12 @@ pub fn run_xtensa_boot() -> ! {
         configure_brownout_and_isolation(&mut wdt);
     }
 
-    let mut clk = XtensaClockMmio;
+    // JUSTIFICATION: Clock and SPI flash configuration requires exclusive
+    // ownership of `XtensaClockMmio`.
+    // SAFETY: Single-core PRO CPU executing from IRAM/DRAM with interrupts
+    // masked and APP CPU held in reset; SPI0/SPI1 mutations run only inside
+    // `attach_flash_4mb_dio` with PRO flash cache disabled via `RomCache`.
+    let clk_opt = unsafe { XtensaClockMmio::take() };
     // JUSTIFICATION: Loading verified application RAM/RTC segments requires
     // exclusive ownership of `XtensaRamSink`.
     // SAFETY: `linkall.x` confines bootloader code, stack, `.data`, and `.bss`
@@ -418,20 +429,31 @@ pub fn run_xtensa_boot() -> ! {
     // disjoint from allowlisted application DRAM0/IRAM0 and RTC load spans,
     // and `hold_app_cpu_in_reset` holds APP CPU in reset.
     let ram_opt = unsafe { XtensaRamSink::take() };
-    let (true, Some(mut flash), Some(mut cache), Some(mut ram), Some(mut dport)) = (
+    let (
+        true,
+        Some(mut gpio),
+        Some(mut clk),
+        Some(mut flash),
+        Some(mut cache),
+        Some(mut ram),
+        Some(mut dport),
+    ) = (
         wdt_ok,
+        gpio_opt,
+        clk_opt,
         RomFlash::take(),
         RomCache::take(),
         ram_opt,
         XtensaDportMask::take(),
-    ) else {
+    )
+    else {
         record_boot_stage(&mut wdt, BOOT_FAIL_HW_INIT);
         fatal_reset_xtensa(&mut wdt);
     };
     cache.flush_uart0();
-    configure_bbpll_240m_apb_80m();
+    configure_bbpll_240m_apb_80m(&mut clk, &mut wdt);
 
-    if attach_flash_4mb_dio().is_err() {
+    if attach_flash_4mb_dio(&mut gpio, &mut clk, &mut flash, &mut cache).is_err() {
         record_boot_stage(&mut wdt, BOOT_FAIL_HW_INIT);
         cache.flush_uart0();
         fatal_reset_xtensa(&mut wdt);
@@ -460,7 +482,8 @@ pub fn run_xtensa_boot() -> ! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gpio16::Gpio16Reg;
+    use crate::clock_spi_psram::{ClockReadReg, ClockWriteReg};
+    use crate::gpio16::{Gpio16ReadReg, Gpio16WriteReg};
     use crate::image_verify::Sha256;
     use crate::image_verify::ESP_CHECKSUM_MAGIC;
     use crate::image_verify::ESP_IMAGE_HEADER_MAGIC;
@@ -516,18 +539,24 @@ mod tests {
     }
 
     impl GpioMmio for MockGpio {
-        fn read_u32(&self, _reg: Gpio16Reg) -> u32 {
+        fn read_u32(&self, _reg: Gpio16ReadReg) -> u32 {
             0
         }
 
-        fn write_u32(&mut self, reg: Gpio16Reg, val: u32) {
+        fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32) {
             self.writes += 1;
-            if reg == Gpio16Reg::IoMuxGpio16 && val == 0x2B00 {
+            if reg == Gpio16WriteReg::IoMuxGpio16 && val == 0x2B00 {
                 self.saw_pullup = true;
             }
-            if reg == Gpio16Reg::GpioEnableW1ts && val == (1 << 16) {
-                self.saw_enable = true;
-            }
+        }
+
+        fn set_gpio16_out_high(&mut self) {
+            self.writes += 1;
+        }
+
+        fn set_gpio16_output_enable(&mut self) {
+            self.writes += 1;
+            self.saw_enable = true;
         }
     }
 
@@ -618,11 +647,11 @@ mod tests {
     }
 
     impl ClockMmio for MockClock {
-        fn read_u32(&self, _addr: u32) -> u32 {
+        fn read_u32(&self, _reg: ClockReadReg) -> u32 {
             0
         }
 
-        fn write_u32(&mut self, _addr: u32, _val: u32) {
+        fn write_u32(&mut self, _reg: ClockWriteReg, _val: u32) {
             self.writes += 1;
         }
     }
@@ -2153,17 +2182,27 @@ mod tests {
         let brownout_pos = xtensa_boot
             .find("configure_brownout_and_isolation(&mut wdt)")
             .expect("configure_brownout_and_isolation must run in run_xtensa_boot");
+        let gpio_take_pos = xtensa_boot
+            .find("XtensaGpioMmio::take()")
+            .expect("XtensaGpioMmio::take must exist");
+        let clk_take_pos = xtensa_boot
+            .find("XtensaClockMmio::take()")
+            .expect("XtensaClockMmio::take must exist");
         let rom_flash_pos = xtensa_boot
             .find("RomFlash::take()")
             .expect("RomFlash::take must exist");
         let bbpll_pos = xtensa_boot
-            .find("configure_bbpll_240m_apb_80m()")
-            .expect("configure_bbpll_240m_apb_80m must exist");
+            .find("configure_bbpll_240m_apb_80m(&mut clk, &mut wdt)")
+            .expect("configure_bbpll_240m_apb_80m must borrow clk and wdt");
         let attach_pos = xtensa_boot
-            .find("attach_flash_4mb_dio()")
-            .expect("attach_flash_4mb_dio must exist");
+            .find("attach_flash_4mb_dio(&mut gpio, &mut clk, &mut flash, &mut cache)")
+            .expect("attach_flash_4mb_dio must borrow gpio, clk, flash, and cache");
+        assert!(gpio_take_pos < app_reset_pos);
+        assert!(app_reset_pos < clk_take_pos);
         assert!(app_reset_pos < rom_flash_pos);
         assert!(brownout_pos < bbpll_pos);
         assert!(bbpll_pos < attach_pos);
+        assert!(!xtensa_boot.contains("XtensaGpioMmio;"));
+        assert!(!xtensa_boot.contains("XtensaClockMmio;"));
     }
 }

@@ -17,9 +17,11 @@ pub mod wdt;
 pub use boot::run_xtensa_boot;
 pub use boot::{prepare_boot_image, BootError, BOOT_FAIL_PANIC};
 #[cfg(target_arch = "xtensa")]
-pub use clock_spi_psram::{attach_flash_4mb_dio, XtensaClockMmio};
-pub use clock_spi_psram::{configure_ticks, uart0_clkdiv_for_115200, ClockMmio};
-pub use gpio16::{init_gpio16_psram_cs, release_psram_cs_hold, Gpio16Reg, GpioMmio};
+pub use clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, XtensaClockMmio};
+pub use clock_spi_psram::{
+    configure_ticks, uart0_clkdiv_for_115200, ClockMmio, ClockReadReg, ClockWriteReg,
+};
+pub use gpio16::{init_gpio16_psram_cs, Gpio16ReadReg, Gpio16WriteReg, GpioMmio};
 #[cfg(target_arch = "xtensa")]
 pub use gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 pub use image_verify::{
