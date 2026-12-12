@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 const SUPPORTED_XTENSA_TARGET: &str = "xtensa-esp32-none-elf";
 const LINK_SEARCH_KIND: &str = "native";
+const BOOTLOADER_BIN_NAME: &str = "esp32-rust-bootloader";
+const NOSTARTFILES_LINK_ARG: &str = "-nostartfiles";
+const LINKER_SCRIPT_LINK_ARG: &str = "-Tlinkall.x";
 const ORPHAN_HANDLING_LINK_ARG: &str = "-Wl,--orphan-handling=error";
 
 const LINKER_SCRIPT: &str = r#"MEMORY
@@ -228,6 +231,13 @@ fn format_link_search_directive(out_dir: &Path) -> Result<String, BuildError> {
     ))
 }
 
+fn bootloader_bin_link_arg_directives() -> [String; 2] {
+    [
+        format!("cargo:rustc-link-arg-bin={BOOTLOADER_BIN_NAME}={NOSTARTFILES_LINK_ARG}"),
+        format!("cargo:rustc-link-arg-bin={BOOTLOADER_BIN_NAME}={LINKER_SCRIPT_LINK_ARG}"),
+    ]
+}
+
 fn write_linker_script(out_dir: &Path, script: &str) -> Result<PathBuf, BuildError> {
     let linkall_path = out_dir.join("linkall.x");
     fs::write(&linkall_path, script).map_err(|err| BuildError::WriteLinkerScript {
@@ -307,6 +317,9 @@ fn run() -> Result<(), BuildError> {
             let _linkall_path = write_linker_script(&out_dir, LINKER_SCRIPT)?;
             let search_directive = format_link_search_directive(&out_dir)?;
             println!("{search_directive}");
+            for directive in bootloader_bin_link_arg_directives() {
+                println!("{directive}");
+            }
             println!("cargo:rustc-link-arg={ORPHAN_HANDLING_LINK_ARG}");
         }
     }
@@ -481,5 +494,16 @@ mod tests {
         assert!(LINKER_SCRIPT.contains(".comment 0 : { KEEP(*(.comment)) }"));
         assert!(LINKER_SCRIPT.contains(".debug_info 0 :"));
         assert!(LINKER_SCRIPT.contains("/DISCARD/ :"));
+    }
+
+    #[test]
+    fn bin_link_arg_directives_pass_nostartfiles_and_linkall() {
+        assert_eq!(
+            bootloader_bin_link_arg_directives(),
+            [
+                "cargo:rustc-link-arg-bin=esp32-rust-bootloader=-nostartfiles".to_owned(),
+                "cargo:rustc-link-arg-bin=esp32-rust-bootloader=-Tlinkall.x".to_owned(),
+            ]
+        );
     }
 }

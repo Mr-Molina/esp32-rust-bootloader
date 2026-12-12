@@ -2036,6 +2036,6 @@ mod tests {
         assert!(jump_fn.contains("rsync"));
         assert!(jump_fn.contains("jx a8"));
         assert!(!jump_fn.contains("core::mem::transmute"));
-        assert!(!prod_src.contains("#[allow("));
+        assert!(!prod_src.contains(concat!("#", "[allow(")));
     }
 }

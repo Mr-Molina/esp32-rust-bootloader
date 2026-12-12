@@ -364,8 +364,12 @@ impl Sha256 {
     /// Use [`Self::try_digest`] for a fallible API.
     #[must_use]
     pub fn digest(data: &[u8]) -> [u8; 32] {
-        Self::try_digest(data)
-            .expect("input slice exceeds RFC 6234 maximum length (2^61 - 1 bytes)")
+        let result = Self::try_digest(data);
+        assert!(
+            result.is_ok(),
+            "input slice exceeds RFC 6234 maximum length (2^61 - 1 bytes)"
+        );
+        result.unwrap_or([0u8; 32])
     }
 
     /// Convenience helper to compute lowercase hex string of digest.

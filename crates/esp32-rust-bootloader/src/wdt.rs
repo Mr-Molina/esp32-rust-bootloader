@@ -173,13 +173,19 @@ pub const fn rtc_wdt_timeout_ticks(timeout_ms: u32, slow_clk_hz: u32) -> Option<
     }
 }
 
+const RTC_WDT_BOOT_STG0_TICKS_OPT: Option<u32> =
+    rtc_wdt_timeout_ticks(RTC_WDT_BOOT_TIMEOUT_MS, RTC_SLOW_CLK_RC_HZ);
+const _: () = assert!(
+    RTC_WDT_BOOT_STG0_TICKS_OPT.is_some(),
+    "RTC WDT boot timeout overflows the stage-0 hold register"
+);
+
 /// RTC WDT stage-0 hold value: [`RTC_WDT_BOOT_TIMEOUT_MS`] at
 /// [`RTC_SLOW_CLK_RC_HZ`] (1,350,000 ticks, ~9 s).
-pub const RTC_WDT_BOOT_STG0_TICKS: u32 =
-    match rtc_wdt_timeout_ticks(RTC_WDT_BOOT_TIMEOUT_MS, RTC_SLOW_CLK_RC_HZ) {
-        Some(ticks) => ticks,
-        None => panic!("RTC WDT boot timeout overflows the stage-0 hold register"),
-    };
+pub const RTC_WDT_BOOT_STG0_TICKS: u32 = match RTC_WDT_BOOT_STG0_TICKS_OPT {
+    Some(ticks) => ticks,
+    None => 0,
+};
 
 /// RTC watchdog `WDTCONFIG0` word: enabled, stage 0 action = system reset
 /// ([`RTC_WDT_STG_SEL_RESET_SYSTEM`], which keeps the RTC domain and therefore
@@ -266,16 +272,16 @@ const _: () = {
         RTC_CNTL_STORE6_REG,
         RTC_CNTL_STORE7_REG,
     ];
-    let mut i = 0;
-    while i < ALL_REGS.len() {
-        let addr = ALL_REGS[i].addr();
+    let mut regs: &[WdtReg] = &ALL_REGS;
+    while let Some((reg, rest)) = regs.split_first() {
+        let addr = reg.addr();
         assert!(addr != 0 && (addr & 0x3) == 0);
-        let mut r = 0;
-        while r < RESERVED_STORES.len() {
-            assert!(addr != RESERVED_STORES[r]);
-            r += 1;
+        let mut reserved: &[u32] = &RESERVED_STORES;
+        while let Some((&res_addr, res_rest)) = reserved.split_first() {
+            assert!(addr != res_addr);
+            reserved = res_rest;
         }
-        i += 1;
+        regs = rest;
     }
 };
 
@@ -445,6 +451,8 @@ impl XtensaWdtMmio {
     /// single-core masked-interrupt WDT feed paths where no concurrent
     /// read-modify-write or `WDTWPROTECT` unlock sequence is active on another
     /// `XtensaWdtMmio` handle.
+    // JUSTIFICATION: Diverging panic/fault reset paths cannot return or borrow
+    // the boot-time `XtensaWdtMmio` singleton through normal ownership.
     #[must_use]
     pub unsafe fn steal() -> Self {
         Self {

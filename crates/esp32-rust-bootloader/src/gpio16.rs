@@ -272,6 +272,8 @@ impl XtensaGpioMmio {
     /// gate GPIO 16 pin mutations on [`gpio16_is_psram_cs`] (for example via
     /// [`init_gpio16_xtensa`] / [`init_gpio16_psram_cs`]) so embedded-flash
     /// packages are never disturbed.
+    // JUSTIFICATION: Bare-metal GPIO 16 MMIO singleton cannot be verified by the
+    // compiler to run single-core with eFuse package gating.
     #[must_use]
     pub unsafe fn take() -> Option<Self> {
         if XTENSA_GPIO_MMIO_TAKEN

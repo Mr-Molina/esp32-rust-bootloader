@@ -1357,6 +1357,9 @@ impl XtensaClockMmio {
     /// and must only write valid ESP32 clock/DBIAS/SPI configurations (for
     /// example via [`configure_bbpll_240m_apb_80m`], [`attach_flash_4mb_dio`],
     /// and [`configure_ticks_apb`]).
+    // JUSTIFICATION: Bare-metal MMIO singleton cannot be verified by the Rust
+    // compiler to run single-core with flash cache disabled and valid clock/SPI
+    // register state.
     #[must_use]
     pub unsafe fn take() -> Option<Self> {
         if XTENSA_CLOCK_MMIO_TAKEN

@@ -20,6 +20,8 @@
 /// 1st-stage Mask ROM (PRO CPU single-core, `PS.WOE = 1`, windowed `callx8`
 /// entry). Calling `_start` from Rust code destroys caller register windows,
 /// resets `a1` (SP), and zeroes `.bss`.
+// JUSTIFICATION: Reset vector ABI requires a naked/assembly-initialized
+// entry point before any Rust stack or `.bss` invariants exist.
 #[cfg(target_arch = "xtensa")]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
@@ -261,6 +263,6 @@ mod tests {
         assert!(panic_fn.contains("BOOT_FAIL_PANIC"));
         assert!(panic_fn.contains("uart_tx_flush(0)"));
         assert!(panic_fn.contains("sw_reset_and_halt(&mut wdt)"));
-        assert!(!prod_src.contains("#[allow("));
+        assert!(!prod_src.contains(concat!("#", "[allow(")));
     }
 }

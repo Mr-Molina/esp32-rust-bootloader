@@ -11,18 +11,22 @@ edition = "2021"
 license = "Apache-2.0 OR MIT"
 
 [workspace.lints.rust]
-unsafe_op_in_unsafe_fn = "warn"
-static_mut_refs = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+static_mut_refs = "deny"
 
 [workspace.lints.clippy]
-unwrap_used = "warn"
-undocumented_unsafe_blocks = "warn"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unreachable = "deny"
+undocumented_unsafe_blocks = "deny"
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = "fat"
 codegen-units = 1
-debug = 2
+debug = 0
+strip = "debuginfo"
 overflow-checks = true
 debug-assertions = false
 incremental = false

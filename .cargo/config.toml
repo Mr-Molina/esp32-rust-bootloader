@@ -2,11 +2,8 @@
 # `xtensa-esp32-elf-gcc` from PATH (the target spec's default), which
 # `espup`'s `export-esp.sh` provides. Do not set `[build] target` here; host
 # tests (`cargo test --workspace`) must keep building for the host.
-[target.xtensa-esp32-none-elf]
-rustflags = [
-    "-C", "link-arg=-nostartfiles",
-    "-C", "link-arg=-Tlinkall.x",
-]
+# Linker arguments (-nostartfiles, -Tlinkall.x, -Wl,--orphan-handling=error)
+# are emitted by `crates/esp32-rust-bootloader/build.rs` for xtensa-esp32-none-elf.
 
 [alias]
 # `cargo xtask <subcommand>` builds the host tooling crate for the current

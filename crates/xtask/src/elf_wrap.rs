@@ -916,7 +916,7 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
             ));
         }
         let expected_hash = &image[hash_start..hash_end];
-        let computed_hash = Sha256::digest(&image[..=chk_offset]);
+        let computed_hash = Sha256::try_digest(&image[..=chk_offset]).map_err(|e| e.to_string())?;
         if computed_hash != expected_hash {
             return Err("Appended SHA-256 digest mismatch".to_string());
         }
@@ -1707,7 +1707,7 @@ fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Ve
     out.resize(padded_end, 0u8);
     out.push(xor_chk);
 
-    let digest = Sha256::digest(&out);
+    let digest = Sha256::try_digest(&out).map_err(|e| e.to_string())?;
     out.extend_from_slice(&digest);
     Ok(out)
 }
