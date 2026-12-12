@@ -1640,21 +1640,21 @@ pub fn enable_quad_flash_mmio<M: ClockMmio>(
     Ok(true)
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::marker::PhantomData;
-#[cfg(target_arch = "xtensa")]
-use core::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use core::sync::atomic::AtomicBool;
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::gpio16::XtensaGpioMmio;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::rom_boundary::{RomCache, RomFlash};
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::wdt::XtensaWdtMmio;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_CLOCK_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 // JUSTIFICATION: Mask ROM SPI flash and flash chip descriptor symbols for
 // Xtensa ESP32 require FFI linkage against fixed ROM addresses in `linkall.x`.
 // SAFETY: Symbol addresses are verified against `esp32.rom.ld` and
@@ -1683,7 +1683,7 @@ extern "C" {
     fn gpio_matrix_out(gpio: u32, signal_idx: u32, out_inv: bool, oen_inv: bool);
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 /// Configures BBPLL to 240 MHz CPU frequency and 80 MHz APB bus clock using
 /// the exclusive [`XtensaClockMmio`] and [`XtensaWdtMmio`] singletons.
 ///
@@ -1723,7 +1723,7 @@ pub fn configure_bbpll_240m_apb_80m(mmio: &mut XtensaClockMmio, wdt: &mut Xtensa
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 /// Configures `SPI0` and `SPI1` for 40 MHz DIO SPI flash, parks GPIO16
 /// (PSRAM CS#) high to prevent bus contention on packages where GPIO16 is
 /// PSRAM CS# (see [`crate::gpio16::gpio16_is_psram_cs`]; left untouched on
@@ -1855,7 +1855,7 @@ pub fn attach_flash_4mb_dio(
         .unwrap_or(Err(ClockSpiError::RomSpiError))
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 /// Real hardware MMIO singleton accessor for Xtensa Clock and SPI registers
 /// (`!Send + !Sync`).
 ///
@@ -1868,7 +1868,11 @@ pub struct XtensaClockMmio {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-#[cfg(target_arch = "xtensa")]
+/// Target hardware Clock/SPI MMIO type alias for Xtensa and RISC-V builds.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub type TargetClockMmio = XtensaClockMmio;
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaClockMmio {
     /// Claims exclusive ownership of the Xtensa Clock/SPI MMIO singleton.
     ///
@@ -1887,10 +1891,7 @@ impl XtensaClockMmio {
     // register state.
     #[must_use]
     pub unsafe fn take() -> Option<Self> {
-        if XTENSA_CLOCK_MMIO_TAKEN
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if crate::soc::claim_singleton(&XTENSA_CLOCK_MMIO_TAKEN) {
             Some(Self {
                 _private: (),
                 _not_send_sync: PhantomData,
@@ -1901,7 +1902,7 @@ impl XtensaClockMmio {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl ClockMmio for XtensaClockMmio {
     #[inline]
     fn read_u32(&self, reg: ClockReadReg) -> u32 {

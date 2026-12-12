@@ -47,11 +47,11 @@
 
 use crate::clock_spi_psram::configure_ticks_apb;
 use crate::clock_spi_psram::ClockMmio;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, XtensaClockMmio};
 use crate::gpio16::init_gpio16_psram_cs;
 use crate::gpio16::GpioMmio;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 use crate::image_verify::verify_app_image;
 use crate::mmu_jump::evaluate_wake_stub;
@@ -61,7 +61,7 @@ use crate::mmu_jump::CacheMaskControl;
 use crate::mmu_jump::RamSink;
 use crate::mmu_jump::WakeStubDecision;
 use crate::mmu_jump::WakeStubSource;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::mmu_jump::{
     jump_to_entry, jump_to_wake_stub, XtensaDportMask, XtensaRamSink, XtensaWakeStubSource,
 };
@@ -71,6 +71,7 @@ use crate::otadata::BootCandidate;
 use crate::otadata::OtaSelectError;
 use crate::otadata::OtaSelection;
 use crate::partitions::parse_partition_table;
+use crate::partitions::verify_partition_table_v2_signature;
 use crate::partitions::PartitionError;
 use crate::partitions::PartitionLayout;
 use crate::partitions::PartitionSpan;
@@ -83,19 +84,31 @@ use crate::rom_boundary::EfuseControl;
 use crate::rom_boundary::FlashError;
 use crate::rom_boundary::FlashIo;
 use crate::rom_boundary::NoopEfuse;
+use crate::rom_boundary::SecureBootMode;
 use crate::rom_boundary::BOOTLOADER_FLASH_OFFSET;
 use crate::rom_boundary::BOOTLOADER_REGION_SIZE;
 use crate::rom_boundary::EFUSE_FLASH_CRYPT_CONFIG_MAX;
 use crate::rom_boundary::FLASH_SECTOR_SIZE;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::rom_boundary::{RomCache, RomEfuse, RomFlash};
+use crate::secure_boot::enforce_anti_rollback;
+use crate::secure_boot::read_app_secure_version;
+use crate::secure_boot::verify_image_secure_boot;
+use crate::secure_boot::EcdsaP256Verifier;
+use crate::secure_boot::RejectEcdsaP256;
+use crate::secure_boot::RsaModExp;
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use crate::secure_boot::RomRsa;
+use crate::secure_boot::SecureBootImageParams;
+use crate::secure_boot::SoftwareRsa;
+use crate::secure_boot::ECDSA_P256_PUBKEY_BYTES;
 use crate::wdt::configure_watchdogs_and_isolation;
 use crate::wdt::record_boot_stage;
 use crate::wdt::rtc_wdt_feed;
 use crate::wdt::trigger_sw_reset;
 use crate::wdt::WdtMmio;
 use crate::wdt::WdtReg;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::wdt::{configure_brownout_and_isolation, hold_app_cpu_in_reset, XtensaWdtMmio};
 
 /// Breadcrumb recorded in `BOOT_BREADCRUMB_REG` (`RTC_CNTL_STORE0`) after early
@@ -158,6 +171,9 @@ pub const BOOT_FAIL_PANIC: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE |
 
 /// Failure: flash encryption eFuse setup or migration failed.
 pub const BOOT_FAIL_FLASH_ENCRYPTION: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x08;
+
+/// Secure Boot or anti-rollback verification failed.
+pub const BOOT_FAIL_SECURE_BOOT: u32 = BOOT_BREADCRUMB_TAG | BOOT_BREADCRUMB_FAILURE | 0x09;
 
 /// Returns `code` with the candidate `index` placed in bits `12:8`.
 ///
@@ -238,6 +254,58 @@ pub enum BootError {
     /// First-boot flash encryption finished; caller must reset into encrypted
     /// mode.
     FlashEncryptionRebootRequired,
+    /// Secure Boot signature or anti-rollback verification failed.
+    SecureBootFailed,
+}
+
+/// Secure Boot and anti-rollback enforcement configuration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BootSecureConfig {
+    /// Whether Secure Boot and anti-rollback checks are active.
+    pub enabled: bool,
+    /// Optional flash offset of the Secure Boot v2 partition table signature.
+    pub partition_sig_offset: Option<u32>,
+    /// Optional ECDSA P-256 public key (`Qx || Qy`) for Secure Boot v1.
+    pub v1_pubkey: Option<[u8; ECDSA_P256_PUBKEY_BYTES]>,
+    /// Whether to burn newer `SECURE_VERSION` bits into eFuse BLK3.
+    pub burn_secure_version: bool,
+}
+
+impl BootSecureConfig {
+    /// Disables Secure Boot and anti-rollback checks (legacy/unprovisioned).
+    pub const DISABLED: Self = Self {
+        enabled: false,
+        partition_sig_offset: None,
+        v1_pubkey: None,
+        burn_secure_version: false,
+    };
+
+    /// Enforces Secure Boot mode and `SECURE_VERSION` from hardware eFuses.
+    pub const FROM_EFUSE: Self = Self {
+        enabled: true,
+        partition_sig_offset: None,
+        v1_pubkey: None,
+        burn_secure_version: true,
+    };
+}
+
+impl Default for BootSecureConfig {
+    #[inline]
+    fn default() -> Self {
+        Self::DISABLED
+    }
+}
+
+/// Mutable eFuse and cryptographic verifier handles for [`prepare_boot_image_with_security`].
+pub struct BootSecurityCtx<'a, E, RSA, V> {
+    /// Hardware or mock eFuse controller.
+    pub efuse: &'a mut E,
+    /// RSA-3072 modular exponentiation backend.
+    pub rsa: &'a mut RSA,
+    /// ECDSA P-256 signature verification backend.
+    pub ecdsa: &'a mut V,
+    /// Secure Boot and anti-rollback policy.
+    pub config: BootSecureConfig,
 }
 
 /// First-boot flash encryption policy when `FLASH_CRYPT_CNT` parity is even.
@@ -310,7 +378,10 @@ fn emit_boot_log<L: BootLogSink>(log: &mut L, level: BootLogLevel, msg: &str) {
     }
 }
 
-#[cfg(all(target_arch = "xtensa", any(feature = "log-error", feature = "log-info")))]
+#[cfg(all(
+    any(target_arch = "xtensa", target_arch = "riscv32"),
+    any(feature = "log-error", feature = "log-info")
+))]
 // JUSTIFICATION: Mask ROM UART0 formatted print emits boot status lines when
 // `log-error` or `log-info` is enabled.
 // SAFETY: Matches ESP32 Mask ROM `int ets_printf(const char *fmt, ...)` symbol
@@ -319,12 +390,11 @@ extern "C" {
     fn ets_printf(fmt: *const core::ffi::c_char, ...) -> i32;
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 struct RomBootLog;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl BootLogSink for RomBootLog {
-    #[inline(always)]
     fn log_boot(&mut self, _level: BootLogLevel, msg: &str) {
         #[cfg(any(feature = "log-error", feature = "log-info"))]
         {
@@ -609,8 +679,9 @@ pub fn ensure_flash_encryption<F: FlashIo, E: EfuseControl, W: WdtMmio, L: BootL
     Ok(FlashEncryptionStatus::MigratedAndRebootRequired)
 }
 
-fn boot_candidates<G, W, K, F, C, R, D, L>(
+fn boot_candidates<G, W, K, F, C, R, D, E, L, RSA, V>(
     hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
+    sec: &mut BootSecurityCtx<'_, E, RSA, V>,
     log: &mut L,
     candidates: &[Option<BootCandidate>],
     sel_for_commit: Option<&OtaSelection>,
@@ -623,8 +694,16 @@ where
     C: CacheControl,
     R: RamSink,
     D: CacheMaskControl,
+    E: EfuseControl,
     L: BootLogSink,
+    RSA: RsaModExp,
+    V: EcdsaP256Verifier,
 {
+    let sec_mode = if sec.config.enabled {
+        sec.efuse.read_secure_boot_mode()
+    } else {
+        SecureBootMode::Disabled
+    };
     for (index, slot) in candidates.iter().enumerate() {
         let Some(cand) = slot else {
             continue;
@@ -634,35 +713,70 @@ where
 
         let failure = match verify_app_image(hw.flash, cand.span.offset, cand.span.size) {
             Ok(verified) => {
-                match load_ram_and_map_mmu(hw.flash, hw.cache, hw.ram, hw.dport, &verified) {
-                    Ok(()) => {
-                        if let Some(commit) =
-                            sel_for_commit.and_then(|sel| sel.pending_verify_for(cand))
-                        {
-                            if commit_pending_verify_with_encryption(hw.flash, &commit, encrypted)
-                                .is_err()
+                let sec_ok = if sec.config.enabled {
+                    let params = SecureBootImageParams {
+                        mode: sec_mode,
+                        v1_pubkey: sec.config.v1_pubkey.as_ref(),
+                        part_offset: cand.span.offset,
+                        image_end_offset: verified.image_end_offset(),
+                        image_sha256: verified.image_sha256(),
+                    };
+                    let sig_res = verify_image_secure_boot(
+                        hw.flash, sec.efuse, sec.rsa, sec.ecdsa, &params,
+                    );
+                    if sig_res.is_err() {
+                        Err(BOOT_FAIL_SECURE_BOOT)
+                    } else if let Ok(Some(app_ver)) =
+                        read_app_secure_version(hw.flash, cand.span.offset, cand.span.size)
+                    {
+                        let is_pending = sel_for_commit
+                            .and_then(|sel| sel.pending_verify_for(cand))
+                            .is_some();
+                        let burn = sec.config.burn_secure_version && !is_pending;
+                        enforce_anti_rollback(sec.efuse, app_ver, burn)
+                            .map_err(|_| BOOT_FAIL_SECURE_BOOT)
+                    } else {
+                        Ok(())
+                    }
+                } else {
+                    Ok(())
+                };
+
+                if let Err(sec_fail) = sec_ok {
+                    emit_boot_log(log, BootLogLevel::Error, "E: boot: sec");
+                    sec_fail
+                } else {
+                    match load_ram_and_map_mmu(hw.flash, hw.cache, hw.ram, hw.dport, &verified) {
+                        Ok(()) => {
+                            if let Some(commit) =
+                                sel_for_commit.and_then(|sel| sel.pending_verify_for(cand))
                             {
-                                flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
+                                if commit_pending_verify_with_encryption(
+                                    hw.flash, &commit, encrypted,
+                                )
+                                .is_err()
+                                {
+                                    flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
+                                }
                             }
+                            record_boot_stage(hw.wdt, BOOT_STAGE_IMAGE_LOADED | flags);
+                            emit_boot_log(log, BootLogLevel::Info, "I: boot: img ok");
+                            return Ok(verified.entry_addr());
                         }
-                        record_boot_stage(hw.wdt, BOOT_STAGE_IMAGE_LOADED | flags);
-                        emit_boot_log(log, BootLogLevel::Info, "I: boot: img ok");
-                        return Ok(verified.entry_addr());
-                    }
-                    Err(BootJumpError::IntegrityMismatch) => {
-                        // TOCTOU flash tampering detected after RAM scrubbing:
-                        // fail immediately so the caller resets instead of
-                        // falling through in-place.
-                        record_boot_stage(
-                            hw.wdt,
-                            candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, index) | flags,
-                        );
-                        emit_boot_log(log, BootLogLevel::Error, "E: boot: load");
-                        return Err(BootError::IntegrityFault);
-                    }
-                    Err(_) => {
-                        emit_boot_log(log, BootLogLevel::Error, "E: boot: load");
-                        BOOT_FAIL_LOAD_MAP
+                        Err(BootJumpError::IntegrityMismatch) => {
+                            // TOCTOU flash tampering detected after RAM
+                            // scrubbing: fail immediately so caller resets.
+                            record_boot_stage(
+                                hw.wdt,
+                                candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, index) | flags,
+                            );
+                            emit_boot_log(log, BootLogLevel::Error, "E: boot: load");
+                            return Err(BootError::IntegrityFault);
+                        }
+                        Err(_) => {
+                            emit_boot_log(log, BootLogLevel::Error, "E: boot: load");
+                            BOOT_FAIL_LOAD_MAP
+                        }
                     }
                 }
             }
@@ -721,9 +835,9 @@ where
     R: RamSink,
     D: CacheMaskControl,
 {
-    #[cfg(target_arch = "xtensa")]
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     let mut log = RomBootLog;
-    #[cfg(not(target_arch = "xtensa"))]
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
     let mut log = NoopBootLog;
     let mut hw = BootHw {
         gpio,
@@ -846,6 +960,47 @@ where
     L: BootLogSink,
     H: BoardInitHooks,
 {
+    let mut rsa = SoftwareRsa;
+    let mut ecdsa = RejectEcdsaP256;
+    let mut sec = BootSecurityCtx {
+        efuse,
+        rsa: &mut rsa,
+        ecdsa: &mut ecdsa,
+        config: BootSecureConfig::DISABLED,
+    };
+    prepare_boot_image_with_security(hw, &mut sec, log, strap, enc_policy, hooks)
+}
+
+/// Orchestrates the 2nd-stage bootloader sequence with flash encryption,
+/// Secure Boot v1/v2 verification, and `SECURE_VERSION` anti-rollback checks.
+///
+/// # Errors
+///
+/// Same error contract as [`prepare_boot_image_with_encryption`], plus
+/// [`BootError::SecureBootFailed`] when partition table signature verification
+/// fails.
+pub fn prepare_boot_image_with_security<G, W, K, F, C, R, D, E, L, H, RSA, V>(
+    hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
+    sec: &mut BootSecurityCtx<'_, E, RSA, V>,
+    log: &mut L,
+    strap: BootStrapConfig,
+    enc_policy: BootEncryptionPolicy,
+    hooks: &mut H,
+) -> Result<u32, BootError>
+where
+    G: GpioMmio,
+    W: WdtMmio,
+    K: ClockMmio,
+    F: FlashIo,
+    C: CacheControl,
+    R: RamSink,
+    D: CacheMaskControl,
+    E: EfuseControl,
+    L: BootLogSink,
+    H: BoardInitHooks,
+    RSA: RsaModExp,
+    V: EcdsaP256Verifier,
+{
     hooks.before_init();
     // On Xtensa, `run_xtensa_boot` and `attach_flash_4mb_dio` already drove
     // GPIO16; re-asserting the same idempotent configuration here keeps this
@@ -856,6 +1011,18 @@ where
     emit_boot_log(log, BootLogLevel::Info, "I: boot: early hw");
 
     configure_ticks_apb(hw.clk, 40, 80, 80);
+
+    if sec.config.enabled {
+        if let Some(part_sig_off) = sec.config.partition_sig_offset {
+            if verify_partition_table_v2_signature(hw.flash, sec.efuse, sec.rsa, part_sig_off)
+                .is_err()
+            {
+                record_boot_stage(hw.wdt, BOOT_FAIL_SECURE_BOOT);
+                emit_boot_log(log, BootLogLevel::Error, "E: boot: part sec");
+                return Err(BootError::SecureBootFailed);
+            }
+        }
+    }
 
     let layout = match parse_partition_table(hw.flash) {
         Ok(layout) => layout,
@@ -869,7 +1036,7 @@ where
     emit_boot_log(log, BootLogLevel::Info, "I: boot: part ok");
 
     let enc_status =
-        match ensure_flash_encryption(hw.flash, efuse, hw.wdt, log, &layout, enc_policy) {
+        match ensure_flash_encryption(hw.flash, sec.efuse, hw.wdt, log, &layout, enc_policy) {
         Ok(status) => status,
         Err(err) => {
             record_boot_stage(hw.wdt, BOOT_FAIL_FLASH_ENCRYPTION);
@@ -889,7 +1056,7 @@ where
             slot_index: 0,
             span,
         })];
-        let entry_addr = boot_candidates(hw, log, &forced, None, 0, encrypted)?;
+        let entry_addr = boot_candidates(hw, sec, log, &forced, None, 0, encrypted)?;
         hooks.after_init();
         return Ok(entry_addr);
     }
@@ -917,12 +1084,20 @@ where
     record_boot_stage(hw.wdt, BOOT_STAGE_OTADATA_OK | flags);
     emit_boot_log(log, BootLogLevel::Info, "I: boot: ota ok");
 
-    let entry_addr = boot_candidates(hw, log, &sel.candidates, Some(&sel), flags, encrypted)?;
+    let entry_addr = boot_candidates(
+        hw,
+        sec,
+        log,
+        &sel.candidates,
+        Some(&sel),
+        flags,
+        encrypted,
+    )?;
     hooks.after_init();
     Ok(entry_addr)
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 // JUSTIFICATION: Mask ROM busy-wait delay throttles persistent fatal boot
 // reset loops without requiring a `RomCache` singleton handle.
 // SAFETY: Matches ESP32 Mask ROM `ets_delay_us(uint32_t us)` symbol provided
@@ -931,7 +1106,7 @@ extern "C" {
     fn ets_delay_us(us: u32);
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn fatal_reset_xtensa(wdt: &mut XtensaWdtMmio) -> ! {
     fatal_reset_with_backoff(wdt, |us| {
         // JUSTIFICATION: Bounded Mask ROM delay throttles persistent fatal
@@ -977,7 +1152,7 @@ pub fn select_wake_stub_entry<S: WakeStubSource, L: BootLogSink>(
 /// verified application image, or triggers a software reset on error.
 #[cfg(target_arch = "xtensa")]
 pub fn run_xtensa_boot() -> ! {
-    run_xtensa_boot_with_hooks(&mut NoopBoardHooks)
+    run_bootloader_with_hooks(&mut NoopBoardHooks)
 }
 
 /// Executes the full Xtensa hardware 2nd-stage boot sequence with custom
@@ -986,6 +1161,22 @@ pub fn run_xtensa_boot() -> ! {
 #[cfg(target_arch = "xtensa")]
 #[inline(always)]
 pub fn run_xtensa_boot_with_hooks<H: BoardInitHooks>(hooks: &mut H) -> ! {
+    run_bootloader_with_hooks(hooks)
+}
+
+/// Executes the full target hardware 2nd-stage boot sequence and jumps to the
+/// verified application image, or triggers a software reset on error.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub fn run_bootloader() -> ! {
+    run_bootloader_with_hooks(&mut NoopBoardHooks)
+}
+
+/// Executes the full target hardware 2nd-stage boot sequence with custom
+/// [`BoardInitHooks`] and jumps to the verified application image, or triggers
+/// a software reset on error.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[inline(always)]
+pub fn run_bootloader_with_hooks<H: BoardInitHooks>(hooks: &mut H) -> ! {
     hooks.before_init();
     // Init ordering (C1S1-INIT-07), do not reorder without hardware testing:
     // 1. GPIO16 (PSRAM CS#) is parked high first, before anything can touch
@@ -1091,6 +1282,8 @@ pub fn run_xtensa_boot_with_hooks<H: BoardInitHooks>(hooks: &mut H) -> ! {
     }
 
     let mut efuse = RomEfuse::new();
+    let mut rsa = RomRsa;
+    let mut ecdsa = RejectEcdsaP256;
     let mut log = RomBootLog;
     let mut hw = BootHw {
         gpio: &mut gpio,
@@ -1101,9 +1294,15 @@ pub fn run_xtensa_boot_with_hooks<H: BoardInitHooks>(hooks: &mut H) -> ! {
         ram: &mut ram,
         dport: &mut dport,
     };
-    match prepare_boot_image_with_encryption(
+    let mut sec = BootSecurityCtx {
+        efuse: &mut efuse,
+        rsa: &mut rsa,
+        ecdsa: &mut ecdsa,
+        config: BootSecureConfig::FROM_EFUSE,
+    };
+    match prepare_boot_image_with_security(
         &mut hw,
-        &mut efuse,
+        &mut sec,
         &mut log,
         BootStrapConfig::NONE,
         BootEncryptionPolicy::Disabled,

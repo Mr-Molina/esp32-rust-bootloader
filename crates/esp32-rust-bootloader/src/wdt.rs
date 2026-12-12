@@ -431,16 +431,16 @@ pub fn sw_reset_and_halt<M: WdtMmio>(mmio: &mut M) -> ! {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::marker::PhantomData;
-#[cfg(target_arch = "xtensa")]
-use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use core::sync::atomic::AtomicBool;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_WDT_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "xtensa")]
-/// Real hardware MMIO singleton accessor for Xtensa WDT, RTC, and APP CPU
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+/// Real hardware MMIO singleton accessor for target WDT, RTC, and APP CPU
 /// reset registers (`!Send + !Sync`).
 #[derive(Debug)]
 pub struct XtensaWdtMmio {
@@ -448,17 +448,18 @@ pub struct XtensaWdtMmio {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-#[cfg(target_arch = "xtensa")]
+/// Target-neutral alias for the hardware WDT/RTC MMIO singleton.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub type TargetWdtMmio = XtensaWdtMmio;
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaWdtMmio {
     /// Claims exclusive ownership of the Xtensa WDT/RTC MMIO singleton.
     ///
     /// Returns `None` if the singleton has already been claimed.
     #[must_use]
     pub fn take() -> Option<Self> {
-        if XTENSA_WDT_MMIO_TAKEN
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if crate::soc::claim_singleton(&XTENSA_WDT_MMIO_TAKEN) {
             Some(Self {
                 _private: (),
                 _not_send_sync: PhantomData,
@@ -487,7 +488,7 @@ impl XtensaWdtMmio {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl WdtMmio for XtensaWdtMmio {
     #[inline]
     fn read_u32(&self, reg: WdtReg) -> u32 {

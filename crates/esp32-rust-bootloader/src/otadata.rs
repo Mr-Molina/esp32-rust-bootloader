@@ -30,29 +30,33 @@ pub const MAX_BOOT_CANDIDATES: usize = 17;
 
 const _: () = assert!(MAX_BOOT_CANDIDATES >= 17);
 
+/// Computes reflected CRC-32 (`0xEDB8_8320`) over `data` starting from `init`
+/// and applying a final bitwise NOT (`!crc`).
+#[must_use]
+#[inline(never)]
+pub const fn crc32_le(init: u32, data: &[u8]) -> u32 {
+    let mut crc: u32 = init;
+    let mut rest: &[u8] = data;
+    while let [b, tail @ ..] = rest {
+        crc ^= *b as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            let mask = 0u32.wrapping_sub(crc & 1);
+            crc = (crc >> 1) ^ (CRC32_POLYNOMIAL_REFLECTED & mask);
+            bit += 1;
+        }
+        rest = tail;
+    }
+    !crc
+}
+
 /// Computes the ESP-IDF `bootloader_common_ota_select_crc` over `ota_seq`.
 ///
 /// Uses `init = 0x0000_0000`, reflected polynomial `0xEDB8_8320`, and final
 /// bitwise NOT (`!crc`) across the 4 little-endian bytes of `ota_seq`.
 #[must_use]
 pub const fn crc32_esp_ota(ota_seq: u32) -> u32 {
-    let bytes = ota_seq.to_le_bytes();
-    let mut crc: u32 = 0x0000_0000;
-    let mut rest: &[u8] = &bytes;
-    while let [b, tail @ ..] = rest {
-        crc ^= *b as u32;
-        let mut bit = 0;
-        while bit < 8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ CRC32_POLYNOMIAL_REFLECTED;
-            } else {
-                crc >>= 1;
-            }
-            bit += 1;
-        }
-        rest = tail;
-    }
-    !crc
+    crc32_le(0x0000_0000, &ota_seq.to_le_bytes())
 }
 
 /// Lifecycle state of an OTA application image stored in `otadata`.

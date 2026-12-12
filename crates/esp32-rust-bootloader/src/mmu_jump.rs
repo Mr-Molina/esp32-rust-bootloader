@@ -7,10 +7,8 @@
 // JUSTIFICATION: Hardware Mask ROM and DPORT MMIO registers on Xtensa target
 // require unsafe FFI and volatile pointer operations.
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::AtomicBool;
-#[cfg(target_arch = "xtensa")]
-use core::sync::atomic::Ordering;
 
 use crate::image_verify::is_valid_app_ram_span;
 use crate::image_verify::is_valid_executable_addr;
@@ -161,11 +159,11 @@ pub fn evaluate_wake_stub<S: WakeStubSource>(src: &S) -> WakeStubDecision {
 }
 
 /// Real ESP32 hardware wake-stub reader backed by RTC CNTL registers and ROM.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct XtensaWakeStubSource;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl WakeStubSource for XtensaWakeStubSource {
     fn read_reset_state(&self) -> u32 {
         // JUSTIFICATION: Read-only RTC CNTL reset state MMIO register.
@@ -674,22 +672,37 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
 
     #[cfg(target_arch = "xtensa")]
     xtensa_instruction_sync_barrier();
+    #[cfg(target_arch = "riscv32")]
+    riscv32_instruction_sync_barrier();
 
     Ok(())
 }
 
 /// Orders prior IRAM/MMU data stores ahead of subsequent instruction fetches
-/// on Xtensa LX6 (`memw` + `isync`).
+/// on Xtensa LX6/LX7 (`memw` + `isync`).
 #[cfg(target_arch = "xtensa")]
 #[inline(always)]
 fn xtensa_instruction_sync_barrier() {
-    // JUSTIFICATION: Xtensa LX6 requires explicit `memw` + `isync` barriers so
+    // JUSTIFICATION: Xtensa requires explicit `memw` + `isync` barriers so
     // 32-bit data-bus stores into IRAM0 and MMU/cache updates become visible
     // to subsequent instruction fetches.
     // SAFETY: `memw` and `isync` enforce architectural memory and instruction
     // fetch synchronization without touching registers, flags, or stack state.
     unsafe {
         core::arch::asm!("memw", "isync", options(nostack, preserves_flags));
+    }
+}
+
+/// Orders prior IRAM/MMU data stores ahead of subsequent instruction fetches
+/// on RISC-V (`fence rw, rw` + `fence.i`).
+#[cfg(target_arch = "riscv32")]
+#[inline(always)]
+fn riscv32_instruction_sync_barrier() {
+    // JUSTIFICATION: RISC-V requires `fence rw, rw` and `fence.i` so data
+    // stores to IRAM and MMU/cache registers are visible to instruction fetch.
+    // SAFETY: Architectural fence instructions touch no GPRs, flags, or stack.
+    unsafe {
+        core::arch::asm!("fence rw, rw", "fence.i", options(nostack, preserves_flags));
     }
 }
 
@@ -812,20 +825,20 @@ pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_RAM_SINK_TAKEN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_DPORT_MASK_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// RAM sink singleton for Xtensa target that writes verified bytes to SRAM.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug)]
 pub struct XtensaRamSink {
     _private: (),
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaRamSink {
     /// Claims exclusive ownership of the Xtensa RAM sink singleton.
     ///
@@ -843,10 +856,7 @@ impl XtensaRamSink {
     /// accesses those spans.
     #[must_use]
     pub unsafe fn take() -> Option<Self> {
-        if XTENSA_RAM_SINK_TAKEN
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if crate::soc::claim_singleton(&XTENSA_RAM_SINK_TAKEN) {
             Some(Self { _private: () })
         } else {
             None
@@ -854,7 +864,7 @@ impl XtensaRamSink {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RamSink for XtensaRamSink {
     fn write_ram(&mut self, addr: u32, bytes: &[u8]) -> Result<(), BootJumpError> {
         validate_ram_write_span(addr, bytes.len())?;
@@ -919,23 +929,20 @@ impl RamSink for XtensaRamSink {
 }
 
 /// DPORT cache mask controller singleton for Xtensa hardware.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug)]
 pub struct XtensaDportMask {
     _private: (),
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaDportMask {
     /// Claims exclusive ownership of the Xtensa DPORT mask singleton.
     ///
     /// Returns `None` if the singleton has already been claimed.
     #[must_use]
     pub fn take() -> Option<Self> {
-        if XTENSA_DPORT_MASK_TAKEN
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if crate::soc::claim_singleton(&XTENSA_DPORT_MASK_TAKEN) {
             Some(Self { _private: () })
         } else {
             None
@@ -943,7 +950,7 @@ impl XtensaDportMask {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl CacheMaskControl for XtensaDportMask {
     fn set_app_mmu_ia_clr(&mut self, enabled: bool) {
         // JUSTIFICATION: Toggling APP MMU invalid-access clear bit in DPORT
@@ -993,11 +1000,11 @@ const XTENSA_HANDOFF_PS: u32 = (1 << 18) | (1 << 5) | 0x0F;
 // with architectural interrupt masking and register-window cleanup.
 // SAFETY: Entry address is validated both during image verification and
 // against `is_valid_executable_addr` immediately before branching.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
     if !is_valid_executable_addr(entry_addr) {
         // JUSTIFICATION: Diverging fault reset on invalid entry address.
-        // SAFETY: Single-core PRO CPU with interrupts masked; execution
+        // SAFETY: Single-core boot CPU with interrupts masked; execution
         // diverges immediately inside `sw_reset_and_halt`.
         let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
@@ -1010,17 +1017,17 @@ pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
 ///
 /// # Safety
 ///
-/// The entry address must point to a valid Xtensa Windowed ABI wake stub
-/// inside RTC FAST IRAM or RTC SLOW memory with a matching RTC memory CRC.
+/// The entry address must point to a valid target-ABI wake stub inside RTC
+/// FAST IRAM or RTC SLOW memory with a matching RTC memory CRC.
 // JUSTIFICATION: Target handoff requires direct machine jump to wake stub
-// with architectural interrupt masking and register-window cleanup.
+// with architectural interrupt masking and pipeline synchronization.
 // SAFETY: Entry address is validated against `is_valid_rtc_wake_stub_addr`
 // immediately before branching.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub unsafe fn jump_to_wake_stub(entry_addr: u32) -> ! {
     if !is_valid_rtc_wake_stub_addr(entry_addr) {
         // JUSTIFICATION: Diverging fault reset on invalid wake stub address.
-        // SAFETY: Single-core PRO CPU with interrupts masked; execution
+        // SAFETY: Single-core boot CPU with interrupts masked; execution
         // diverges immediately inside `sw_reset_and_halt`.
         let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
@@ -1065,6 +1072,31 @@ unsafe fn jump_to_verified_addr_asm(entry_addr: u32) -> ! {
             "jx a8",
             in("a8") entry_addr as usize,
             in("a9") XTENSA_HANDOFF_PS,
+            options(noreturn),
+        );
+    }
+}
+
+// JUSTIFICATION: Direct RISC-V assembly handoff shared by `jump_to_entry` and
+// `jump_to_wake_stub`.
+// SAFETY: Callers validate `entry_addr` against the appropriate executable
+// region before calling this function.
+#[cfg(target_arch = "riscv32")]
+unsafe fn jump_to_verified_addr_asm(entry_addr: u32) -> ! {
+    // JUSTIFICATION: Diverging inline assembly handoff disables machine
+    // interrupts (`mie` and `mstatus.MIE`), flushes data/instruction pipelines,
+    // and branches to the verified entry address in `a0`.
+    // SAFETY: `entry_addr` is verified non-zero and inside an executable SoC
+    // memory region, and `options(noreturn)` guarantees modified registers are
+    // never observed by compiled Rust code.
+    unsafe {
+        core::arch::asm!(
+            "csrw mie, zero",
+            "csrci mstatus, 8",
+            "fence rw, rw",
+            "fence.i",
+            "jr a0",
+            in("a0") entry_addr as usize,
             options(noreturn),
         );
     }

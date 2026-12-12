@@ -492,6 +492,7 @@ pub struct VerifiedImage {
     segments: [Option<VerifiedSegment>; MAX_SEGMENTS],
     image_end_offset: u32,
     loadable_digest: [u8; 32],
+    image_sha256: [u8; 32],
     min_chip_rev_full: u16,
     max_chip_rev_full: u16,
 }
@@ -537,6 +538,13 @@ impl VerifiedImage {
         &self.loadable_digest
     }
 
+    /// Returns the verified full-image SHA-256 digest trailer.
+    #[inline]
+    #[must_use]
+    pub const fn image_sha256(&self) -> &[u8; 32] {
+        &self.image_sha256
+    }
+
     /// Returns `true` if the image header's chip revision window
     /// (`min_chip_rev_full ..= max_chip_rev_full`; as in ESP-IDF, a max of
     /// `0` or `0xFFFF` means unbounded) admits `chip_rev_full`
@@ -563,6 +571,7 @@ impl VerifiedImage {
             segments,
             image_end_offset,
             loadable_digest: [0u8; 32],
+            image_sha256: [0u8; 32],
             min_chip_rev_full: 0,
             max_chip_rev_full: 0,
         }
@@ -1219,6 +1228,7 @@ pub fn verify_app_image<F: FlashIo>(
         segments,
         image_end_offset,
         loadable_digest: loadable.finalize(),
+        image_sha256: computed_hash,
         min_chip_rev_full,
         max_chip_rev_full,
     })

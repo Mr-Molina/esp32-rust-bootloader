@@ -28,7 +28,13 @@
 //!   bounds every read by the partition size, so an app partition too small
 //!   for its image fails only that candidate, not the whole table.
 
-use crate::rom_boundary::{AlignedBounce64, FlashError, FlashIo, MAX_ROM_FLASH_SIZE};
+use crate::rom_boundary::{
+    AlignedBounce64, EfuseControl, FlashError, FlashIo, SecureBootMode, MAX_ROM_FLASH_SIZE,
+};
+use crate::secure_boot::{
+    hash_flash_span, verify_v2_signature_sector, RsaModExp, SecureBootError,
+    SECURE_BOOT_SIG_SECTOR_BYTES,
+};
 
 /// Flash offset of the primary partition table (`0x8000`).
 pub const PARTITION_TABLE_OFFSET: u32 = 0x8000;
@@ -591,6 +597,39 @@ pub fn parse_partition_table<F: FlashIo>(flash: &mut F) -> Result<PartitionLayou
     }
 
     Ok(layout)
+}
+
+/// Verifies a Secure Boot v2 signature sector for the 4 KiB partition table.
+///
+/// Hashes `4096` bytes starting at [`PARTITION_TABLE_OFFSET`] (`0x8000`) and
+/// checks the signature block at `sig_offset` against eFuse BLK2 when
+/// [`SecureBootMode::V2`] is active.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if reading flash or signature verification fails.
+pub fn verify_partition_table_v2_signature<F, E, R>(
+    flash: &mut F,
+    efuse: &mut E,
+    rsa: &mut R,
+    sig_offset: u32,
+) -> Result<(), SecureBootError>
+where
+    F: FlashIo,
+    E: EfuseControl,
+    R: RsaModExp,
+{
+    if efuse.read_secure_boot_mode() != SecureBootMode::V2 {
+        return Ok(());
+    }
+    let mut key_digest = [0u8; 32];
+    efuse.read_secure_boot_key_digest(&mut key_digest);
+    let table_digest = hash_flash_span(
+        flash,
+        PARTITION_TABLE_OFFSET,
+        SECURE_BOOT_SIG_SECTOR_BYTES,
+    )?;
+    verify_v2_signature_sector(flash, rsa, sig_offset, &key_digest, &table_digest)
 }
 
 #[cfg(test)]

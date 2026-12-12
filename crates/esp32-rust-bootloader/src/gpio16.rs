@@ -295,16 +295,16 @@ pub fn init_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) -> bool {
     true
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::marker::PhantomData;
-#[cfg(target_arch = "xtensa")]
-use core::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use core::sync::atomic::AtomicBool;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_GPIO_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "xtensa")]
-/// Real hardware MMIO singleton accessor for Xtensa GPIO 16 registers
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+/// Real hardware MMIO singleton accessor for target GPIO 16 registers
 /// (`!Send + !Sync`).
 #[derive(Debug)]
 pub struct XtensaGpioMmio {
@@ -312,7 +312,11 @@ pub struct XtensaGpioMmio {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-#[cfg(target_arch = "xtensa")]
+/// Target hardware GPIO MMIO type alias for Xtensa and RISC-V builds.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub type TargetGpioMmio = XtensaGpioMmio;
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaGpioMmio {
     /// Claims exclusive ownership of the Xtensa GPIO 16 MMIO singleton.
     ///
@@ -329,10 +333,7 @@ impl XtensaGpioMmio {
     // compiler to run single-core with eFuse package gating.
     #[must_use]
     pub unsafe fn take() -> Option<Self> {
-        if XTENSA_GPIO_MMIO_TAKEN
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if crate::soc::claim_singleton(&XTENSA_GPIO_MMIO_TAKEN) {
             Some(Self {
                 _private: (),
                 _not_send_sync: PhantomData,
@@ -343,7 +344,7 @@ impl XtensaGpioMmio {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl GpioMmio for XtensaGpioMmio {
     #[inline]
     fn read_u32(&self, reg: Gpio16ReadReg) -> u32 {
@@ -420,8 +421,8 @@ impl GpioMmio for XtensaGpioMmio {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
-/// Initializes GPIO 16 on physical Xtensa hardware using the exclusive
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+/// Initializes GPIO 16 on physical target hardware using the exclusive
 /// [`XtensaGpioMmio`] singleton. Self-guarding: reads the eFuse package version
 /// first and leaves GPIO16 untouched on packages where it is not PSRAM CS# (see
 /// [`init_gpio16_psram_cs`]).

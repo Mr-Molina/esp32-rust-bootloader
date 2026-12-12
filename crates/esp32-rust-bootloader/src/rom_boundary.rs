@@ -159,6 +159,18 @@ pub const EFUSE_BLK0_RDATA0_REG: u32 = 0x3FF5_A000;
 /// ESP32 eFuse BLK0 read data word 5 (`FLASH_CRYPT_CONFIG` in `[31:28]`).
 pub const EFUSE_BLK0_RDATA5_REG: u32 = 0x3FF5_A014;
 
+/// ESP32 eFuse BLK0 read data word 6 (`ABS_DONE_0` bit 4, `ABS_DONE_1` bit 5).
+pub const EFUSE_BLK0_RDATA6_REG: u32 = 0x3FF5_A018;
+
+/// ESP32 eFuse BLK2 read data word 0 (Secure Boot key digest start).
+pub const EFUSE_BLK2_RDATA0_REG: u32 = 0x3FF5_A058;
+
+/// ESP32 eFuse BLK3 read data word 4 (32-bit `SECURE_VERSION` anti-rollback).
+pub const EFUSE_BLK3_RDATA4_REG: u32 = 0x3FF5_A08C;
+
+/// ESP32 eFuse BLK3 write data word 0.
+pub const EFUSE_BLK3_WDATA0_REG: u32 = 0x3FF5_A098;
+
 /// ESP32 eFuse BLK0 write data word 0.
 pub const EFUSE_BLK0_WDATA0_REG: u32 = 0x3FF5_A01C;
 
@@ -205,6 +217,52 @@ pub const EFUSE_RD_FLASH_CRYPT_CONFIG_MASK: u32 = 0xF << EFUSE_RD_FLASH_CRYPT_CO
 /// Maximum 4-bit `FLASH_CRYPT_CONFIG` tweak value (`0xF`).
 pub const EFUSE_FLASH_CRYPT_CONFIG_MAX: u8 = 0xF;
 
+/// `EFUSE_RD_ABS_DONE_0` bit in `EFUSE_BLK0_RDATA6_REG` (Secure Boot v1).
+pub const EFUSE_RD_ABS_DONE_0_BIT: u32 = 1 << 4;
+
+/// `EFUSE_RD_ABS_DONE_1` bit in `EFUSE_BLK0_RDATA6_REG` (Secure Boot v2).
+pub const EFUSE_RD_ABS_DONE_1_BIT: u32 = 1 << 5;
+
+/// Maximum supported eFuse `SECURE_VERSION` counter (`32` bits in BLK3 word 4).
+pub const EFUSE_SECURE_VERSION_MAX: u32 = 32;
+
+/// Active hardware Secure Boot mode decoded from eFuse BLK0 `RDATA6`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureBootMode {
+    /// Neither `ABS_DONE_0` nor `ABS_DONE_1` is burned.
+    Disabled,
+    /// Secure Boot v1 (`ABS_DONE_0` burned, ECDSA P-256).
+    V1,
+    /// Secure Boot v2 (`ABS_DONE_1` burned, RSA-3072 PSS).
+    V2,
+}
+
+/// Decodes [`SecureBootMode`] from `EFUSE_BLK0_RDATA6_REG`.
+#[inline]
+#[must_use]
+pub const fn decode_secure_boot_mode(rdata6: u32) -> SecureBootMode {
+    if (rdata6 & EFUSE_RD_ABS_DONE_1_BIT) != 0 {
+        SecureBootMode::V2
+    } else if (rdata6 & EFUSE_RD_ABS_DONE_0_BIT) != 0 {
+        SecureBootMode::V1
+    } else {
+        SecureBootMode::Disabled
+    }
+}
+
+/// Returns the 32-bit unary eFuse bitmask for `secure_version` (`0..=32`).
+#[inline]
+#[must_use]
+pub const fn encode_secure_version_mask(version: u32) -> u32 {
+    if version >= EFUSE_SECURE_VERSION_MAX {
+        u32::MAX
+    } else if version == 0 {
+        0
+    } else {
+        (1u32 << version) - 1
+    }
+}
+
 /// Returns `true` when `FLASH_CRYPT_CNT` has an odd number of set bits.
 #[inline]
 #[must_use]
@@ -238,6 +296,26 @@ pub trait EfuseControl {
 
     /// Burns a single-bit mask into `FLASH_CRYPT_CNT`.
     fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError>;
+
+    /// Reads the active [`SecureBootMode`] from eFuse BLK0.
+    fn read_secure_boot_mode(&mut self) -> SecureBootMode {
+        SecureBootMode::Disabled
+    }
+
+    /// Reads the 256-bit Secure Boot key digest from eFuse BLK2.
+    fn read_secure_boot_key_digest(&mut self, out: &mut [u8; 32]) {
+        *out = [0u8; 32];
+    }
+
+    /// Reads the monotonic `SECURE_VERSION` count (`0..=32`) from eFuse BLK3.
+    fn read_secure_version(&mut self) -> u32 {
+        0
+    }
+
+    /// Burns `SECURE_VERSION` bits in eFuse BLK3 up to `version` (`<= 32`).
+    fn burn_secure_version(&mut self, _version: u32) -> Result<(), FlashError> {
+        Ok(())
+    }
 }
 
 /// Zero-sized no-op eFuse controller for callers without encryption enabled.
@@ -280,6 +358,14 @@ pub struct MockEfuse {
     pub fail_burn_cnt: bool,
     /// Count of successful eFuse burn operations.
     pub burn_count: u32,
+    /// Simulated Secure Boot mode (`Disabled`, `V1`, or `V2`).
+    pub secure_boot_mode: SecureBootMode,
+    /// Simulated 256-bit Secure Boot key digest in eFuse BLK2.
+    pub secure_boot_key_digest: [u8; 32],
+    /// Simulated 32-bit `SECURE_VERSION` unary bitmask in eFuse BLK3.
+    pub secure_version_mask: u32,
+    /// Injects failure on `burn_secure_version`.
+    pub fail_burn_secure_version: bool,
 }
 
 #[cfg(test)]
@@ -293,6 +379,10 @@ impl MockEfuse {
             fail_burn_config: false,
             fail_burn_cnt: false,
             burn_count: 0,
+            secure_boot_mode: SecureBootMode::Disabled,
+            secure_boot_key_digest: [0u8; 32],
+            secure_version_mask: 0,
+            fail_burn_secure_version: false,
         }
     }
 }
@@ -329,6 +419,30 @@ impl EfuseControl for MockEfuse {
         }
         self.flash_crypt_cnt |= bit_mask & EFUSE_FLASH_CRYPT_CNT_MAX;
         self.burn_count = self.burn_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn read_secure_boot_mode(&mut self) -> SecureBootMode {
+        self.secure_boot_mode
+    }
+
+    fn read_secure_boot_key_digest(&mut self, out: &mut [u8; 32]) {
+        *out = self.secure_boot_key_digest;
+    }
+
+    fn read_secure_version(&mut self) -> u32 {
+        self.secure_version_mask.count_ones()
+    }
+
+    fn burn_secure_version(&mut self, version: u32) -> Result<(), FlashError> {
+        if self.fail_burn_secure_version || version > EFUSE_SECURE_VERSION_MAX {
+            return Err(FlashError::WriteFailed);
+        }
+        let target_mask = encode_secure_version_mask(version);
+        if (target_mask & !self.secure_version_mask) != 0 {
+            self.secure_version_mask |= target_mask;
+            self.burn_count = self.burn_count.saturating_add(1);
+        }
         Ok(())
     }
 }
@@ -1038,30 +1152,30 @@ impl CacheControl for MockCache {
     fn delay_us(&mut self, _us: u32) {}
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::marker::PhantomData;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::AtomicBool;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::Ordering;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::clock_spi_psram::RomSpiflashChip;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::wdt::rtc_wdt_feed;
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::wdt::XtensaWdtMmio;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static ROM_FLASH_TAKEN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static ROM_CACHE_TAKEN: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static ROM_CACHE_BUSY: AtomicBool = AtomicBool::new(false);
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 // JUSTIFICATION: Mask ROM hardware functions for ESP32 Xtensa target
 // require FFI linkage.
 // SAFETY: Hardware functions match ESP32 ROM symbol addresses in linkall.x
@@ -1097,16 +1211,13 @@ extern "C" {
 /// The 2nd-stage bootloader runs single-core on PRO CPU with interrupts masked
 /// and APP CPU held in reset; `ROM_CACHE_BUSY` plus `compiler_fence` enforces
 /// non-reentrant exclusivity across both hardware tokens.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 struct RomCacheLock;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomCacheLock {
     fn try_acquire() -> Option<Self> {
-        if ROM_CACHE_BUSY
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if crate::soc::claim_singleton(&ROM_CACHE_BUSY) {
             core::sync::atomic::compiler_fence(Ordering::SeqCst);
             Some(Self)
         } else {
@@ -1115,7 +1226,7 @@ impl RomCacheLock {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl Drop for RomCacheLock {
     fn drop(&mut self) {
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
@@ -1123,27 +1234,31 @@ impl Drop for RomCacheLock {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_flash_chip_size() -> u32 {
     // JUSTIFICATION: Reading flash capacity from ESP32 ROM chip descriptor.
     // SAFETY: `g_rom_flashchip` is initialized by Mask ROM and flash attach.
     unsafe { core::ptr::read_volatile(core::ptr::addr_of!(g_rom_flashchip.chip_size)) }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn spi_ext2_is_busy() -> bool {
     // JUSTIFICATION: Polling SPI1/SPI0 state-machine idle bits replaces
     // unbounded Mask ROM `esp_rom_spiflash_wait_idle`.
     // SAFETY: `SPI1_EXT2_REG` is a valid 4-byte aligned ESP32 SPI peripheral
     // MMIO register.
-    let spi1 = unsafe { core::ptr::read_volatile(SPI1_EXT2_REG as *const u32) };
-    // SAFETY: `SPI0_EXT2_REG` is a valid 4-byte aligned ESP32 SPI peripheral
+    let spi1 = unsafe {
+        core::ptr::read_volatile((crate::soc::ACTIVE_SOC.spi1_base + 0xF8) as *const u32)
+    };
+    // SAFETY: `spi0_base + 0xF8` is a valid 4-byte aligned SPI peripheral
     // MMIO register.
-    let spi0 = unsafe { core::ptr::read_volatile(SPI0_EXT2_REG as *const u32) };
+    let spi0 = unsafe {
+        core::ptr::read_volatile((crate::soc::ACTIVE_SOC.spi0_base + 0xF8) as *const u32)
+    };
     ((spi1 | spi0) & SPI_EXT2_ST_MASK) != 0
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn read_flash_rdsr(err: FlashError) -> Result<u32, FlashError> {
     let mut status = 0x01_u32;
     // JUSTIFICATION: Mask ROM read user command queries RDSR (0x05) to
@@ -1157,7 +1272,7 @@ fn read_flash_rdsr(err: FlashError) -> Result<u32, FlashError> {
     Ok(status)
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
     poll_flash_idle_and_wip(
         err,
@@ -1184,23 +1299,20 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
 }
 
 /// Xtensa Mask ROM SPI flash singleton driver (`!Send + !Sync`).
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug)]
 pub struct RomFlash {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomFlash {
     /// Claims exclusive ownership of the Mask ROM SPI flash singleton.
     ///
     /// Returns `None` if the singleton has already been claimed.
     #[must_use]
     pub fn take() -> Option<Self> {
-        if ROM_FLASH_TAKEN
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if crate::soc::claim_singleton(&ROM_FLASH_TAKEN) {
             Some(Self {
                 _not_send_sync: PhantomData,
             })
@@ -1243,12 +1355,12 @@ impl RomFlash {
 }
 
 /// Mask ROM flash-cache primitives bound to an active [`RomCacheLock`].
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 struct RomFlashCacheOps {
     _lock: RomCacheLock,
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomFlashCacheOps {
     fn try_new() -> Option<Self> {
         Some(Self {
@@ -1257,7 +1369,7 @@ impl RomFlashCacheOps {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl FlashCacheOps for RomFlashCacheOps {
     fn cache_read_enabled(&mut self, cpu: CpuId) -> bool {
         // JUSTIFICATION: Reading DPORT cache control MMIO to capture the cache
@@ -1300,7 +1412,7 @@ impl FlashCacheOps for RomFlashCacheOps {
 
 /// Checks whether the flash device is confirmed idle after a failed SPI1 ROM
 /// call, returning the safe cache-restore policy.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn restore_policy_after_error(err: FlashError) -> FlashCacheRestorePolicy {
     if wait_flash_wip_clear(err).is_ok() {
         FlashCacheRestorePolicy::Restore
@@ -1310,7 +1422,7 @@ fn restore_policy_after_error(err: FlashError) -> FlashCacheRestorePolicy {
 }
 
 /// Unguarded Mask ROM SPI1 flash read; caller must suspend the flash cache.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_spi1_read(
     mut offset: u32,
     mut buf: &mut [u8],
@@ -1383,7 +1495,7 @@ fn rom_spi1_read(
 }
 
 /// Unguarded Mask ROM SPI1 flash program; caller must suspend the flash cache.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_spi1_write(
     mut offset: u32,
     mut data: &[u8],
@@ -1455,7 +1567,7 @@ fn rom_spi1_write(
 }
 
 /// Unguarded Mask ROM SPI1 encrypted flash write; caller must suspend cache.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_spi1_write_encrypted(
     mut offset: u32,
     mut data: &[u8],
@@ -1537,7 +1649,7 @@ fn rom_spi1_write_encrypted(
 }
 
 /// Unguarded Mask ROM SPI1 sector erase; caller must suspend the flash cache.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_spi1_erase_sector_with_floor(
     sector: u32,
     min_sector: u32,
@@ -1570,7 +1682,7 @@ fn rom_spi1_erase_sector_with_floor(
     (Ok(()), FlashCacheRestorePolicy::Restore)
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl FlashIo for RomFlash {
     fn capacity_bytes(&self) -> u32 {
         rom_flash_chip_size()
@@ -1628,11 +1740,11 @@ impl FlashIo for RomFlash {
 }
 
 /// Xtensa hardware eFuse controller for ESP32 BLK0 flash-encryption fuses.
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RomEfuse;
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomEfuse {
     /// Creates a new [`RomEfuse`] controller handle.
     #[must_use]
@@ -1640,15 +1752,20 @@ impl RomEfuse {
         Self
     }
 
-    fn burn_blk0_word(word_idx: usize, value: u32) -> Result<(), FlashError> {
-        // JUSTIFICATION: Programming ESP32 eFuse BLK0 requires writing
-        // WDATA0..=6, EFUSE_CONF_REG, and EFUSE_CMD_REG via volatile MMIO.
+    fn burn_block_word(
+        wdata_base: u32,
+        num_words: usize,
+        word_idx: usize,
+        value: u32,
+    ) -> Result<(), FlashError> {
+        // JUSTIFICATION: Programming ESP32 eFuse blocks requires writing
+        // WDATA0..=N, EFUSE_CONF_REG, and EFUSE_CMD_REG via volatile MMIO.
         // SAFETY: Addresses are fixed ESP32 eFuse controller registers and
         // bootloader runs single-core with interrupts disabled.
         unsafe {
             let mut idx = 0usize;
-            while idx < 7 {
-                let wdata_addr = EFUSE_BLK0_WDATA0_REG + (idx as u32) * 4;
+            while idx < num_words {
+                let wdata_addr = wdata_base + (idx as u32) * 4;
                 let word_val = if idx == word_idx { value } else { 0 };
                 (wdata_addr as *mut u32).write_volatile(word_val);
                 idx += 1;
@@ -1676,7 +1793,7 @@ impl RomEfuse {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl EfuseControl for RomEfuse {
     fn read_flash_crypt_cnt(&mut self) -> u8 {
         // JUSTIFICATION: Reading eFuse BLK0_RDATA0 register via volatile MMIO.
@@ -1697,7 +1814,12 @@ impl EfuseControl for RomEfuse {
         if masked == 0 {
             return Ok(());
         }
-        Self::burn_blk0_word(5, masked << EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT)
+        Self::burn_block_word(
+            EFUSE_BLK0_WDATA0_REG,
+            7,
+            5,
+            masked << EFUSE_RD_FLASH_CRYPT_CONFIG_SHIFT,
+        )
     }
 
     fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError> {
@@ -1705,28 +1827,64 @@ impl EfuseControl for RomEfuse {
         if masked == 0 {
             return Ok(());
         }
-        Self::burn_blk0_word(0, masked << EFUSE_RD_FLASH_CRYPT_CNT_SHIFT)
+        Self::burn_block_word(EFUSE_BLK0_WDATA0_REG, 7, 0, masked << EFUSE_RD_FLASH_CRYPT_CNT_SHIFT)
+    }
+
+    fn read_secure_boot_mode(&mut self) -> SecureBootMode {
+        // JUSTIFICATION: Reading eFuse BLK0_RDATA6 register via volatile MMIO.
+        // SAFETY: `EFUSE_BLK0_RDATA6_REG` is a fixed read-only ESP32 register.
+        let rdata6 = unsafe { (EFUSE_BLK0_RDATA6_REG as *const u32).read_volatile() };
+        decode_secure_boot_mode(rdata6)
+    }
+
+    fn read_secure_boot_key_digest(&mut self, out: &mut [u8; 32]) {
+        for (idx, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let addr = EFUSE_BLK2_RDATA0_REG + (idx as u32) * 4;
+            // JUSTIFICATION: Reading eFuse BLK2 key digest word via volatile MMIO.
+            // SAFETY: `EFUSE_BLK2_RDATA0_REG + idx*4` (`idx < 8`) is a fixed
+            // read-only ESP32 eFuse BLK2 register.
+            let word = unsafe { (addr as *const u32).read_volatile() };
+            *chunk = word.to_le_bytes();
+        }
+    }
+
+    fn read_secure_version(&mut self) -> u32 {
+        // JUSTIFICATION: Reading eFuse BLK3_RDATA4 register via volatile MMIO.
+        // SAFETY: `EFUSE_BLK3_RDATA4_REG` is a fixed read-only ESP32 register.
+        let rdata4 = unsafe { (EFUSE_BLK3_RDATA4_REG as *const u32).read_volatile() };
+        rdata4.count_ones()
+    }
+
+    fn burn_secure_version(&mut self, version: u32) -> Result<(), FlashError> {
+        if version > EFUSE_SECURE_VERSION_MAX {
+            return Err(FlashError::WriteFailed);
+        }
+        // JUSTIFICATION: Reading eFuse BLK3_RDATA4 register via volatile MMIO.
+        // SAFETY: `EFUSE_BLK3_RDATA4_REG` is a fixed read-only ESP32 register.
+        let current = unsafe { (EFUSE_BLK3_RDATA4_REG as *const u32).read_volatile() };
+        let new_bits = encode_secure_version_mask(version) & !current;
+        if new_bits == 0 {
+            return Ok(());
+        }
+        Self::burn_block_word(EFUSE_BLK3_WDATA0_REG, 8, 4, new_bits)
     }
 }
 
 /// Xtensa Mask ROM cache and MMU singleton controller (`!Send + !Sync`).
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug)]
 pub struct RomCache {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomCache {
     /// Claims exclusive ownership of the Mask ROM cache singleton.
     ///
     /// Returns `None` if the singleton has already been claimed.
     #[must_use]
     pub fn take() -> Option<Self> {
-        if ROM_CACHE_TAKEN
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
+        if crate::soc::claim_singleton(&ROM_CACHE_TAKEN) {
             Some(Self {
                 _not_send_sync: PhantomData,
             })
@@ -1771,7 +1929,7 @@ impl RomCache {
     }
 }
 
-#[cfg(target_arch = "xtensa")]
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl CacheControl for RomCache {
     fn disable_and_flush(&mut self) {
         let Some(_lock) = RomCacheLock::try_acquire() else {

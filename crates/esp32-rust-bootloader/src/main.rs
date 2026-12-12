@@ -1,7 +1,7 @@
 //! Binary entrypoint for `esp32-rust-bootloader`.
 
-#![cfg_attr(target_arch = "xtensa", no_std)]
-#![cfg_attr(target_arch = "xtensa", no_main)]
+#![cfg_attr(any(target_arch = "xtensa", target_arch = "riscv32"), no_std)]
+#![cfg_attr(any(target_arch = "xtensa", target_arch = "riscv32"), no_main)]
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 /// Reset entry called by the 1st-stage Mask ROM.
@@ -86,34 +86,79 @@ pub unsafe extern "C" fn _start() -> ! {
     }
 }
 
-/// Rust-side reset continuation running on the bootloader stack.
+/// RISC-V reset entry called by the 1st-stage Mask ROM.
 ///
-/// `_start` masks interrupts, switches `a1` to `_stack_top`, discards ROM
-/// register windows, and zeroes `[_bss_start, _bss_end)` in assembly before
-/// calling this function, so all `.bss` statics are initialized before any
-/// Rust code executes.
-#[cfg(target_arch = "xtensa")]
-#[inline(never)]
-extern "C" fn start_rust() -> ! {
-    esp32_rust_bootloader::run_xtensa_boot()
+/// Masks machine interrupts, switches `sp` to `_stack_top` in bootloader DRAM,
+/// zeroes `[_bss_start, _bss_end)`, and jumps to `start_rust`.
+///
+/// # Safety
+///
+/// Must be entered exclusively as the RISC-V 2nd-stage reset vector from the
+/// 1st-stage Mask ROM.
+// JUSTIFICATION: Reset vector ABI requires a naked/assembly-initialized
+// entry point before any Rust stack or `.bss` invariants exist.
+#[cfg(target_arch = "riscv32")]
+#[no_mangle]
+pub unsafe extern "C" fn _start() -> ! {
+    // JUSTIFICATION: Linker script `linkall.x` exports the 16-byte aligned
+    // stack top and the 8-byte aligned `.bss` bounds inside bootloader DRAM.
+    extern "C" {
+        static _stack_top: u8;
+        static _bss_start: u8;
+        static _bss_end: u8;
+    }
+
+    // JUSTIFICATION: Interrupts must be masked, `sp` moved to `_stack_top`, and
+    // `.bss` zeroed in assembly before any Rust code accesses static storage.
+    // SAFETY: Runs first at reset with `_stack_top` 16-byte aligned and
+    // `[_bss_start, _bss_end)` 8-byte aligned inside `dram_seg`.
+    unsafe {
+        core::arch::asm!(
+            "csrw mie, zero",
+            "csrci mstatus, 8",
+            "mv sp, a0",
+            "2:",
+            "bgeu a1, a2, 3f",
+            "sw zero, 0(a1)",
+            "addi a1, a1, 4",
+            "j 2b",
+            "3:",
+            "jr a3",
+            in("a0") core::ptr::addr_of!(_stack_top) as usize,
+            in("a1") core::ptr::addr_of!(_bss_start) as usize,
+            in("a2") core::ptr::addr_of!(_bss_end) as usize,
+            in("a3") start_rust as extern "C" fn() -> !,
+            options(noreturn),
+        );
+    }
 }
 
-#[cfg(target_arch = "xtensa")]
+/// Rust-side reset continuation running on the bootloader stack.
+///
+/// `_start` masks interrupts, switches `sp` to `_stack_top`, and zeroes
+/// `[_bss_start, _bss_end)` in assembly before calling this function, so all
+/// `.bss` statics are initialized before any Rust code executes.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[inline(never)]
+extern "C" fn start_rust() -> ! {
+    esp32_rust_bootloader::run_bootloader()
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
     // JUSTIFICATION: Mask ROM UART0 flush drains pending bytes before reset
     // without requiring the `RomCache` singleton.
-    // SAFETY: Matches ESP32 Mask ROM `STATUS uart_tx_flush(uint8_t)` at
-    // `0x40009258` in `linkall.x`.
+    // SAFETY: Matches Mask ROM `STATUS uart_tx_flush(uint8_t)` in `linkall.x`.
     extern "C" {
         fn uart_tx_flush(uart_no: u8) -> i32;
     }
 
     // JUSTIFICATION: Diverging panic handler records a forensic breadcrumb and
-    // triggers a software reset even if `XtensaWdtMmio` was already claimed.
-    // SAFETY: Single-core PRO CPU with interrupts masked; execution diverges
+    // triggers a software reset even if `TargetWdtMmio` was already claimed.
+    // SAFETY: Single-core boot CPU with interrupts masked; execution diverges
     // immediately inside `sw_reset_and_halt`.
-    let mut wdt = unsafe { esp32_rust_bootloader::XtensaWdtMmio::steal() };
+    let mut wdt = unsafe { esp32_rust_bootloader::TargetWdtMmio::steal() };
     esp32_rust_bootloader::record_boot_stage(&mut wdt, esp32_rust_bootloader::BOOT_FAIL_PANIC);
     // JUSTIFICATION: Drain UART0 TX FIFO before reset latches.
     // SAFETY: Valid UART ID 0; return status is intentionally ignored on panic.
@@ -121,7 +166,7 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     esp32_rust_bootloader::sw_reset_and_halt(&mut wdt)
 }
 
-#[cfg(not(target_arch = "xtensa"))]
+#[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
 fn main() {
     // Host executable placeholder for workspace compilation verification.
 }
@@ -259,7 +304,7 @@ mod tests {
             .split("fn panic(")
             .nth(1)
             .expect("panic handler must exist");
-        assert!(panic_fn.contains("XtensaWdtMmio::steal()"));
+        assert!(panic_fn.contains("TargetWdtMmio::steal()"));
         assert!(panic_fn.contains("BOOT_FAIL_PANIC"));
         assert!(panic_fn.contains("uart_tx_flush(0)"));
         assert!(panic_fn.contains("sw_reset_and_halt(&mut wdt)"));

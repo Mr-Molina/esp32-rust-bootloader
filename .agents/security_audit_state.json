@@ -1,0 +1,31 @@
+{
+  "workspace": "/home/console-admin/Github/esp32-rust-bootloader",
+  "manifests_detected": {
+    "cargo": [
+      "/home/console-admin/Github/esp32-rust-bootloader/Cargo.lock",
+      "/home/console-admin/Github/esp32-rust-bootloader/Cargo.toml",
+      "/home/console-admin/Github/esp32-rust-bootloader/crates/esp32-rust-bootloader/Cargo.toml",
+      "/home/console-admin/Github/esp32-rust-bootloader/crates/xtask/Cargo.toml"
+    ],
+    "npm": [],
+    "python": []
+  },
+  "scans": {
+    "cargo_audit": {
+      "tool": "cargo",
+      "status": "completed",
+      "findings_count": 0,
+      "exit_code": 0,
+      "stdout_preview": "{\"database\":{\"advisory-count\":1641,\"last-commit\":\"9af89d8dc6de67777f9d58b78106c8add835ea2b\",\"last-updated\":\"2026-12-11T09:57:40+01:00\"},\"lockfile\":{\"dependency-count\":2},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{}}\n",
+      "stderr_preview": ""
+    }
+  },
+  "total_findings": 0,
+  "scanner_errors": {},
+  "timestamp": 1797102590.9430153,
+  "scanned_at": "2026-12-12T19:09:50.943020+00:00",
+  "status": "success",
+  "manifest_hash": "a80da325f3884401a815860229ea85faced6182078e67a3439075250b980cda1",
+  "manifest_hash_persisted": "/home/console-admin/Github/esp32-rust-bootloader/.agents/.manifest_hash",
+  "workspace_marked_scanned": true
+}
