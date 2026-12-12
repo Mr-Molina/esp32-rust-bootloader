@@ -145,6 +145,16 @@ impl CpuId {
     pub const fn as_u32(self) -> u32 {
         self as u32
     }
+
+    /// Returns the raw signed hardware CPU index (`0` or `1`) for Mask ROM C APIs.
+    #[inline]
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        match self {
+            Self::Pro => 0,
+            Self::App => 1,
+        }
+    }
 }
 
 /// Returns `true` if `cpu` is a valid ESP32 CPU index (`0` or `1`).
@@ -222,6 +232,88 @@ pub const fn validate_rom_erase_sector(sector: u32, chip_size: u32) -> Result<()
     if sector >= sector_count {
         return Err(FlashError::OutOfBounds);
     }
+    Ok(())
+}
+
+/// ESP32 flash MMU page granularity in bytes (64 KiB).
+pub const ROM_MMU_PAGE_SIZE: u32 = 0x1_0000;
+
+/// Maximum physical SPI flash span addressable by the 8-bit ESP32 flash MMU
+/// page entry field (256 pages of 64 KiB = 16 MiB).
+pub const ROM_MMU_MAX_FLASH_BYTES: u32 = 16 * 1024 * 1024;
+
+/// Inclusive start of the ESP32 DROM0 flash cache MMU aperture (slots `0..64`).
+pub const ROM_MMU_DROM0_START: u32 = 0x3F40_0000;
+
+/// Exclusive end of the ESP32 DROM0 flash cache MMU aperture.
+pub const ROM_MMU_DROM0_END: u32 = 0x3F80_0000;
+
+/// Inclusive start of the ESP32 IROM0/IRAM flash cache MMU aperture (slots `64..256`).
+pub const ROM_MMU_IROM0_START: u32 = 0x4000_0000;
+
+/// Exclusive end of the ESP32 IROM0/IRAM flash cache MMU aperture.
+pub const ROM_MMU_IROM0_END: u32 = 0x40C0_0000;
+
+/// Validates CPU index, 64 KiB alignment, virtual aperture bounds, signed
+/// `i32` page count range, and physical flash capacity before calling Mask ROM
+/// `cache_flash_mmu_set`.
+///
+/// # Errors
+///
+/// Returns [`FlashError::UnalignedLength`] if `vaddr` or `paddr` is not aligned
+/// to [`ROM_MMU_PAGE_SIZE`], or [`FlashError::OutOfBounds`] if `cpu` is not a
+/// valid [`CpuId`], `page_count` is zero or exceeds `i32::MAX`, `chip_size` is
+/// zero, the virtual range leaves a single DROM0/IROM0 aperture, or the
+/// physical range exceeds `min(chip_size, ROM_MMU_MAX_FLASH_BYTES)`.
+#[inline]
+pub const fn validate_rom_mmu_map_pages(
+    cpu: u32,
+    vaddr: u32,
+    paddr: u32,
+    page_count: u32,
+    chip_size: u32,
+) -> Result<(), FlashError> {
+    if !is_valid_cpu_id(cpu) {
+        return Err(FlashError::OutOfBounds);
+    }
+    let page_mask = ROM_MMU_PAGE_SIZE - 1;
+    if (vaddr & page_mask) != 0 || (paddr & page_mask) != 0 {
+        return Err(FlashError::UnalignedLength);
+    }
+    if page_count == 0 || page_count > (i32::MAX as u32) || chip_size == 0 {
+        return Err(FlashError::OutOfBounds);
+    }
+
+    let aperture_end = if vaddr >= ROM_MMU_DROM0_START && vaddr < ROM_MMU_DROM0_END {
+        ROM_MMU_DROM0_END as u64
+    } else if vaddr >= ROM_MMU_IROM0_START && vaddr < ROM_MMU_IROM0_END {
+        ROM_MMU_IROM0_END as u64
+    } else {
+        return Err(FlashError::OutOfBounds);
+    };
+
+    let Some(span_bytes) = (page_count as u64).checked_mul(ROM_MMU_PAGE_SIZE as u64) else {
+        return Err(FlashError::OutOfBounds);
+    };
+    let Some(vaddr_end) = (vaddr as u64).checked_add(span_bytes) else {
+        return Err(FlashError::OutOfBounds);
+    };
+    if vaddr_end > aperture_end {
+        return Err(FlashError::OutOfBounds);
+    }
+
+    let flash_limit = if chip_size < ROM_MMU_MAX_FLASH_BYTES {
+        chip_size as u64
+    } else {
+        ROM_MMU_MAX_FLASH_BYTES as u64
+    };
+    let Some(paddr_end) = (paddr as u64).checked_add(span_bytes) else {
+        return Err(FlashError::OutOfBounds);
+    };
+    if paddr_end > flash_limit {
+        return Err(FlashError::OutOfBounds);
+    }
+
     Ok(())
 }
 
@@ -443,8 +535,8 @@ impl CacheControl for MockCache {
 
     fn mmu_init(&mut self, _cpu: u32) {}
 
-    fn mmu_map_pages(&mut self, cpu: u32, _vaddr: u32, _paddr: u32, _page_count: u32) -> bool {
-        is_valid_cpu_id(cpu)
+    fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+        validate_rom_mmu_map_pages(cpu, vaddr, paddr, page_count, ROM_MMU_MAX_FLASH_BYTES).is_ok()
     }
 
     fn flush_cache(&mut self, _cpu: u32) {}
@@ -494,12 +586,12 @@ extern "C" {
     fn Cache_Read_Disable_rom(cpu: u32);
     fn Cache_Flush_rom(cpu: u32);
     fn cache_flash_mmu_set_rom(
-        cpu: u32,
-        pid: u32,
+        cpu: i32,
+        pid: i32,
         vaddr: u32,
         paddr: u32,
-        psize: u32,
-        page_count: u32,
+        psize: i32,
+        num: i32,
     ) -> u32;
     fn Cache_Read_Enable_rom(cpu: u32);
     fn uart_tx_flush(uart_no: u8);
@@ -787,14 +879,27 @@ impl CacheControl for RomCache {
     }
 
     fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+        const ROM_MMU_PAGE_SIZE_KIB: i32 = 64;
         let Some(cpu_id) = CpuId::try_from_u32(cpu) else {
             return false;
         };
-        let cpu_raw = cpu_id.as_u32();
+        let chip_size = rom_flash_chip_size();
+        if validate_rom_mmu_map_pages(cpu, vaddr, paddr, page_count, chip_size).is_err() {
+            return false;
+        }
+        let Ok(num) = i32::try_from(page_count) else {
+            return false;
+        };
+        let cpu_raw = cpu_id.as_i32();
         // JUSTIFICATION: ESP32 Mask ROM MMU configuration to map virtual
         // address to physical flash address.
-        // SAFETY: `cpu_raw` is validated (0 or 1), PID is 0, page size 64 KiB.
-        let ret = unsafe { cache_flash_mmu_set_rom(cpu_raw, 0, vaddr, paddr, 64, page_count) };
+        // SAFETY: `cpu_raw` is validated (0 or 1), `pid` is 0, `psize` is
+        // 64 KiB, `vaddr` and `paddr` are 64 KiB-aligned, `num` is positive
+        // and fits in `i32`, the virtual range stays within one DROM0/IROM0
+        // aperture, and the physical range fits in `min(chip_size, 16 MiB)`.
+        let ret = unsafe {
+            cache_flash_mmu_set_rom(cpu_raw, 0, vaddr, paddr, ROM_MMU_PAGE_SIZE_KIB, num)
+        };
         ret == 0
     }
 
@@ -1164,5 +1269,132 @@ mod tests {
         assert_eq!(DPORT_CACHE_ENABLE, 1 << 3);
         assert_eq!(dport_cache_ctrl_reg(CpuId::Pro), DPORT_PRO_CACHE_CTRL_REG);
         assert_eq!(dport_cache_ctrl_reg(CpuId::App), DPORT_APP_CACHE_CTRL_REG);
+    }
+
+    #[test]
+    fn test_rom_mmu_map_pages_validation() {
+        const CHIP_4M: u32 = 4 * 1024 * 1024;
+        const CHIP_32M: u32 = 32 * 1024 * 1024;
+
+        // CpuId signed conversion matches Mask ROM C `int cpu_no` ABI.
+        assert_eq!(CpuId::Pro.as_i32(), 0);
+        assert_eq!(CpuId::App.as_i32(), 1);
+
+        // Valid full DROM0 (64 pages) and full IROM0 (192 pages) mappings.
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 64, CHIP_4M),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(1, ROM_MMU_IROM0_START, 0x0, 192, ROM_MMU_MAX_FLASH_BYTES),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, 0x3F7F_0000, 0x3F_0000, 1, CHIP_4M),
+            Ok(())
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(1, 0x40BF_0000, 0xFF_0000, 1, CHIP_32M),
+            Ok(())
+        );
+
+        // Invalid CPU IDs rejected.
+        assert_eq!(
+            validate_rom_mmu_map_pages(2, ROM_MMU_DROM0_START, 0x0, 1, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(u32::MAX, ROM_MMU_DROM0_START, 0x0, 1, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+
+        // Non-64 KiB aligned vaddr or paddr rejected.
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, 0x3F40_1000, 0x0, 1, CHIP_4M),
+            Err(FlashError::UnalignedLength)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x1000, 1, CHIP_4M),
+            Err(FlashError::UnalignedLength)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, 0x400D_0004, 0x2_0000, 1, CHIP_4M),
+            Err(FlashError::UnalignedLength)
+        );
+
+        // Zero page count and signed i32 wraparound (> i32::MAX) rejected.
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 0, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, (i32::MAX as u32) + 1, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, u32::MAX, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+
+        // Virtual aperture overflow and out-of-aperture addresses rejected.
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 65, CHIP_32M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, 0x3F7F_0000, 0x0, 2, CHIP_32M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_END, 0x0, 1, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, 0x3FFF_0000, 0x0, 1, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_IROM0_START, 0x0, 193, CHIP_32M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, 0x40BF_0000, 0x0, 2, CHIP_32M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_IROM0_END, 0x0, 1, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+
+        // Physical flash capacity and 16 MiB hardware 8-bit page ceiling enforced.
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 1, 0),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x3F_0000, 2, CHIP_4M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0xFF_0000, 2, CHIP_32M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0x100_0000, 1, CHIP_32M),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            validate_rom_mmu_map_pages(0, ROM_MMU_DROM0_START, 0xFFFF_0000, 1, CHIP_32M),
+            Err(FlashError::OutOfBounds)
+        );
+
+        // MockCache enforces the same MMU bounds contract.
+        let mut cache = MockCache::new();
+        assert!(cache.mmu_map_pages(0, 0x400D_0000, 0x1_0000, 4));
+        assert!(!cache.mmu_map_pages(0, 0x3F40_1000, 0x0, 1));
+        assert!(!cache.mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 0));
+        assert!(!cache.mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, (i32::MAX as u32) + 1));
+        assert!(!cache.mmu_map_pages(0, ROM_MMU_DROM0_START, 0x0, 65));
+        assert!(!cache.mmu_map_pages(0, ROM_MMU_DROM0_START, 0x100_0000, 1));
     }
 }

@@ -23,7 +23,7 @@ opt-level = 3
 lto = "fat"
 codegen-units = 1
 debug = 2
-overflow-checks = false
+overflow-checks = true
 debug-assertions = false
 incremental = false
 

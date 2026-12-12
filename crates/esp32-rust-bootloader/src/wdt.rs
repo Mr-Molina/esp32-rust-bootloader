@@ -183,8 +183,13 @@ pub fn configure_watchdogs_and_isolation<M: WdtMmio>(mmio: &mut M) {
     mmio.write_u32(TIMG0_WDTWPROTECT_REG, 0);
 
     // 2. Arm RTC Watchdog for ~9 second timeout (system reset on expiry).
+    // Disable first and feed before enabling so a stale counter or stage from
+    // ROM flash-boot or a prior CPU-only reset cannot trigger an immediate
+    // reset between WDTCONFIG0 and WDTFEED.
     mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY);
+    mmio.write_u32(RTC_CNTL_WDTCONFIG0_REG, 0);
     mmio.write_u32(RTC_CNTL_WDTCONFIG1_REG, RTC_WDT_BOOT_STG0_TICKS);
+    mmio.write_u32(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
     mmio.write_u32(RTC_CNTL_WDTCONFIG0_REG, RTC_WDT_BOOT_CFG0);
     mmio.write_u32(RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED);
     mmio.write_u32(RTC_CNTL_WDTWPROTECT_REG, 0);
@@ -296,22 +301,95 @@ mod tests {
         assert_eq!(mock.log[1], (TIMG0_WDTCONFIG0_REG, 0));
         assert_eq!(mock.log[2], (TIMG0_WDTWPROTECT_REG, 0));
 
-        // Verify RTC WDT arming sequence.
+        // Verify RTC WDT arming sequence: unlock, disable, configure stage-0
+        // timeout, feed stale counter/stage, enable, re-feed, and relock.
         assert_eq!(mock.log[3], (RTC_CNTL_WDTWPROTECT_REG, RTC_WDT_WKEY));
+        assert_eq!(mock.log[4], (RTC_CNTL_WDTCONFIG0_REG, 0));
         assert_eq!(
-            mock.log[4],
+            mock.log[5],
             (RTC_CNTL_WDTCONFIG1_REG, RTC_WDT_BOOT_STG0_TICKS)
         );
-        assert_eq!(mock.log[5], (RTC_CNTL_WDTCONFIG0_REG, RTC_WDT_BOOT_CFG0));
         assert_eq!(mock.log[6], (RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED));
-        assert_eq!(mock.log[7], (RTC_CNTL_WDTWPROTECT_REG, 0));
+        assert_eq!(mock.log[7], (RTC_CNTL_WDTCONFIG0_REG, RTC_WDT_BOOT_CFG0));
+        assert_eq!(mock.log[8], (RTC_CNTL_WDTFEED_REG, RTC_CNTL_WDT_FEED));
+        assert_eq!(mock.log[9], (RTC_CNTL_WDTWPROTECT_REG, 0));
 
         // Verify Wi-Fi isolation and power down.
-        assert_eq!(mock.log[8], (RTC_CNTL_DIG_ISO_REG, 1 << 28));
-        assert_eq!(mock.log[9], (RTC_CNTL_DIG_PWC_REG, 1 << 17));
+        assert_eq!(mock.log[10], (RTC_CNTL_DIG_ISO_REG, 1 << 28));
+        assert_eq!(mock.log[11], (RTC_CNTL_DIG_PWC_REG, 1 << 17));
 
         // Verify Brownout detector.
-        assert_eq!(mock.log[10], (RTC_CNTL_BROWN_OUT_REG, BROWN_OUT_BOOT_CFG));
+        assert_eq!(mock.log[12], (RTC_CNTL_BROWN_OUT_REG, BROWN_OUT_BOOT_CFG));
+        assert_eq!(mock.log_len, 13);
+    }
+
+    #[test]
+    fn test_rtc_wdt_disables_and_feeds_before_enabling() {
+        /// Stateful mock modeling an RTC WDT left running by ROM flash-boot or
+        /// a prior CPU-only reset with a stale counter >= stage-0 hold ticks.
+        struct StaleRtcWdtMock {
+            unlocked: bool,
+            cfg0: u32,
+            stg0_hold: u32,
+            counter: u32,
+            stage: u8,
+            spurious_reset: bool,
+        }
+
+        impl WdtMmio for StaleRtcWdtMock {
+            fn read_u32(&self, _addr: u32) -> u32 {
+                0
+            }
+
+            fn write_u32(&mut self, addr: u32, val: u32) {
+                match addr {
+                    RTC_CNTL_WDTWPROTECT_REG => {
+                        self.unlocked = val == RTC_WDT_WKEY;
+                    }
+                    RTC_CNTL_WDTCONFIG0_REG if self.unlocked => {
+                        self.cfg0 = val;
+                        let enabled = (val & RTC_CNTL_WDT_EN) != 0;
+                        let stg0_action = (val >> RTC_CNTL_WDT_STG0_S) & 0x7;
+                        if enabled
+                            && stg0_action != 0
+                            && (self.stage > 0 || self.counter >= self.stg0_hold)
+                        {
+                            self.spurious_reset = true;
+                        }
+                    }
+                    RTC_CNTL_WDTCONFIG1_REG if self.unlocked => {
+                        self.stg0_hold = val;
+                        let enabled = (self.cfg0 & (RTC_CNTL_WDT_EN | (1 << 10))) != 0;
+                        if enabled && (self.stage > 0 || self.counter >= self.stg0_hold) {
+                            self.spurious_reset = true;
+                        }
+                    }
+                    RTC_CNTL_WDTFEED_REG if self.unlocked && (val & RTC_CNTL_WDT_FEED) != 0 => {
+                        self.counter = 0;
+                        self.stage = 0;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut mock = StaleRtcWdtMock {
+            unlocked: false,
+            cfg0: RTC_CNTL_WDT_EN | (1 << 10),
+            stg0_hold: RTC_WDT_BOOT_STG0_TICKS.saturating_mul(2),
+            counter: RTC_WDT_BOOT_STG0_TICKS,
+            stage: 1,
+            spurious_reset: false,
+        };
+
+        configure_watchdogs_and_isolation(&mut mock);
+
+        assert!(!mock.spurious_reset);
+        assert!(!mock.unlocked);
+        assert_eq!(mock.cfg0, RTC_WDT_BOOT_CFG0);
+        assert_eq!(mock.stg0_hold, RTC_WDT_BOOT_STG0_TICKS);
+        assert_eq!(mock.counter, 0);
+        assert_eq!(mock.stage, 0);
     }
 
     #[test]

@@ -58,6 +58,7 @@ use crate::mmu_jump::CacheMaskControl;
 use crate::mmu_jump::RamSink;
 #[cfg(target_arch = "xtensa")]
 use crate::mmu_jump::{jump_to_entry, XtensaDportMask, XtensaRamSink};
+use crate::otadata::commit_pending_verify;
 use crate::otadata::select_otadata;
 use crate::otadata::OtaSelectError;
 use crate::partitions::parse_partition_table;
@@ -97,9 +98,10 @@ pub const BOOT_BREADCRUMB_TAG: u32 = 0xB007_0000;
 pub const BOOT_BREADCRUMB_FAILURE: u32 = 1 << 15;
 
 /// Bit 14: an otadata erase/write failed during this boot's state
-/// transitions (`OtaSelection::write_error` was set). OR'd into every later
-/// breadcrumb; also set on [`BOOT_FAIL_OTADATA`] when the selection failed
-/// because such a write failed and no bootable candidate remained.
+/// transitions (`OtaSelection::write_error` was set or deferred
+/// `New -> PendingVerify` commit failed). OR'd into every later breadcrumb;
+/// also set on [`BOOT_FAIL_OTADATA`] when the selection failed because such a
+/// write failed and no bootable candidate remained.
 pub const BOOT_FLAG_OTADATA_WRITE_ERROR: u32 = 1 << 14;
 
 /// Bit position of the candidate index field in per-candidate failures.
@@ -247,7 +249,7 @@ where
             return Err(err.into());
         }
     };
-    let flags = if sel.write_error.is_some() {
+    let mut flags = if sel.write_error.is_some() {
         BOOT_FLAG_OTADATA_WRITE_ERROR
     } else {
         0
@@ -264,6 +266,13 @@ where
         let failure = match verify_app_image(flash, cand.span.offset, cand.span.size) {
             Ok(verified) => match load_ram_and_map_mmu(flash, cache, ram, dport, &verified) {
                 Ok(()) => {
+                    if let Some(commit) = sel.pending_verify {
+                        if commit.matches_candidate(cand)
+                            && commit_pending_verify(flash, &commit).is_err()
+                        {
+                            flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
+                        }
+                    }
                     record_boot_stage(wdt, BOOT_STAGE_IMAGE_LOADED | flags);
                     return Ok(verified.entry_addr());
                 }
@@ -274,10 +283,12 @@ where
 
         // Deliberately no otadata write here: like ESP-IDF, a verify/load
         // failure only falls through to the next candidate. Persisting it
-        // (e.g. marking the slot Invalid) would let a single transient flash
-        // read error permanently brick or downgrade a valid image. Rollback
-        // of unconfirmed updates is handled by PendingVerify -> Aborted in
-        // otadata selection.
+        // (e.g. marking the slot Invalid or committing PendingVerify before
+        // verification) would let a single transient flash read error
+        // permanently brick or downgrade a valid image. Rollback of
+        // unconfirmed updates is handled by PendingVerify -> Aborted in
+        // otadata selection, while New -> PendingVerify is persisted only
+        // after the matching candidate verifies and loads cleanly.
         record_boot_stage(wdt, candidate_breadcrumb(failure, index) | flags);
     }
 
@@ -523,6 +534,7 @@ mod tests {
         written_len: usize,
         last_addr: u32,
         fail: bool,
+        chip_rev: Option<u16>,
     }
 
     impl MockRamSink {
@@ -532,6 +544,7 @@ mod tests {
                 written_len: 0,
                 last_addr: 0,
                 fail: false,
+                chip_rev: None,
             }
         }
     }
@@ -549,6 +562,10 @@ mod tests {
                 }
             }
             Ok(())
+        }
+
+        fn chip_revision_full(&self) -> Option<u16> {
+            self.chip_rev
         }
     }
 
@@ -605,6 +622,14 @@ mod tests {
     }
 
     fn build_app_image(entry_addr: u32, ram_fill: u8) -> (AlignedTestImage, usize) {
+        build_app_image_with_min_rev(entry_addr, ram_fill, 0)
+    }
+
+    fn build_app_image_with_min_rev(
+        entry_addr: u32,
+        ram_fill: u8,
+        min_chip_rev_full: u16,
+    ) -> (AlignedTestImage, usize) {
         let drom_payload = [0x11u8; 32];
         let ram_payload = [ram_fill; 32];
         let segments: [(u32, &[u8]); 2] =
@@ -614,6 +639,7 @@ mod tests {
         img.bytes[0] = ESP_IMAGE_HEADER_MAGIC;
         img.bytes[1] = segments.len() as u8;
         img.bytes[4..8].copy_from_slice(&entry_addr.to_le_bytes());
+        img.bytes[15..17].copy_from_slice(&min_chip_rev_full.to_le_bytes());
         img.bytes[23] = 1;
 
         let mut sha = Sha256::new();
@@ -1300,7 +1326,9 @@ mod tests {
     fn otadata_write_error_sets_non_fatal_flag_on_breadcrumbs() {
         let mut flash = SparseFlash::<8>::new();
         write_standard_partitions(&mut flash);
-        // New -> PendingVerify transition needs a write, which fails.
+        // Deferred New -> PendingVerify commit needs a write after verify/load,
+        // which fails; BOOT_STAGE_OTADATA_OK precedes that commit, while
+        // BOOT_STAGE_IMAGE_LOADED and BOOT_STAGE_JUMP_ENTRY carry the flag.
         flash.write_raw(
             OTADATA_OFFSET,
             &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
@@ -1311,10 +1339,7 @@ mod tests {
 
         let mut m = Mocks::new();
         assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
-        assert!(m
-            .wdt
-            .stages()
-            .contains(&(BOOT_STAGE_OTADATA_OK | BOOT_FLAG_OTADATA_WRITE_ERROR)));
+        assert!(m.wdt.stages().contains(&BOOT_STAGE_OTADATA_OK));
         assert_eq!(
             m.wdt.last_stage,
             BOOT_STAGE_IMAGE_LOADED | BOOT_FLAG_OTADATA_WRITE_ERROR
@@ -1325,6 +1350,31 @@ mod tests {
         assert_eq!(
             m.wdt.last_stage,
             BOOT_STAGE_JUMP_ENTRY | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+
+        // When PendingVerify -> Aborted fails during select_otadata, the flag
+        // is already set on BOOT_STAGE_OTADATA_OK and all later breadcrumbs.
+        let mut flash_abort = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash_abort);
+        flash_abort.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::PendingVerify).to_bytes(),
+        );
+        flash_abort.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::Valid).to_bytes(),
+        );
+        flash_abort.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash_abort.fail_writes = true;
+        let mut m_abort = Mocks::new();
+        assert_eq!(m_abort.boot(&mut flash_abort), Ok(0x4008_1000));
+        assert!(m_abort
+            .wdt
+            .stages()
+            .contains(&(BOOT_STAGE_OTADATA_OK | BOOT_FLAG_OTADATA_WRITE_ERROR)));
+        assert_eq!(
+            m_abort.wdt.last_stage,
+            BOOT_STAGE_IMAGE_LOADED | BOOT_FLAG_OTADATA_WRITE_ERROR
         );
 
         // Without a write error the flag stays clear.
@@ -1452,5 +1502,153 @@ mod tests {
         assert_eq!(rec0.state(), OtaImgState::Valid);
         let mut m = Mocks::new();
         assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
+    }
+
+    #[test]
+    fn new_candidate_transient_verify_error_preserves_new_and_boots_on_retry() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        // seq=1 -> ota_0 New; seq=2 is not present; ota_1 holds a valid fallback.
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        let (img1, len1) = build_app_image(0x4008_2000, 0xB2);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+
+        // Boot 1: single transient flash read error during verify_app_image on ota_0.
+        {
+            let mut flaky = FlakyFlash {
+                inner: &mut flash,
+                fail_at: OTA0_OFFSET + 0x20,
+                armed: true,
+            };
+            let mut m = Mocks::new();
+            assert_eq!(m.boot(&mut flaky), Ok(0x4008_2000));
+            assert_eq!(&m.ram.data[..32], &[0xB2; 32]);
+        }
+
+        // ota_0 never booted, so otadata must remain New with zero erases/writes.
+        assert_eq!(flash.erases, 0);
+        assert_eq!(flash.writes, 0);
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::New
+        );
+
+        // Boot 2: fault gone -> ota_0 verifies, loads, and transitions to PendingVerify.
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
+        assert_eq!(&m.ram.data[..32], &[0xA1; 32]);
+        assert_eq!(flash.erases, 1);
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::PendingVerify
+        );
+    }
+
+    #[test]
+    fn new_candidate_unsupported_chip_rev_falls_back_without_committing_pending_verify() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        // ota_0 requires silicon rev 3.00; ota_1 runs on rev 1.00.
+        let (img0, len0) = build_app_image_with_min_rev(0x4008_1000, 0xA1, 300);
+        let (img1, len1) = build_app_image_with_min_rev(0x4008_2000, 0xB2, 0);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+
+        let mut m = Mocks::new();
+        m.ram.chip_rev = Some(100);
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_2000));
+        assert!(m
+            .wdt
+            .stages()
+            .contains(&candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, 0)));
+        assert_eq!(flash.erases, 0);
+        assert_eq!(flash.writes, 0);
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::New
+        );
+    }
+
+    #[test]
+    fn new_candidate_failing_factory_fallback_never_commits_ota_pending_verify() {
+        let mut flash = SparseFlash::<8>::new();
+        write_factory_partitions(&mut flash);
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (mut img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        img0.bytes[40] ^= 0xFF; // corrupt ota_0
+        let (fac, fac_len) = build_app_image(0x4008_3000, 0xC3);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(FACTORY_OFFSET, &fac.bytes[..fac_len]);
+
+        // Factory also has slot_index == 0 (with is_ota == false), so it must
+        // not trigger ota_0's PendingVerify commit.
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_3000));
+        assert_eq!(flash.erases, 0);
+        assert_eq!(flash.writes, 0);
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::New
+        );
+    }
+
+    #[test]
+    fn pending_verify_rollback_to_new_alt_defers_commit_until_alt_verifies() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        // seq=2 -> ota_1 (PendingVerify, prior unconfirmed boot);
+        // seq=1 -> ota_0 (New, alternate candidate).
+        flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(2, OtaImgState::PendingVerify).to_bytes(),
+        );
+        flash.write_raw(
+            OTADATA_OFFSET + 0x1000,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+
+        // Boot 1: ota_0 hits a transient read failure during verification.
+        {
+            let mut flaky = FlakyFlash {
+                inner: &mut flash,
+                fail_at: OTA0_OFFSET + 0x20,
+                armed: true,
+            };
+            let mut m = Mocks::new();
+            assert_eq!(m.boot(&mut flaky), Err(BootError::NoBootableImage));
+        }
+
+        // Prior unconfirmed boot (sector 0) is Aborted, while unbooted alt
+        // (sector 1) remains New.
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET).state(),
+            OtaImgState::Aborted
+        );
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET + 0x1000).state(),
+            OtaImgState::New
+        );
+
+        // Boot 2: fault gone -> ota_0 verifies, loads, and commits PendingVerify.
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
+        assert_eq!(
+            read_otadata_entry(&mut flash, OTADATA_OFFSET + 0x1000).state(),
+            OtaImgState::PendingVerify
+        );
     }
 }

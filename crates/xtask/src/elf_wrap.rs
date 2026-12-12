@@ -281,6 +281,10 @@ fn executable_bytes<'a>(segments: &[PtLoad<'a>], addr: u32, size: u32) -> Option
 }
 
 fn segment_slice<'a>(seg: &PtLoad<'a>, addr: u32, size: u32) -> Option<&'a [u8]> {
+    let addr_end = u64::from(addr).checked_add(u64::from(size))?;
+    if addr_end > u64::from(u32::MAX) + 1 {
+        return None;
+    }
     let start = u64::from(addr).checked_sub(u64::from(seg.vaddr))?;
     let end = start.checked_add(u64::from(size))?;
     if end > seg.data.len() as u64 {
@@ -3292,5 +3296,30 @@ mod tests {
         assert_eq!(dirs.len(), 3);
         assert!(dirs[0].to_string_lossy().contains("esp-13.2.0"));
         assert!(dirs[2].to_string_lossy().contains("esp-9.9.0"));
+    }
+
+    #[test]
+    fn segment_slice_rejects_u32_address_wraparound() {
+        let data = [0xAAu8; 32];
+        let seg = PtLoad {
+            index: 0,
+            vaddr: 0xFFFF_FFF0,
+            memsz: 32,
+            flags: PF_R | PF_X,
+            data: &data,
+        };
+
+        // Exact end of the 32-bit address space [0xFFFF_FFFC..=0xFFFF_FFFF] is valid.
+        assert_eq!(segment_slice(&seg, 0xFFFF_FFFC, 4), Some(&data[12..16]));
+        assert_eq!(segment_slice(&seg, 0xFFFF_FFFF, 1), Some(&data[15..16]));
+        assert_eq!(segment_slice(&seg, 0xFFFF_FFF0, 16), Some(&data[0..16]));
+
+        // Any slice that crosses past u32::MAX must fail closed.
+        assert_eq!(segment_slice(&seg, 0xFFFF_FFFD, 4), None);
+        assert_eq!(segment_slice(&seg, 0xFFFF_FFFE, 4), None);
+        assert_eq!(segment_slice(&seg, 0xFFFF_FFFF, 2), None);
+        assert_eq!(segment_slice(&seg, 0xFFFF_FFF0, 17), None);
+        assert_eq!(read_loaded_u32(&[seg], 0xFFFF_FFFD), None);
+        assert_eq!(read_loaded_u32(&[seg], 0xFFFF_FFFC), Some(0xAAAA_AAAA));
     }
 }

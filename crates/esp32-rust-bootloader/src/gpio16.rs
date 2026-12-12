@@ -125,14 +125,22 @@ pub fn release_psram_cs_hold<M: GpioMmio>(mmio: &mut M) {
 /// Drives GPIO 16 as PSRAM CS# with pull-up and high output level, without
 /// checking the chip package. Callers must have established that GPIO16 is
 /// PSRAM CS# (see [`gpio16_is_psram_cs`]).
+///
+/// Write ordering prevents active-low CS# glitches across both CPU-only resets
+/// (where `GPIO_ENABLE[16]` may still be set with `GPIO_OUT[16]=0`) and
+/// deep-sleep wakes (where `RTC_IO_DIG_PAD_HOLD` latches the pad high):
+/// 1. Pre-latch `GPIO_OUT[16]=1` via `GPIO_OUT_W1TS_REG`.
+/// 2. Route simple GPIO output (`0x100`) in `GPIO_FUNC16_OUT_SEL_CFG_REG`.
+/// 3. Configure `IO_MUX_GPIO16_REG` with pull-up and GPIO function (`0x2B00`).
+/// 4. Enable the output driver via `GPIO_ENABLE_W1TS_REG`.
+/// 5. Release deep-sleep digital pad hold last so the pad transitions
+///    glitch-free from latched hold to active-high drive.
 fn drive_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) {
-    use Gpio16Reg::IoMuxGpio16 as IO_MUX_GPIO16_REG;
-
-    release_psram_cs_hold(mmio);
-    mmio.write_u32(IO_MUX_GPIO16_REG, GPIO16_PULLUP_CFG);
-    mmio.write_u32(Gpio16Reg::GpioFunc16OutSelCfg, GPIO16_SIMPLE_OUT_SIG);
     mmio.write_u32(Gpio16Reg::GpioOutW1ts, 1 << 16);
+    mmio.write_u32(Gpio16Reg::GpioFunc16OutSelCfg, GPIO16_SIMPLE_OUT_SIG);
+    mmio.write_u32(Gpio16Reg::IoMuxGpio16, GPIO16_PULLUP_CFG);
     mmio.write_u32(Gpio16Reg::GpioEnableW1ts, 1 << 16);
+    release_psram_cs_hold(mmio);
 }
 
 /// Initializes GPIO 16 as PSRAM CS# with pull-up and high output level, but
@@ -252,15 +260,126 @@ mod tests {
         assert!(init_gpio16_psram_cs(&mut mock));
 
         assert_eq!(mock.log_len, 5);
-        assert_eq!(mock.log[0], (RTC_IO_DIG_PAD_HOLD_REG, !(1 << 9)));
-        assert_eq!(mock.log[1], (IO_MUX_GPIO16_REG, 0x0000_2B00));
-        assert_eq!(mock.log[2], (GPIO_FUNC16_OUT_SEL_CFG_REG, 0x0000_0100));
-        assert_eq!(mock.log[3], (GPIO_OUT_W1TS_REG, 1 << 16));
-        assert_eq!(mock.log[4], (GPIO_ENABLE_W1TS_REG, 1 << 16));
+        assert_eq!(mock.log[0], (GPIO_OUT_W1TS_REG, 1 << 16));
+        assert_eq!(mock.log[1], (GPIO_FUNC16_OUT_SEL_CFG_REG, 0x0000_0100));
+        assert_eq!(mock.log[2], (IO_MUX_GPIO16_REG, 0x0000_2B00));
+        assert_eq!(mock.log[3], (GPIO_ENABLE_W1TS_REG, 1 << 16));
+        assert_eq!(mock.log[4], (RTC_IO_DIG_PAD_HOLD_REG, !(1 << 9)));
         // GPIO16 is not an RTC pad: RTC_CNTL_HOLD_FORCE must never be written.
         assert!(!mock.log[..mock.log_len]
             .iter()
             .any(|&(addr, _)| addr == RTC_CNTL_HOLD_FORCE_REG));
+    }
+
+    #[test]
+    fn test_gpio16_init_prevents_cpu_reset_and_deep_sleep_glitches() {
+        struct PadStateMock {
+            efuse_rdata3: u32,
+            rtc_pad_hold: u32,
+            gpio_out_16: bool,
+            gpio_enable_16: bool,
+            func16_simple_out: bool,
+            io_mux_configured: bool,
+        }
+
+        impl PadStateMock {
+            fn assert_cs_not_glitched(&self, step: &str) {
+                let pad_held = (self.rtc_pad_hold & GPIO16_DIG_PAD_HOLD_BIT) != 0;
+                if !pad_held
+                    && self.io_mux_configured
+                    && self.func16_simple_out
+                    && self.gpio_enable_16
+                {
+                    assert!(self.gpio_out_16, "CS# actively driven low at step {step}");
+                }
+            }
+        }
+
+        impl GpioMmio for PadStateMock {
+            fn read_u32(&self, reg: Gpio16Reg) -> u32 {
+                match reg {
+                    Gpio16Reg::RtcIoDigPadHold => self.rtc_pad_hold,
+                    Gpio16Reg::EfuseBlk0Rdata3 => self.efuse_rdata3,
+                    _ => 0,
+                }
+            }
+
+            fn write_u32(&mut self, reg: Gpio16Reg, val: u32) {
+                match reg {
+                    Gpio16Reg::GpioOutW1ts => {
+                        if (val & (1 << 16)) != 0 {
+                            self.gpio_out_16 = true;
+                        }
+                        self.assert_cs_not_glitched("GpioOutW1ts");
+                    }
+                    Gpio16Reg::GpioFunc16OutSelCfg => {
+                        self.func16_simple_out = val == GPIO16_SIMPLE_OUT_SIG;
+                        self.assert_cs_not_glitched("GpioFunc16OutSelCfg");
+                    }
+                    Gpio16Reg::IoMuxGpio16 => {
+                        self.io_mux_configured = val == GPIO16_PULLUP_CFG;
+                        self.assert_cs_not_glitched("IoMuxGpio16");
+                    }
+                    Gpio16Reg::GpioEnableW1ts => {
+                        if (val & (1 << 16)) != 0 {
+                            self.gpio_enable_16 = true;
+                        }
+                        self.assert_cs_not_glitched("GpioEnableW1ts");
+                    }
+                    Gpio16Reg::RtcIoDigPadHold => {
+                        let releasing = (self.rtc_pad_hold & GPIO16_DIG_PAD_HOLD_BIT) != 0
+                            && (val & GPIO16_DIG_PAD_HOLD_BIT) == 0;
+                        if releasing {
+                            assert!(
+                                self.gpio_out_16
+                                    && self.func16_simple_out
+                                    && self.io_mux_configured
+                                    && self.gpio_enable_16,
+                                "deep-sleep hold released before active-high drive was ready"
+                            );
+                        }
+                        self.rtc_pad_hold = val;
+                        self.assert_cs_not_glitched("RtcIoDigPadHold");
+                    }
+                    Gpio16Reg::RtcCntlHoldForce | Gpio16Reg::EfuseBlk0Rdata3 => {
+                        panic!("unexpected write to {reg:?}");
+                    }
+                }
+            }
+        }
+
+        // Case 1: Deep-sleep wake where GPIO16 is latched high by RTC digital hold
+        // while digital GPIO registers start cleared.
+        let mut deep_sleep_wake = PadStateMock {
+            efuse_rdata3: rdata3_for_pkg(0),
+            rtc_pad_hold: GPIO16_DIG_PAD_HOLD_BIT | (1 << 10),
+            gpio_out_16: false,
+            gpio_enable_16: false,
+            func16_simple_out: false,
+            io_mux_configured: false,
+        };
+        assert!(init_gpio16_psram_cs(&mut deep_sleep_wake));
+        assert_eq!(deep_sleep_wake.rtc_pad_hold, 1 << 10);
+        assert!(deep_sleep_wake.gpio_out_16);
+        assert!(deep_sleep_wake.gpio_enable_16);
+        assert!(deep_sleep_wake.func16_simple_out);
+        assert!(deep_sleep_wake.io_mux_configured);
+
+        // Case 2: CPU-only reset where GPIO_ENABLE[16]=1 and GPIO_OUT[16]=0
+        // survive reset without digital pad hold.
+        let mut cpu_only_reset = PadStateMock {
+            efuse_rdata3: rdata3_for_pkg(1),
+            rtc_pad_hold: 0,
+            gpio_out_16: false,
+            gpio_enable_16: true,
+            func16_simple_out: false,
+            io_mux_configured: false,
+        };
+        assert!(init_gpio16_psram_cs(&mut cpu_only_reset));
+        assert!(cpu_only_reset.gpio_out_16);
+        assert!(cpu_only_reset.gpio_enable_16);
+        assert!(cpu_only_reset.func16_simple_out);
+        assert!(cpu_only_reset.io_mux_configured);
     }
 
     #[test]
@@ -311,7 +430,9 @@ mod tests {
             let mut mock = MockGpioMmio::with_pkg(pkg);
             assert!(init_gpio16_psram_cs(&mut mock), "pkg {pkg}");
             assert_eq!(mock.log_len, 5, "pkg {pkg}");
-            assert_eq!(mock.log[4], (GPIO_ENABLE_W1TS_REG, 1 << 16));
+            assert_eq!(mock.log[0], (GPIO_OUT_W1TS_REG, 1 << 16));
+            assert_eq!(mock.log[3], (GPIO_ENABLE_W1TS_REG, 1 << 16));
+            assert_eq!(mock.log[4], (RTC_IO_DIG_PAD_HOLD_REG, !(1 << 9)));
         }
     }
 

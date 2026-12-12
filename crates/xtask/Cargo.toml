@@ -3,6 +3,7 @@ name = "xtask"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 description = "Host build, packing, and verification tasks for esp32-rust-bootloader"
 
 [lints]

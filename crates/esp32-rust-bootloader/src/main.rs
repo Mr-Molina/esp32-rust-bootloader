@@ -8,30 +8,42 @@
 ///
 /// The ROM enters on its own stack (around `0x3FFE_0000..0x3FFE_4000`),
 /// which lies inside the application DRAM load window. Before any Rust code
-/// runs, this switches `a1` (SP) to `_stack_top` in bootloader-reserved DRAM
-/// and discards the ROM's register-window frames so a later window overflow
-/// can never spill into memory that application segments are copied over.
+/// runs, this switches `a1` (SP) to `_stack_top` in bootloader-reserved DRAM,
+/// discards the ROM's register-window frames so a later window overflow can
+/// never spill into memory that application segments are copied over, and
+/// zeroes `[_bss_start, _bss_end)` in assembly outside Rust's provenance model.
 #[cfg(target_arch = "xtensa")]
 #[no_mangle]
 pub extern "C" fn _start() -> ! {
     // JUSTIFICATION: Linker script `linkall.x` exports the 16-byte aligned
-    // stack top inside bootloader-reserved DRAM.
+    // stack top and the 8-byte aligned `.bss` bounds inside bootloader DRAM.
     extern "C" {
         static _stack_top: u8;
+        static _bss_start: u8;
+        static _bss_end: u8;
     }
 
-    // JUSTIFICATION: The stack pointer must be moved before any Rust code
-    // (including `.bss` zeroing) uses the stack; this needs inline assembly.
+    // JUSTIFICATION: The stack pointer must be moved and `.bss` must be zeroed
+    // before any Rust code executes or accesses static storage; running the
+    // `.bss` zeroing loop in inline assembly avoids Rust pointer-provenance UB
+    // across linker-defined symbols and acts as a full memory barrier before
+    // `start_rust`.
     // SAFETY: Runs as the very first action of the reset entry, before any
-    // value lives on the stack. `_stack_top` (0x3FFF_7FF0) is 16-byte aligned
-    // and lies in bootloader DRAM, with at least 0x2000 bytes free below it
-    // (linker ASSERTs in `linkall.x`). WINDOWSTART is reduced to the current
-    // window so the ROM caller frames are never spilled; `a0 = 0` marks the
-    // bottom of the call stack. `callx4` then enters `start_rust`, whose
-    // `entry` derives its SP from the new `a1`. The target is staged in `a8`
-    // (not clobbered by `callx4`, which writes `a4`) after both operands
-    // have been consumed. The block never returns (`noreturn`), so the
-    // modified `a0`/`a1`/`a8` are never observed by compiled code.
+    // value lives on the stack or any Rust static is observed. `_stack_top`
+    // (0x3FFF_7FF0) is 16-byte aligned and lies in bootloader DRAM, with at
+    // least 0x2000 bytes free below it (linker ASSERTs in `linkall.x`).
+    // `_bss_start` and `_bss_end` are 8-byte aligned (`ALIGN(8)` in `linkall.x`,
+    // hence 4-byte aligned with a word-multiple length) inside `dram_seg` and
+    // strictly below `_stack_bottom` (`ASSERT(_bss_end <= _stack_bottom)`).
+    // WINDOWSTART is reduced to the current window so ROM caller frames are
+    // never spilled; `a0 = 0` marks the bottom of the call stack and supplies
+    // the zero word for `s32i`. Operands are pinned to distinct scratch
+    // registers `a8`..`a11` (none clobbered by `callx4`, which writes `a4`).
+    // `bgeu` exits immediately when `_bss_start >= _bss_end`. `callx4` then
+    // enters `start_rust`, whose `entry` derives its SP from the new `a1`.
+    // `nomem` is intentionally omitted so LLVM cannot reorder static accesses
+    // across `.bss` initialization, and `noreturn` ensures modified registers
+    // are never observed by compiled code in `_start`.
     unsafe {
         core::arch::asm!(
             "rsr.windowbase a0",
@@ -41,40 +53,31 @@ pub extern "C" fn _start() -> ! {
             "wsr.windowstart a0",
             "rsync",
             "movi a0, 0",
-            "mov a1, {stack}",
-            "mov a8, {entry}",
-            "callx4 a8",
-            stack = in(reg) core::ptr::addr_of!(_stack_top),
-            entry = in(reg) start_rust as extern "C" fn() -> !,
+            "mov a1, a8",
+            "2:",
+            "bgeu a10, a11, 3f",
+            "s32i a0, a10, 0",
+            "addi a10, a10, 4",
+            "j 2b",
+            "3:",
+            "callx4 a9",
+            in("a8") core::ptr::addr_of!(_stack_top) as usize,
+            in("a9") start_rust as extern "C" fn() -> !,
+            in("a10") core::ptr::addr_of!(_bss_start) as usize,
+            in("a11") core::ptr::addr_of!(_bss_end) as usize,
             options(noreturn),
         );
     }
 }
 
 /// Rust-side reset continuation running on the bootloader stack.
+///
+/// `_start` switches `a1` to `_stack_top`, discards ROM register windows, and
+/// zeroes `[_bss_start, _bss_end)` in assembly before calling this function,
+/// so all `.bss` statics are initialized before any Rust code executes.
 #[cfg(target_arch = "xtensa")]
 #[inline(never)]
 extern "C" fn start_rust() -> ! {
-    // JUSTIFICATION: Linker script `linkall.x` exports `.bss` boundary symbols
-    // via FFI static declarations.
-    extern "C" {
-        static mut _bss_start: u32;
-        static mut _bss_end: u32;
-    }
-
-    // JUSTIFICATION: Bare-metal Xtensa entry point must zero `.bss` before
-    // executing Rust code that accesses static storage.
-    // SAFETY: `_bss_start` and `_bss_end` are 4-byte aligned linker symbols
-    // bounding `.bss` in `dram_seg` (`linkall.x`), below the stack region.
-    unsafe {
-        let mut cursor = core::ptr::addr_of_mut!(_bss_start);
-        let end = core::ptr::addr_of_mut!(_bss_end);
-        while (cursor as usize) < (end as usize) {
-            core::ptr::write_volatile(cursor, 0);
-            cursor = cursor.add(1);
-        }
-    }
-
     esp32_rust_bootloader::run_xtensa_boot()
 }
 
@@ -90,4 +93,116 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
 #[cfg(not(target_arch = "xtensa"))]
 fn main() {
     // Host executable placeholder for workspace compilation verification.
+}
+
+#[cfg(test)]
+mod tests {
+    /// Models the exact Xtensa `_start` `.bss` zeroing loop:
+    /// `2: bgeu a10, a11, 3f; s32i a0, a10, 0; addi a10, a10, 4; j 2b; 3:`.
+    fn run_xtensa_bss_zero_loop(
+        dram: &mut [u32],
+        base_addr: u32,
+        bss_start: u32,
+        bss_end: u32,
+    ) -> usize {
+        let mut a10 = bss_start;
+        let a11 = bss_end;
+        let mut writes = 0usize;
+        while a10 < a11 {
+            let byte_offset = a10.checked_sub(base_addr).expect("a10 below DRAM base");
+            assert_eq!(byte_offset % 4, 0, "s32i requires 4-byte alignment");
+            let word_idx = (byte_offset / 4) as usize;
+            dram[word_idx] = 0;
+            a10 = a10.wrapping_add(4);
+            writes += 1;
+        }
+        writes
+    }
+
+    #[test]
+    fn start_zeros_bss_in_asm_before_rust_entry() {
+        let full_src = include_str!("main.rs");
+        let prod_src = full_src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("main.rs must contain production source before #[cfg(test)]");
+
+        let asm_start = prod_src
+            .find("core::arch::asm!(")
+            .expect("_start must contain inline assembly block");
+        let asm_block = &prod_src[asm_start..];
+        let asm_end = asm_block
+            .find(");")
+            .expect("inline assembly block must terminate with `);`");
+        let asm_block = &asm_block[..asm_end];
+
+        let bgeu_pos = asm_block
+            .find("bgeu a10, a11, 3f")
+            .expect("_start asm must guard .bss loop with bgeu");
+        let store_pos = asm_block
+            .find("s32i a0, a10, 0")
+            .expect("_start asm must zero .bss words with s32i");
+        let step_pos = asm_block
+            .find("addi a10, a10, 4")
+            .expect("_start asm must advance cursor by 4 bytes");
+        let call_pos = asm_block
+            .find("callx4 a9")
+            .expect("_start asm must transfer control via callx4");
+
+        assert!(
+            bgeu_pos < store_pos && store_pos < step_pos && step_pos < call_pos,
+            ".bss zeroing loop must execute inside _start before callx4 enters start_rust"
+        );
+        assert!(
+            !prod_src.contains("cursor.add("),
+            "production code must not advance .bss pointer with inbounds pointer::add"
+        );
+        assert!(
+            !prod_src.contains("write_volatile"),
+            "production code must not zero .bss via Rust write_volatile across linker symbols"
+        );
+        assert!(
+            !prod_src.contains("static mut _bss_"),
+            "linker .bss symbols must not be declared as Rust static mut objects"
+        );
+        assert!(
+            asm_block.contains("options(noreturn)")
+                && !asm_block.contains("nomem")
+                && !asm_block.contains("readonly"),
+            "_start asm block must use options(noreturn) without nomem/readonly"
+        );
+    }
+
+    #[test]
+    fn bss_asm_loop_handles_empty_minimal_multi_word_and_inverted_bounds() {
+        const BASE: u32 = 0x3FFF_0000;
+        const CANARY: u32 = 0xDEAD_BEEF;
+
+        // Empty .bss: start == end -> 0 stores, all words untouched.
+        let mut dram = [CANARY; 8];
+        let writes = run_xtensa_bss_zero_loop(&mut dram, BASE, BASE + 4, BASE + 4);
+        assert_eq!(writes, 0);
+        assert_eq!(dram, [CANARY; 8]);
+
+        // Minimal 8-byte aligned .bss (2 words, matching linkall.x ALIGN(8)):
+        // zeroes both words without touching pre/post canaries.
+        let mut dram = [CANARY; 6];
+        let writes = run_xtensa_bss_zero_loop(&mut dram, BASE, BASE + 4, BASE + 12);
+        assert_eq!(writes, 2);
+        assert_eq!(dram, [CANARY, 0, 0, CANARY, CANARY, CANARY]);
+
+        // Multi-word aligned .bss (16 words / 64 bytes) bounded by canaries.
+        let mut dram = [CANARY; 18];
+        let writes = run_xtensa_bss_zero_loop(&mut dram, BASE, BASE + 4, BASE + 68);
+        assert_eq!(writes, 16);
+        assert_eq!(dram[0], CANARY);
+        assert!(dram[1..17].iter().all(|&word| word == 0));
+        assert_eq!(dram[17], CANARY);
+
+        // Inverted bounds (start > end): bgeu exits immediately with 0 stores.
+        let mut dram = [CANARY; 4];
+        let writes = run_xtensa_bss_zero_loop(&mut dram, BASE, BASE + 12, BASE + 4);
+        assert_eq!(writes, 0);
+        assert_eq!(dram, [CANARY; 4]);
+    }
 }

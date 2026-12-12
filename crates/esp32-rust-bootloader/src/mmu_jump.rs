@@ -271,31 +271,21 @@ fn verify_image_entry_for_load(image: &VerifiedImage) -> Result<(), BootJumpErro
     Err(BootJumpError::InvalidEntryAddress)
 }
 
-/// Copies RAM segments to memory, configures MMU mappings for flash segments,
-/// and unmasks the flash cache controller.
-///
-/// Pre-validates entry bounds, chip revision, RAM write spans, and all MMU
-/// plans before mutating cache, RAM, or MMU state. Disables flash cache prior
-/// to SPI flash reads and flushes APP CPU cache after MMU programming.
-///
-/// RTC segments ([`SegmentKind::RtcLoad`]) are written unless
-/// [`RamSink::preserve_rtc_memory`] reports a deep-sleep wake.
-///
-/// Every RAM/RTC payload chunk is fed into a [`LoadableDigest`] from the same
-/// buffer that is written to RAM; if the result differs from
-/// [`VerifiedImage::loadable_digest`] (computed during the full-image SHA-256
-/// pass) the load fails with [`BootJumpError::IntegrityMismatch`] before any
-/// MMU programming, so the bytes left in RAM of a booted image are exactly
-/// bytes covered by the verified hash. Flash-mapped IROM/DROM pages are read
-/// live through the cache and remain inherently unprotected against later
-/// flash changes without flash encryption.
-pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMaskControl>(
-    flash: &mut F,
-    cache: &mut C,
-    ram: &mut R,
-    dport: &mut D,
+/// Resets both PRO and APP Flash MMU tables to invalid entries, bracketing
+/// the APP MMU reset with `DPORT_APP_CACHE_MMU_IA_CLR`.
+fn reset_mmu_tables<C: CacheControl, D: CacheMaskControl>(cache: &mut C, dport: &mut D) {
+    cache.mmu_init(0);
+    dport.set_app_mmu_ia_clr(true);
+    cache.mmu_init(1);
+    dport.set_app_mmu_ia_clr(false);
+}
+
+/// Pre-validates entry bounds, chip revision, RAM/RTC write spans, and builds
+/// all DROM/IROM MMU mapping plans before mutating hardware state.
+fn prevalidate_and_plan_mmu<R: RamSink>(
+    ram: &R,
     image: &VerifiedImage,
-) -> Result<(), BootJumpError> {
+) -> Result<([Option<MmuMappingPlan>; MAX_SEGMENTS], usize), BootJumpError> {
     verify_image_entry_for_load(image)?;
 
     if let Some(rev) = ram.chip_revision_full() {
@@ -331,9 +321,19 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
         }
     }
 
-    let preserve_rtc = ram.preserve_rtc_memory();
+    Ok((mmu_plans, plan_count))
+}
 
-    cache.disable_and_flush();
+/// Copies RAM and (on non-deep-sleep boots) RTC segments from flash into RAM
+/// and checks the streamed [`LoadableDigest`] against `image`.
+fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
+    flash: &mut F,
+    ram: &mut R,
+    image: &VerifiedImage,
+    preserve_rtc: bool,
+) -> Result<(), BootJumpError> {
+    // 16,384 * 64 B = 1 MiB, strictly above all valid ESP32 SRAM/RTC spans.
+    const MAX_RAM_LOAD_CHUNKS: usize = 16_384;
 
     let mut bounce = AlignedBounce64::new();
     let mut loaded_digest = LoadableDigest::new();
@@ -347,7 +347,10 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
         let mut remaining = seg.data_len();
         let mut curr_flash = seg.flash_offset();
         let mut curr_dst = seg.load_addr();
-        while remaining > 0 {
+        for _ in 0..MAX_RAM_LOAD_CHUNKS {
+            if remaining == 0 {
+                break;
+            }
             let chunk_len = core::cmp::min(remaining as usize, bounce.bytes.len());
             flash.read(curr_flash, &mut bounce.bytes[..chunk_len])?;
             // Hash exactly the buffer that is (or would be) written.
@@ -365,25 +368,86 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
                     .ok_or(BootJumpError::InvalidRamWrite)?;
             }
         }
+        if remaining != 0 {
+            return Err(BootJumpError::InvalidRamWrite);
+        }
     }
 
     if loaded_digest.finalize() != *image.loadable_digest() {
         return Err(BootJumpError::IntegrityMismatch);
     }
+    Ok(())
+}
 
-    cache.mmu_init(0);
-    dport.set_app_mmu_ia_clr(true);
-    cache.mmu_init(1);
-    dport.set_app_mmu_ia_clr(false);
+/// Resets PRO/APP MMU tables and programs all planned flash mappings
+/// symmetrically on both CPUs.
+///
+/// If any mapping call fails, resets both PRO and APP MMU tables back to
+/// invalid entries before returning [`BootJumpError::MmuMapFailed`] so no
+/// partial or asymmetric mappings remain programmed.
+fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
+    cache: &mut C,
+    dport: &mut D,
+    mmu_plans: &[Option<MmuMappingPlan>; MAX_SEGMENTS],
+    plan_count: usize,
+) -> Result<(), BootJumpError> {
+    if plan_count > MAX_SEGMENTS {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
 
-    for plan in mmu_plans.iter().take(plan_count).flatten() {
-        if !cache.mmu_map_pages(0, plan.vaddr_aligned, plan.paddr_aligned, plan.page_count) {
-            return Err(BootJumpError::MmuMapFailed);
+    reset_mmu_tables(cache, dport);
+
+    for (idx, slot) in mmu_plans.iter().enumerate() {
+        if idx >= plan_count {
+            break;
         }
-        if !cache.mmu_map_pages(1, plan.vaddr_aligned, plan.paddr_aligned, plan.page_count) {
-            return Err(BootJumpError::MmuMapFailed);
+        if let Some(plan) = *slot {
+            if !cache.mmu_map_pages(0, plan.vaddr_aligned, plan.paddr_aligned, plan.page_count)
+                || !cache.mmu_map_pages(1, plan.vaddr_aligned, plan.paddr_aligned, plan.page_count)
+            {
+                reset_mmu_tables(cache, dport);
+                return Err(BootJumpError::MmuMapFailed);
+            }
         }
     }
+
+    Ok(())
+}
+
+/// Copies RAM segments to memory, configures MMU mappings for flash segments,
+/// and unmasks the flash cache controller.
+///
+/// Pre-validates entry bounds, chip revision, RAM write spans, and all MMU
+/// plans before mutating cache, RAM, or MMU state. Disables flash cache prior
+/// to SPI flash reads and flushes APP CPU cache after MMU programming.
+/// If any MMU mapping fails, resets both PRO and APP MMU tables before
+/// returning [`BootJumpError::MmuMapFailed`] so no partial or asymmetric
+/// mappings remain programmed.
+///
+/// RTC segments ([`SegmentKind::RtcLoad`]) are written unless
+/// [`RamSink::preserve_rtc_memory`] reports a deep-sleep wake.
+///
+/// Every RAM/RTC payload chunk is fed into a [`LoadableDigest`] from the same
+/// buffer that is written to RAM; if the result differs from
+/// [`VerifiedImage::loadable_digest`] (computed during the full-image SHA-256
+/// pass) the load fails with [`BootJumpError::IntegrityMismatch`] before any
+/// MMU programming, so the bytes left in RAM of a booted image are exactly
+/// bytes covered by the verified hash. Flash-mapped IROM/DROM pages are read
+/// live through the cache and remain inherently unprotected against later
+/// flash changes without flash encryption.
+pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMaskControl>(
+    flash: &mut F,
+    cache: &mut C,
+    ram: &mut R,
+    dport: &mut D,
+    image: &VerifiedImage,
+) -> Result<(), BootJumpError> {
+    let (mmu_plans, plan_count) = prevalidate_and_plan_mmu(ram, image)?;
+    let preserve_rtc = ram.preserve_rtc_memory();
+
+    cache.disable_and_flush();
+    load_ram_segments_and_verify(flash, ram, image, preserve_rtc)?;
+    program_mmu_plans(cache, dport, &mmu_plans, plan_count)?;
 
     cache.flush_cache(1);
     dport.unmask_flash_cache();
@@ -812,7 +876,7 @@ mod tests {
 
     struct TestCacheMask {
         unmasked: bool,
-        ia_clr_events: [bool; 4],
+        ia_clr_events: [bool; 8],
         ia_clr_count: usize,
     }
 
@@ -820,7 +884,7 @@ mod tests {
         const fn new() -> Self {
             Self {
                 unmasked: false,
-                ia_clr_events: [false; 4],
+                ia_clr_events: [false; 8],
                 ia_clr_count: 0,
             }
         }
@@ -1305,5 +1369,150 @@ mod tests {
             validate_ram_write_span(0x3FFA_E270, 4),
             Err(BootJumpError::InvalidRamWrite)
         );
+    }
+
+    /// Stateful cache/MMU mock that tracks active PRO (0) and APP (1) MMU
+    /// table entries and can inject a failure on a chosen `mmu_map_pages` call.
+    struct FailingMmuCache {
+        fail_on_call: usize,
+        disabled_and_flushed: bool,
+        mmu_inits: [u32; 8],
+        mmu_init_count: usize,
+        map_calls: usize,
+        active_maps: [[Option<(u32, u32, u32)>; 8]; 2],
+        active_map_counts: [usize; 2],
+        flush_count: usize,
+        enabled_cpu: Option<u32>,
+        uart_flushed: bool,
+    }
+
+    impl FailingMmuCache {
+        fn failing_at(fail_on_call: usize) -> Self {
+            Self {
+                fail_on_call,
+                disabled_and_flushed: false,
+                mmu_inits: [0; 8],
+                mmu_init_count: 0,
+                map_calls: 0,
+                active_maps: [[None; 8]; 2],
+                active_map_counts: [0; 2],
+                flush_count: 0,
+                enabled_cpu: None,
+                uart_flushed: false,
+            }
+        }
+    }
+
+    impl CacheControl for FailingMmuCache {
+        fn disable_and_flush(&mut self) {
+            self.disabled_and_flushed = true;
+        }
+
+        fn mmu_init(&mut self, cpu: u32) {
+            if self.mmu_init_count < self.mmu_inits.len() {
+                self.mmu_inits[self.mmu_init_count] = cpu;
+                self.mmu_init_count += 1;
+            }
+            if let Some(idx) = usize::try_from(cpu).ok().filter(|&i| i < 2) {
+                self.active_maps[idx] = [None; 8];
+                self.active_map_counts[idx] = 0;
+            }
+        }
+
+        fn mmu_map_pages(&mut self, cpu: u32, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+            let call_idx = self.map_calls;
+            self.map_calls += 1;
+            if let Some(idx) = usize::try_from(cpu).ok().filter(|&i| i < 2) {
+                let slot = self.active_map_counts[idx];
+                if slot < self.active_maps[idx].len() {
+                    // Model partial hardware writes even when the failing call
+                    // returns false so tests verify rollback clears both CPUs.
+                    self.active_maps[idx][slot] = Some((vaddr, paddr, page_count));
+                    self.active_map_counts[idx] += 1;
+                }
+            }
+            call_idx != self.fail_on_call
+        }
+
+        fn flush_cache(&mut self, _cpu: u32) {
+            self.flush_count += 1;
+        }
+
+        fn enable_cache(&mut self, cpu: u32) {
+            self.enabled_cpu = Some(cpu);
+        }
+
+        fn flush_uart0(&mut self) {
+            self.uart_flushed = true;
+        }
+
+        fn delay_us(&mut self, _us: u32) {}
+    }
+
+    fn build_two_mmu_segment_image() -> (MockFlash<2>, VerifiedImage) {
+        let mut flash = MockFlash::<2>::new();
+        let ram_payload = [0x55u8; 64];
+        flash
+            .write_raw(0x100, &ram_payload)
+            .expect("write_raw failed");
+
+        let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+        segments[0] = Some(VerifiedSegment::new_for_test(
+            0x100,
+            0x4008_0000,
+            64,
+            SegmentKind::RamLoad,
+        ));
+        segments[1] = Some(VerifiedSegment::new_for_test(
+            0x20000,
+            0x3F40_0000,
+            0x1_0000,
+            SegmentKind::DromMap,
+        ));
+        segments[2] = Some(VerifiedSegment::new_for_test(
+            0x30000,
+            0x400D_0000,
+            0x1_0000,
+            SegmentKind::IromMap,
+        ));
+
+        let image = VerifiedImage::new_for_test(0x4008_0000, 3, segments, 0x40000)
+            .with_loadable_digest_for_test(loadable_digest_of(&[(0x4008_0000, &ram_payload)]));
+        (flash, image)
+    }
+
+    #[test]
+    fn test_mmu_map_failure_resets_partial_and_asymmetric_mappings() {
+        // Test every failure point across two mapped segments (PRO0, APP0, PRO1, APP1):
+        // call 0: seg0 PRO fails; call 1: seg0 APP fails (asymmetric PRO mapped);
+        // call 2: seg1 PRO fails (partial seg0 mapped on both);
+        // call 3: seg1 APP fails (partial seg0 on both + asymmetric seg1 on PRO).
+        for fail_on_call in 0..4 {
+            let (mut flash, image) = build_two_mmu_segment_image();
+            let mut cache = FailingMmuCache::failing_at(fail_on_call);
+            let mut ram = TestRamSink::new();
+            let mut dport = TestCacheMask::new();
+
+            let err = load_ram_and_map_mmu(&mut flash, &mut cache, &mut ram, &mut dport, &image)
+                .expect_err("MMU map failure must return MmuMapFailed");
+
+            assert_eq!(err, BootJumpError::MmuMapFailed);
+            assert_eq!(cache.map_calls, fail_on_call + 1);
+            // Both PRO and APP MMU tables must be reset to empty after rollback.
+            assert_eq!(cache.active_map_counts, [0, 0]);
+            assert_eq!(cache.active_maps[0], [None; 8]);
+            assert_eq!(cache.active_maps[1], [None; 8]);
+            // Initial reset (0, 1) plus rollback reset (0, 1).
+            assert_eq!(cache.mmu_init_count, 4);
+            assert_eq!(&cache.mmu_inits[..4], &[0, 1, 0, 1]);
+            // APP MMU IA clear bracketed on both initial and rollback resets.
+            assert_eq!(dport.ia_clr_count, 4);
+            assert_eq!(&dport.ia_clr_events[..4], &[true, false, true, false]);
+            // Cache remains masked and disabled; UART flush is skipped.
+            assert!(!dport.unmasked);
+            assert_eq!(cache.flush_count, 0);
+            assert_eq!(cache.enabled_cpu, None);
+            assert!(!cache.uart_flushed);
+        }
     }
 }

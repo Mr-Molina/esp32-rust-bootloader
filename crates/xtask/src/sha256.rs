@@ -113,12 +113,18 @@ const fn s1(x: u32) -> u32 {
 }
 
 /// Computes SHA-256 blocks incrementally.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct Sha256 {
     state: [u32; 8],
     buffer: [u8; 64],
     buf_len: usize,
     total_len_bytes: u64,
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
 }
 
 impl Default for Sha256 {
@@ -224,6 +230,26 @@ impl Sha256 {
         self.state[5] = self.state[5].wrapping_add(f);
         self.state[6] = self.state[6].wrapping_add(g);
         self.state[7] = self.state[7].wrapping_add(h);
+    }
+
+    fn zeroize(&mut self) {
+        for word in &mut self.state {
+            // SAFETY: `word` is an exclusive, aligned, non-null reference to an
+            // initialized `u32` owned by `self`.
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+        for byte in &mut self.buffer {
+            // SAFETY: `byte` is an exclusive, aligned, non-null reference to an
+            // initialized `u8` owned by `self`.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        // SAFETY: `&mut self.buf_len` is an exclusive, aligned, non-null
+        // reference to an initialized `usize` owned by `self`.
+        unsafe { core::ptr::write_volatile(&mut self.buf_len, 0) };
+        // SAFETY: `&mut self.total_len_bytes` is an exclusive, aligned,
+        // non-null reference to an initialized `u64` owned by `self`.
+        unsafe { core::ptr::write_volatile(&mut self.total_len_bytes, 0) };
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
     /// Finalizes the hash and returns the 32-byte digest.
@@ -412,5 +438,26 @@ mod tests {
             hex(hasher.finalize()),
             "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0"
         );
+    }
+
+    #[test]
+    fn test_sha256_needs_drop_and_zeroizes_internal_state() {
+        // Implementing Drop guarantees Sha256 is not Copy, preserving finalize(mut self)
+        // move semantics and ensuring Drop runs on scope exit.
+        assert!(core::mem::needs_drop::<Sha256>());
+
+        let mut hasher = Sha256::new();
+        hasher.update(b"sensitive-intermediate-input");
+        let cloned = hasher.clone();
+        assert_eq!(
+            hex(cloned.finalize()),
+            Sha256::digest_hex(b"sensitive-intermediate-input")
+        );
+
+        hasher.zeroize();
+        assert_eq!(hasher.state, [0u32; 8]);
+        assert_eq!(hasher.buffer, [0u8; 64]);
+        assert_eq!(hasher.buf_len, 0);
+        assert_eq!(hasher.total_len_bytes, 0);
     }
 }

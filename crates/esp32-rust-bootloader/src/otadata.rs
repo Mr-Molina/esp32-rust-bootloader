@@ -3,7 +3,9 @@
 //! Evaluates dual-sector OTA selection records, computes IEEE 802.3 CRC32
 //! checksums matching ESP-IDF `bootloader_common_ota_select_crc`, and applies
 //! the ESP-IDF `CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` transitions
-//! (`New -> PendingVerify`, `PendingVerify -> Aborted`).
+//! (`PendingVerify -> Aborted` during selection, and deferred
+//! `New -> PendingVerify` via [`commit_pending_verify`] after candidate
+//! verification).
 //!
 //! The active record is the valid, bootable copy with the numerically
 //! largest `ota_seq` (ESP-IDF `max(ota_seq)`, sector 0 on a tie). Otadata
@@ -235,12 +237,44 @@ enum ActiveCopy {
     Copy1,
 }
 
-/// Result of OTADATA evaluation: ordered boot candidates plus diagnostics.
+/// Deferred `New -> PendingVerify` OTADATA sector commit.
+///
+/// Returned by [`select_otadata`] when the selected boot candidate is in
+/// [`OtaImgState::New`]. Persist it with [`commit_pending_verify`] only after
+/// the matching candidate image passes verification and load/MMU preparation,
+/// so a transient verify/load failure never marks an unbooted image
+/// [`OtaImgState::PendingVerify`] on flash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingVerifyCommit {
+    /// OTA slot index (`0..15`) armed by this transition.
+    pub slot_index: usize,
+    /// Flash byte offset of the OTADATA sector to erase and rewrite.
+    pub sector_offset: u32,
+    /// Updated OTADATA entry with `ota_state` set to
+    /// [`OtaImgState::PendingVerify`].
+    pub entry: OtaSelectEntry,
+}
+
+impl PendingVerifyCommit {
+    /// Returns `true` if `cand` is the OTA slot armed by this deferred commit.
+    #[inline]
+    #[must_use]
+    pub const fn matches_candidate(&self, cand: &BootCandidate) -> bool {
+        cand.is_ota && cand.slot_index == self.slot_index
+    }
+}
+
+/// Result of OTADATA evaluation: ordered boot candidates, optional deferred
+/// `New -> PendingVerify` commit, and write diagnostics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OtaSelection {
     /// Ordered boot candidates (first entry is the preferred image).
     pub candidates: [Option<BootCandidate>; MAX_BOOT_CANDIDATES],
-    /// First otadata erase/write failure seen during state transitions.
+    /// Deferred `New -> PendingVerify` transition to persist only after the
+    /// matching OTA candidate passes verification and load/MMU preparation.
+    pub pending_verify: Option<PendingVerifyCommit>,
+    /// First otadata erase/write failure seen during rollback state transitions
+    /// (`PendingVerify -> Aborted`).
     ///
     /// Non-fatal, matching ESP-IDF which ignores `write_otadata` results in
     /// the bootloader: the candidates still reflect the in-RAM transition
@@ -534,8 +568,9 @@ fn read_entry<F: FlashIo>(flash: &mut F, offset: u32) -> Result<OtaSelectEntry, 
     Ok(OtaSelectEntry::from_bytes(raw))
 }
 
-/// Evaluates dual-sector OTADATA, performs rollback state updates,
-/// and returns boot candidates plus non-fatal write diagnostics.
+/// Evaluates dual-sector OTADATA, performs rollback state updates for prior
+/// unconfirmed boots, and returns boot candidates, any deferred
+/// `New -> PendingVerify` commit, and non-fatal write diagnostics.
 ///
 /// Sector 0 resides at `otadata.offset`, and Sector 1 resides at
 /// `otadata.offset + 0x1000`. Rejects `otadata` offsets below `0x9000`,
@@ -545,17 +580,22 @@ fn read_entry<F: FlashIo>(flash: &mut F, offset: u32) -> Result<OtaSelectEntry, 
 /// (sector 0 on a tie), as in ESP-IDF. Transitions
 /// (`CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE` semantics):
 ///
-/// * `New` -> `PendingVerify`, then boot that slot.
-/// * `PendingVerify` -> `Aborted`, exclude that slot, then re-evaluate the
-///   alternate copy; an alternate `New` is armed as `PendingVerify` before it
-///   boots, an alternate `PendingVerify` is aborted too.
+/// * `New`: returns a deferred [`PendingVerifyCommit`] in
+///   [`OtaSelection::pending_verify`] without modifying flash. The caller must
+///   verify and prepare the candidate image before calling
+///   [`commit_pending_verify`].
+/// * `PendingVerify` -> `Aborted` (persisted immediately), exclude that slot,
+///   then re-evaluate the alternate copy; an alternate `New` yields a deferred
+///   [`PendingVerifyCommit`] (only when the abort persisted and the alternate
+///   slot is not excluded), and an alternate `PendingVerify` is aborted too.
 ///
 /// Erase/write failures never abort the boot (ESP-IDF ignores them): the
 /// first one is reported in [`OtaSelection::write_error`]. The in-RAM
 /// exclusion of an image that should have been aborted always applies, so a
 /// `PendingVerify` image is never booted a second time. When the abort of
 /// the active record fails to persist, the alternate sector is left
-/// untouched so at least one intact record survives a power loss.
+/// untouched (and no deferred commit is emitted for it) so at least one intact
+/// record survives a power loss.
 ///
 /// Only otadata read failures and layouts with no bootable candidate are
 /// returned as errors.
@@ -564,9 +604,11 @@ pub fn select_otadata<F: FlashIo>(
     layout: &PartitionLayout,
 ) -> Result<OtaSelection, OtaSelectError> {
     let mut write_error = None;
+    let mut pending_verify = None;
     let Some(otadata) = layout.otadata else {
         return Ok(OtaSelection {
             candidates: build_fallback_candidates(layout, 0)?,
+            pending_verify,
             write_error,
         });
     };
@@ -583,6 +625,7 @@ pub fn select_otadata<F: FlashIo>(
         None => {
             return Ok(OtaSelection {
                 candidates: build_fallback_candidates(layout, excluded_mask)?,
+                pending_verify,
                 write_error,
             })
         }
@@ -606,14 +649,23 @@ pub fn select_otadata<F: FlashIo>(
             if alt_entry.is_bootable() {
                 match alt_entry.state() {
                     OtaImgState::New => {
-                        // Arm rollback for the alternate image before it boots.
-                        let mut alt_pv = alt_entry;
-                        alt_pv.ota_state = OtaImgState::PendingVerify as u32;
-                        if abort_persisted {
-                            note_write(
-                                write_otadata_sector(flash, alt_offset, &alt_pv),
-                                &mut write_error,
-                            );
+                        // Defer New -> PendingVerify for the alternate image
+                        // until it verifies and loads cleanly. Leave the
+                        // alternate sector untouched if the abort failed to
+                        // persist or if its slot is already excluded.
+                        if abort_persisted && layout.ota_count > 0 {
+                            let alt_slot = slot_for_seq(alt_entry.ota_seq, layout.ota_count)?;
+                            if (excluded_mask & (1u16 << alt_slot)) == 0
+                                && layout.ota_slots[alt_slot].is_some()
+                            {
+                                let mut alt_pv = alt_entry;
+                                alt_pv.ota_state = OtaImgState::PendingVerify as u32;
+                                pending_verify = Some(PendingVerifyCommit {
+                                    slot_index: alt_slot,
+                                    sector_offset: alt_offset,
+                                    entry: alt_pv,
+                                });
+                            }
                         }
                         build_ota_candidates(layout, alt_entry.ota_seq, excluded_mask)
                             .map_err(|e| write_error.unwrap_or(e))?
@@ -643,14 +695,23 @@ pub fn select_otadata<F: FlashIo>(
             }
         }
         OtaImgState::New => {
-            // First boot of new OTA image -> PendingVerify. Boot it even if
-            // the write fails (ESP-IDF behaviour).
-            let mut new_pv = active_entry;
-            new_pv.ota_state = OtaImgState::PendingVerify as u32;
-            note_write(
-                write_otadata_sector(flash, active_offset, &new_pv),
-                &mut write_error,
-            );
+            // Defer first-boot New -> PendingVerify until the candidate image
+            // verifies and loads cleanly so a transient read/load failure never
+            // permanently aborts an unbooted image on the next reset.
+            if layout.ota_count > 0 {
+                let active_slot = slot_for_seq(active_entry.ota_seq, layout.ota_count)?;
+                if (excluded_mask & (1u16 << active_slot)) == 0
+                    && layout.ota_slots[active_slot].is_some()
+                {
+                    let mut new_pv = active_entry;
+                    new_pv.ota_state = OtaImgState::PendingVerify as u32;
+                    pending_verify = Some(PendingVerifyCommit {
+                        slot_index: active_slot,
+                        sector_offset: active_offset,
+                        entry: new_pv,
+                    });
+                }
+            }
             build_ota_candidates(layout, active_entry.ota_seq, excluded_mask)
                 .map_err(|e| write_error.unwrap_or(e))?
         }
@@ -660,20 +721,59 @@ pub fn select_otadata<F: FlashIo>(
 
     Ok(OtaSelection {
         candidates,
+        pending_verify,
         write_error,
     })
 }
 
-/// Evaluates OTADATA like [`select_otadata`] and returns only the ordered
+/// Persists a deferred `New -> PendingVerify` transition produced by
+/// [`select_otadata`] to flash.
+///
+/// Must be called only after the matching candidate image passes verification
+/// and load/MMU preparation, immediately before handing off execution.
+///
+/// # Errors
+///
+/// Returns [`OtaSelectError::InvalidOtaData`] if `commit` does not hold a
+/// valid [`OtaImgState::PendingVerify`] entry, has an invalid slot index, or
+/// targets an unaligned/out-of-bounds sector, or [`OtaSelectError::Flash`] if
+/// erasing or writing flash fails.
+pub fn commit_pending_verify<F: FlashIo>(
+    flash: &mut F,
+    commit: &PendingVerifyCommit,
+) -> Result<(), OtaSelectError> {
+    if commit.slot_index >= 16
+        || !commit.entry.is_valid()
+        || commit.entry.state() != OtaImgState::PendingVerify
+    {
+        return Err(OtaSelectError::InvalidOtaData);
+    }
+    write_otadata_sector(flash, commit.sector_offset, &commit.entry)
+}
+
+/// Evaluates OTADATA like [`select_otadata`], immediately commits any
+/// deferred `New -> PendingVerify` transition, and returns only the ordered
 /// boot candidates.
 ///
+/// Prefer [`select_otadata`] followed by [`commit_pending_verify`] after
+/// candidate image verification so a failed verification never persists
+/// `PendingVerify` for an unbooted image.
+///
 /// Otadata erase/write failures are non-fatal and are not reported here;
-/// use [`select_otadata`] to observe them.
+/// use [`select_otadata`] and [`commit_pending_verify`] to observe them.
 pub fn select_and_update_otadata<F: FlashIo>(
     flash: &mut F,
     layout: &PartitionLayout,
 ) -> Result<[Option<BootCandidate>; MAX_BOOT_CANDIDATES], OtaSelectError> {
-    select_otadata(flash, layout).map(|sel| sel.candidates)
+    let sel = select_otadata(flash, layout)?;
+    if let Some(commit) = sel.pending_verify {
+        if let Err(_err) = commit_pending_verify(flash, &commit) {
+            // Legacy API does not surface non-fatal otadata write errors;
+            // callers that need diagnostics use `select_otadata` and
+            // `commit_pending_verify` directly.
+        }
+    }
+    Ok(sel.candidates)
 }
 
 #[cfg(test)]
@@ -1193,9 +1293,19 @@ mod tests {
             slots_of(&sel.candidates),
             [Some((1, true)), Some((0, true)), Some((0, false)), None]
         );
+        // Selection defers New -> PendingVerify without touching flash.
+        assert_eq!(sel.write_error, None);
+        assert_eq!(flash.erase_count, 0);
         assert_eq!(
-            sel.write_error,
-            Some(OtaSelectError::Flash(FlashError::EraseFailed))
+            flash.entry_at(TEST_OTADATA_OFFSET).state(),
+            OtaImgState::New
+        );
+        let commit = sel.pending_verify.expect("deferred PendingVerify commit");
+        assert_eq!(commit.slot_index, 1);
+        assert_eq!(commit.sector_offset, TEST_OTADATA_OFFSET);
+        assert_eq!(
+            commit_pending_verify(&mut flash, &commit),
+            Err(OtaSelectError::Flash(FlashError::EraseFailed))
         );
         // Legacy API also proceeds instead of aborting the boot.
         let mut flash2 = FaultFlash::<12>::new();
@@ -1218,9 +1328,12 @@ mod tests {
         flash.fail_write_sector = Some(TEST_SEC0_INDEX);
         let sel = select_otadata(&mut flash, &test_layout(None)).expect("boot proceeds");
         assert_eq!(sel.candidates[0].map(|c| c.slot_index), Some(0));
+        assert_eq!(sel.write_error, None);
+        assert_eq!(flash.erase_count, 0);
+        let commit = sel.pending_verify.expect("deferred PendingVerify commit");
         assert_eq!(
-            sel.write_error,
-            Some(OtaSelectError::Flash(FlashError::WriteFailed))
+            commit_pending_verify(&mut flash, &commit),
+            Err(OtaSelectError::Flash(FlashError::WriteFailed))
         );
         assert!(!flash.erased_sector(TEST_SEC1_INDEX));
     }
@@ -1274,7 +1387,8 @@ mod tests {
             Some(OtaSelectError::Flash(FlashError::EraseFailed))
         );
         // The alternate copy is the only intact record: it must not be erased
-        // while the aborted record failed to persist.
+        // or scheduled for deferred commit while the abort failed to persist.
+        assert_eq!(sel.pending_verify, None);
         assert!(!flash.erased_sector(TEST_SEC1_INDEX));
         assert_eq!(flash.entry_at(TEST_SEC1_OFFSET).state(), OtaImgState::New);
     }
@@ -1292,13 +1406,19 @@ mod tests {
             slots_of(&sel.candidates),
             [Some((0, true)), None, None, None]
         );
-        assert_eq!(
-            sel.write_error,
-            Some(OtaSelectError::Flash(FlashError::EraseFailed))
-        );
+        assert_eq!(sel.write_error, None);
         assert_eq!(
             flash.entry_at(TEST_OTADATA_OFFSET).state(),
             OtaImgState::Aborted
+        );
+        // Alt sector is untouched until commit_pending_verify runs.
+        assert!(!flash.erased_sector(TEST_SEC1_INDEX));
+        let commit = sel.pending_verify.expect("deferred alt commit");
+        assert_eq!(commit.slot_index, 0);
+        assert_eq!(commit.sector_offset, TEST_SEC1_OFFSET);
+        assert_eq!(
+            commit_pending_verify(&mut flash, &commit),
+            Err(OtaSelectError::Flash(FlashError::EraseFailed))
         );
     }
 
@@ -1315,10 +1435,78 @@ mod tests {
             slots_of(&sel.candidates),
             [Some((0, true)), None, None, None]
         );
+        // Active sector was aborted; alt sector remains New until committed.
+        assert_eq!(
+            flash.entry_at(TEST_OTADATA_OFFSET).state(),
+            OtaImgState::Aborted
+        );
+        assert_eq!(flash.entry_at(TEST_SEC1_OFFSET).state(), OtaImgState::New);
+        let commit = sel.pending_verify.expect("deferred alt commit");
+        assert_eq!(commit.slot_index, 0);
+        assert_eq!(commit.sector_offset, TEST_SEC1_OFFSET);
+        commit_pending_verify(&mut flash, &commit).expect("commit alt PendingVerify");
         assert_eq!(
             flash.entry_at(TEST_SEC1_OFFSET).state(),
             OtaImgState::PendingVerify
         );
+    }
+
+    #[test]
+    fn commit_pending_verify_rejects_invalid_descriptors_without_erasing() {
+        let mut flash = CountingFlash::<12>::new();
+        let valid_pv = OtaSelectEntry::new(1, OtaImgState::PendingVerify);
+        let wrong_state = OtaSelectEntry::new(1, OtaImgState::New);
+        let mut bad_crc = valid_pv;
+        bad_crc.crc ^= 1;
+
+        for bad in [
+            PendingVerifyCommit {
+                slot_index: 16,
+                sector_offset: TEST_OTADATA_OFFSET,
+                entry: valid_pv,
+            },
+            PendingVerifyCommit {
+                slot_index: 0,
+                sector_offset: TEST_OTADATA_OFFSET,
+                entry: wrong_state,
+            },
+            PendingVerifyCommit {
+                slot_index: 0,
+                sector_offset: TEST_OTADATA_OFFSET,
+                entry: bad_crc,
+            },
+            PendingVerifyCommit {
+                slot_index: 0,
+                sector_offset: 0x8000,
+                entry: valid_pv,
+            },
+            PendingVerifyCommit {
+                slot_index: 0,
+                sector_offset: TEST_OTADATA_OFFSET + 0x100,
+                entry: valid_pv,
+            },
+        ] {
+            assert_eq!(
+                commit_pending_verify(&mut flash, &bad),
+                Err(OtaSelectError::InvalidOtaData)
+            );
+        }
+        assert_eq!(flash.erases, 0);
+    }
+
+    #[test]
+    fn pending_verify_abort_with_same_slot_new_alt_skips_deferred_commit() {
+        let mut flash = FaultFlash::<12>::new();
+        // Both seq=3 and seq=1 map to slot 0 ((seq-1)%2 == 0).
+        flash.seed(
+            &OtaSelectEntry::new(3, OtaImgState::PendingVerify),
+            &OtaSelectEntry::new(1, OtaImgState::New),
+        );
+        let sel = select_otadata(&mut flash, &test_layout(None)).expect("fallback to slot 1");
+        assert_eq!(sel.pending_verify, None);
+        assert_eq!(sel.candidates[0].map(|c| c.slot_index), Some(1));
+        assert_eq!(sel.candidates[1], None);
+        assert!(!flash.erased_sector(TEST_SEC1_INDEX));
     }
 
     #[test]

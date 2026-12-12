@@ -60,9 +60,12 @@ pub const ROM_PRO_CPU_DATA_START: u32 = 0x3FFE_0000;
 pub const ROM_PRO_CPU_DATA_END: u32 = 0x3FFE_0440;
 
 /// Start of the APP CPU Mask ROM `.data` region inside the application
-/// DRAM0 window (inclusive). Excluded for the same reason as
-/// [`ROM_PRO_CPU_DATA_START`].
-pub const ROM_APP_CPU_DATA_START: u32 = 0x3FFE_4000;
+/// DRAM0 window (inclusive).
+///
+/// Mirrors ESP-IDF's `rom_app_data` reservation (`0x3FFE_3F20..0x3FFE_4350` in
+/// `components/heap/port/esp32/memory_layout.c`). Excluded for the same reason
+/// as [`ROM_PRO_CPU_DATA_START`].
+pub const ROM_APP_CPU_DATA_START: u32 = 0x3FFE_3F20;
 
 /// End of the APP CPU Mask ROM `.data` region (exclusive).
 pub const ROM_APP_CPU_DATA_END: u32 = 0x3FFE_4350;
@@ -1620,7 +1623,7 @@ mod tests {
         );
         assert_eq!(
             (ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END),
-            (0x3FFE_4000, 0x3FFE_4350)
+            (0x3FFE_3F20, 0x3FFE_4350)
         );
         for (start, end) in [
             (ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END),
@@ -1662,6 +1665,27 @@ mod tests {
             ROM_PRO_CPU_DATA_END,
             ROM_APP_CPU_DATA_START - ROM_PRO_CPU_DATA_END
         ));
+        // Lower 224-byte APP CPU Mask ROM window (0x3FFE_3F20..0x3FFE_4000)
+        // must be rejected both directly and through end-to-end verification.
+        assert!(!is_valid_app_ram_span(0x3FFE_3F20, 0xE0));
+        assert!(!is_valid_app_ram_span(0x3FFE_3FFC, 4));
+        assert_eq!(
+            classify_and_check_overlap(0x3FFE_3F20, 0xE0),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+        let dram_payload = [0x33u8; 64];
+        let iram_payload = [0x22u8; 64];
+        let (img, len) = build_test_image(
+            0x4008_0000,
+            true,
+            &[(0x3FFE_3F20, &dram_payload), (0x4008_0000, &iram_payload)],
+        );
+        let mut flash = MockFlash::<2>::new();
+        flash.write_raw(0, &img[..len]).expect("write");
+        assert_eq!(
+            verify_app_image(&mut flash, 0, 8192),
+            Err(ImageVerifyError::OutOfBounds)
+        );
     }
 
     #[test]

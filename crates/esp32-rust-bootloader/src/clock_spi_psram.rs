@@ -219,6 +219,17 @@ pub const SPI0_R_DIO_ADDR_BITSLEN: u32 = 27;
 /// (`esp32/rom/spi_flash.h`).
 pub const SPI0_R_DIO_DUMMY_CYCLELEN: u32 = 1;
 
+/// DIO read mode address bit length for SPI1 (`esp32/rom/spi_flash.h`).
+pub const SPI1_R_DIO_ADDR_BITSLEN: u32 = 27;
+
+/// DIO read mode hardware dummy cycle length for SPI1
+/// (`esp32/rom/spi_flash.h`).
+pub const SPI1_R_DIO_DUMMY_CYCLELEN: u32 = 1;
+
+/// Dual I/O (`DIO`) read mode discriminant in `esp_rom_spiflash_read_mode_t`
+/// (`esp32/rom/spi_flash.h`).
+pub const ESP_ROM_SPIFLASH_DIO_MODE: u32 = 2;
+
 /// Additional dummy length for 20 MHz SPI flash read (`esp32/rom/spi_flash.h`).
 pub const ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_20M: u8 = 0;
 
@@ -395,22 +406,24 @@ pub fn configure_ticks_apb<M: ClockMmio>(
     mmio.write_u32(UART0_CLKDIV_REG, clkdiv);
 }
 
-/// Configures `SPI0` and `SPI1` MMIO timing and Dual I/O cache parameters for
-/// 40 MHz DIO flash operation without resetting flash pin attachments.
+/// Configures both `SPI0` (cache) and `SPI1` (Mask ROM flash operations) MMIO
+/// read mode, address/dummy lengths, and CS timing for 40 MHz DIO flash
+/// operation without resetting flash pin attachments.
 pub fn configure_spi_flash_40m_dio_mmio<M: ClockMmio>(mmio: &mut M) {
     let ctrl_clear_mask = SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL;
     let ctrl_set_mask = SPI_FASTRD_MODE | SPI_FREAD_DIO;
+    let user1_mask = SPI_USR_ADDR_BITLEN_MASK | SPI_USR_DUMMY_CYCLELEN_MASK;
 
     let spi0_ctrl = mmio.read_u32(SPI0_CTRL_REG);
     let spi0_ctrl_next = (spi0_ctrl & !ctrl_clear_mask) | ctrl_set_mask;
     mmio.write_u32(SPI0_CTRL_REG, spi0_ctrl_next);
 
-    let dio_dummy = SPI0_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
-    let user1 = mmio.read_u32(SPI0_USER1_REG);
-    let user1_mask = SPI_USR_ADDR_BITLEN_MASK | SPI_USR_DUMMY_CYCLELEN_MASK;
-    let user1_next =
-        (user1 & !user1_mask) | (SPI0_R_DIO_ADDR_BITSLEN << SPI_USR_ADDR_BITLEN_SHIFT) | dio_dummy;
-    mmio.write_u32(SPI0_USER1_REG, user1_next);
+    let spi0_dio_dummy = SPI0_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
+    let spi0_user1 = mmio.read_u32(SPI0_USER1_REG);
+    let spi0_user1_next = (spi0_user1 & !user1_mask)
+        | (SPI0_R_DIO_ADDR_BITSLEN << SPI_USR_ADDR_BITLEN_SHIFT)
+        | spi0_dio_dummy;
+    mmio.write_u32(SPI0_USER1_REG, spi0_user1_next);
 
     let spi0_user = mmio.read_u32(SPI0_USER_REG);
     let spi0_user_next =
@@ -421,8 +434,20 @@ pub fn configure_spi_flash_40m_dio_mmio<M: ClockMmio>(mmio: &mut M) {
     let spi0_ctrl2_next = (spi0_ctrl2 & !SPI_SETUP_HOLD_TIME_MASK) | SPI_HOLD_TIME_1_CYCLE;
     mmio.write_u32(SPI0_CTRL2_REG, spi0_ctrl2_next);
 
+    let spi1_ctrl = mmio.read_u32(SPI1_CTRL_REG);
+    let spi1_ctrl_next = (spi1_ctrl & !ctrl_clear_mask) | ctrl_set_mask;
+    mmio.write_u32(SPI1_CTRL_REG, spi1_ctrl_next);
+
+    let spi1_dio_dummy = SPI1_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
+    let spi1_user1 = mmio.read_u32(SPI1_USER1_REG);
+    let spi1_user1_next = (spi1_user1 & !user1_mask)
+        | (SPI1_R_DIO_ADDR_BITSLEN << SPI_USR_ADDR_BITLEN_SHIFT)
+        | spi1_dio_dummy;
+    mmio.write_u32(SPI1_USER1_REG, spi1_user1_next);
+
     let spi1_user = mmio.read_u32(SPI1_USER_REG);
-    let spi1_user_next = (spi1_user & !SPI_CK_OUT_EDGE) | SPI_CS_SETUP | SPI_CS_HOLD;
+    let spi1_user_next =
+        (spi1_user & !SPI_CK_OUT_EDGE) | SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD;
     mmio.write_u32(SPI1_USER_REG, spi1_user_next);
 
     let spi1_ctrl2 = mmio.read_u32(SPI1_CTRL2_REG);
@@ -597,6 +622,7 @@ extern "C" {
     fn ets_delay_us(us: u32);
     fn ets_update_cpu_frequency_rom(ticks_per_us: u32);
     fn ets_efuse_get_spiconfig() -> u32;
+    fn esp_rom_spiflash_config_readmode(mode: u32) -> i32;
     fn esp_rom_spiflash_config_clk(freqdiv: u8, spi: u8) -> i32;
     fn gpio_matrix_in(gpio: u32, signal_idx: u32, inv: bool);
     fn gpio_matrix_out(gpio: u32, signal_idx: u32, out_inv: bool, oen_inv: bool);
@@ -693,6 +719,11 @@ pub fn attach_flash_4mb_dio() -> Result<(), ()> {
         let dummy_ptr = core::ptr::addr_of_mut!(g_rom_spiflash_dummy_len_plus).cast::<u8>();
         core::ptr::write_volatile(dummy_ptr, ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
         core::ptr::write_volatile(dummy_ptr.add(1), ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M);
+
+        if esp_rom_spiflash_config_readmode(ESP_ROM_SPIFLASH_DIO_MODE) != 0 {
+            Cache_Flush_rom(0);
+            return Err(());
+        }
 
         configure_spi_flash_40m_dio_mmio(&mut mmio);
 
@@ -871,17 +902,20 @@ mod tests {
             SPI0_CTRL_REG,
             (1 << 26) | SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL,
         );
-        let spi1_ctrl_initial = (1 << 25) | SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL;
-        mock.seed(SPI1_CTRL_REG, spi1_ctrl_initial);
+        mock.seed(
+            SPI1_CTRL_REG,
+            (1 << 25) | SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL,
+        );
         mock.seed(SPI0_USER1_REG, (0x123 << 8) | (11 << 26) | 0x87);
         mock.seed(SPI0_USER_REG, (1 << 12) | SPI_CK_OUT_EDGE);
         mock.seed(SPI0_CTRL2_REG, 0xABCD_00FF);
+        mock.seed(SPI1_USER1_REG, (0x456 << 8) | (15 << 26) | 0x42);
         mock.seed(SPI1_USER_REG, (1 << 31) | SPI_CK_OUT_EDGE);
         mock.seed(SPI1_CTRL2_REG, 0x5555_00FF);
 
         configure_spi_flash_40m_dio_mmio(&mut mock);
 
-        assert_eq!(mock.log_len, 6);
+        assert_eq!(mock.log_len, 8);
         let spi0_ctrl = mock.read_u32(SPI0_CTRL_REG);
         assert_eq!(spi0_ctrl, (1 << 26) | SPI_FASTRD_MODE | SPI_FREAD_DIO);
         assert_eq!(
@@ -892,12 +926,6 @@ mod tests {
             spi0_ctrl & (SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL),
             0
         );
-
-        // Assert SPI1_CTRL_REG is untouched and was never written.
-        assert_eq!(mock.read_u32(SPI1_CTRL_REG), spi1_ctrl_initial);
-        assert!(!mock.log[..mock.log_len]
-            .iter()
-            .any(|&(addr, _)| addr == SPI1_CTRL_REG));
 
         let spi0_user1 = mock.read_u32(SPI0_USER1_REG);
         assert_eq!(
@@ -925,10 +953,83 @@ mod tests {
             (1 << 12) | SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD
         );
         assert_eq!(mock.read_u32(SPI0_CTRL2_REG), 0xABCD_0010);
+
+        // Assert SPI1_CTRL_REG, SPI1_USER1_REG, SPI1_USER_REG, and
+        // SPI1_CTRL2_REG are configured consistently for 40 MHz DIO mode.
+        let spi1_ctrl = mock.read_u32(SPI1_CTRL_REG);
+        assert_eq!(spi1_ctrl, (1 << 25) | SPI_FASTRD_MODE | SPI_FREAD_DIO);
+        assert_eq!(
+            spi1_ctrl & (SPI_FASTRD_MODE | SPI_FREAD_DIO),
+            SPI_FASTRD_MODE | SPI_FREAD_DIO
+        );
+        assert_eq!(
+            spi1_ctrl & (SPI_FREAD_QIO | SPI_FREAD_QUAD | SPI_FREAD_DUAL),
+            0
+        );
+
+        let spi1_user1 = mock.read_u32(SPI1_USER1_REG);
+        assert_eq!(
+            spi1_user1 & SPI_USR_DUMMY_CYCLELEN_MASK,
+            SPI1_R_DIO_DUMMY_CYCLELEN + u32::from(ESP_ROM_SPIFLASH_DUMMY_LEN_PLUS_40M)
+        );
+        assert_eq!(
+            spi1_user1 >> SPI_USR_ADDR_BITLEN_SHIFT,
+            SPI1_R_DIO_ADDR_BITSLEN
+        );
+        assert_eq!(
+            spi1_user1,
+            (0x456 << 8) | (SPI1_R_DIO_ADDR_BITSLEN << SPI_USR_ADDR_BITLEN_SHIFT) | 2
+        );
+
         let spi1_user = mock.read_u32(SPI1_USER_REG);
         assert_eq!(spi1_user & SPI_CK_OUT_EDGE, 0);
-        assert_eq!(spi1_user, (1 << 31) | SPI_CS_SETUP | SPI_CS_HOLD);
+        assert!((spi1_user & SPI_USR_DUMMY) != 0);
+        assert!((spi1_user & SPI_CS_SETUP) != 0);
+        assert!((spi1_user & SPI_CS_HOLD) != 0);
+        assert_eq!(
+            spi1_user,
+            (1 << 31) | SPI_USR_DUMMY | SPI_CS_SETUP | SPI_CS_HOLD
+        );
         assert_eq!(mock.read_u32(SPI1_CTRL2_REG), 0x5555_0010);
+    }
+
+    #[test]
+    fn test_configure_spi_flash_40m_dio_converges_spi1_from_all_initial_read_modes() {
+        assert_eq!(ESP_ROM_SPIFLASH_DIO_MODE, 2);
+
+        let initial_modes = [
+            0,                                // Slow Read
+            SPI_FASTRD_MODE,                  // Fast Read
+            SPI_FASTRD_MODE | SPI_FREAD_DUAL, // DOUT
+            SPI_FASTRD_MODE | SPI_FREAD_QUAD, // QOUT
+            SPI_FASTRD_MODE | SPI_FREAD_QIO,  // QIO
+            SPI_FASTRD_MODE | SPI_FREAD_DIO,  // DIO
+        ];
+
+        for initial_mode in initial_modes {
+            let mut mock = MockClockMmio::new();
+            mock.seed(SPI0_CTRL_REG, initial_mode);
+            mock.seed(SPI1_CTRL_REG, initial_mode);
+            mock.seed(SPI0_USER1_REG, 0);
+            mock.seed(SPI1_USER1_REG, 0);
+            mock.seed(SPI0_USER_REG, SPI_CK_OUT_EDGE);
+            mock.seed(SPI1_USER_REG, SPI_CK_OUT_EDGE);
+
+            configure_spi_flash_40m_dio_mmio(&mut mock);
+
+            assert_eq!(
+                mock.read_u32(SPI1_CTRL_REG),
+                mock.read_u32(SPI0_CTRL_REG),
+                "SPI1_CTRL_REG must match SPI0_CTRL_REG from initial mode {initial_mode:#x}"
+            );
+            assert_eq!(
+                mock.read_u32(SPI1_CTRL_REG),
+                SPI_FASTRD_MODE | SPI_FREAD_DIO
+            );
+            assert_eq!(mock.read_u32(SPI1_USER1_REG), mock.read_u32(SPI0_USER1_REG));
+            assert_eq!(mock.read_u32(SPI1_USER_REG), mock.read_u32(SPI0_USER_REG));
+            assert_eq!(mock.read_u32(SPI1_CTRL2_REG), mock.read_u32(SPI0_CTRL2_REG));
+        }
     }
 
     #[test]

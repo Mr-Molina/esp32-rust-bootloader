@@ -271,7 +271,7 @@ impl Md5Hasher {
                 i += 1;
             }
             self.buf_len += take;
-            self.byte_count = self.byte_count.saturating_add(take as u64);
+            self.byte_count = self.byte_count.wrapping_add(take as u64);
             data = &data[take..];
 
             if self.buf_len == 64 {
@@ -1048,5 +1048,46 @@ mod tests {
             parse_partition_table(&mut mock),
             Err(PartitionError::InvalidTable)
         );
+    }
+
+    #[test]
+    fn md5_byte_count_wraps_modulo_2_64_per_rfc1321() {
+        // Exact u64::MAX -> 0 wrap on a single byte update.
+        let mut h_zero = Md5Hasher::new();
+        h_zero.byte_count = u64::MAX;
+        h_zero.update(b"a");
+        assert_eq!(h_zero.byte_count, 0);
+
+        let mut h_zero_ref = Md5Hasher::new();
+        h_zero_ref.update(b"a");
+        h_zero_ref.byte_count = 0;
+
+        let mut h_zero_sat = Md5Hasher::new();
+        h_zero_sat.update(b"a");
+        h_zero_sat.byte_count = u64::MAX;
+
+        let zero_digest = h_zero.finalize();
+        assert_eq!(zero_digest, h_zero_ref.finalize());
+        assert_ne!(zero_digest, h_zero_sat.finalize());
+
+        // Multi-chunk update wrapping across u64::MAX and a 64-byte block boundary.
+        let mut h_wrap = Md5Hasher::new();
+        h_wrap.byte_count = u64::MAX - 31;
+        h_wrap.update(&[0x42u8; 40]);
+        assert_eq!(h_wrap.byte_count, 8);
+        h_wrap.update(&[0x42u8; 30]);
+        assert_eq!(h_wrap.byte_count, 38);
+
+        let mut h_ref = Md5Hasher::new();
+        h_ref.update(&[0x42u8; 70]);
+        h_ref.byte_count = 38;
+
+        let mut h_sat = Md5Hasher::new();
+        h_sat.update(&[0x42u8; 70]);
+        h_sat.byte_count = u64::MAX;
+
+        let wrap_digest = h_wrap.finalize();
+        assert_eq!(wrap_digest, h_ref.finalize());
+        assert_ne!(wrap_digest, h_sat.finalize());
     }
 }
