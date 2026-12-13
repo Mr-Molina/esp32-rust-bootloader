@@ -123,6 +123,7 @@ pub const ACTIVE_BOOT_CONFIG: BootCompileConfig =
 pub const ACTIVE_SBV1_PUBKEY: Option<[u8; 64]> = ACTIVE_BOOT_CONFIG.sbv1_pubkey;
 
 /// Encodes the 16-byte `.note.esp_boot_cfg` ELF metadata record.
+#[must_use]
 pub const fn encode_boot_cfg_note(
     chip_id: u16,
     boot_offset: u32,
@@ -154,6 +155,7 @@ pub const fn encode_boot_cfg_note(
 }
 
 /// Returns the reserved flash-encryption journal sector count for this build.
+#[must_use]
 pub const fn active_journal_sectors() -> u8 {
     // DEVIATION R8-8: Compile-time journal sector count for .note.esp_boot_cfg.
     // Approved by Jose Molina on 2026-12-13.
@@ -168,6 +170,13 @@ pub const fn active_journal_sectors() -> u8 {
 
 impl BootCompileConfig {
     /// Validates configuration invariants against `boot_offset`.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::InvalidPartOffset`] if `part_offset` is unaligned
+    /// or outside `[boot_offset + 0x2000, 0x20000]`,
+    /// [`ConfigError::TooManyEraseLabels`] if `erase_label_count` exceeds
+    /// [`MAX_ERASE_LABELS`], [`ConfigError::InvalidHoldTime`] if `hold_time_sec`
+    /// is outside `1..=60`, or [`ConfigError::InvalidUartNum`] if `uart_num > 1`.
     pub fn validate(&self, boot_offset: u32) -> Result<(), ConfigError> {
         let min_offset = boot_offset.saturating_add(0x2000);
         ensure(

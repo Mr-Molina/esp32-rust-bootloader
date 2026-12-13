@@ -47,9 +47,9 @@ pub enum SocFamily {
 pub enum HalGeneration {
     /// Original ESP32 (`DPORT` + `RTC_CNTL` + `GPIO16` WROVER CS#).
     Gen1Esp32,
-    /// EXTMEM-generation SoCs (`ESP32-S2`, `ESP32-S3`, `ESP32-C2`, `ESP32-C3`).
+    /// EXTMEM-generation `SoCs` (`ESP32-S2`, `ESP32-S3`, `ESP32-C2`, `ESP32-C3`).
     Gen2Extmem,
-    /// PCR + PMU + `LP_WDT` generation SoCs (`ESP32-C5`, `ESP32-C6`, `ESP32-H2`).
+    /// PCR + PMU + `LP_WDT` generation `SoCs` (`ESP32-C5`, `ESP32-C6`, `ESP32-H2`).
     Gen3PmuLp,
     /// High-performance dual-core RISC-V generation (`ESP32-P4`).
     Gen4P4,
@@ -105,6 +105,12 @@ pub struct SocProfile {
     pub stack_top: u32,
     /// UART0 peripheral base address.
     pub uart0_base: u32,
+    /// UART1 peripheral base address.
+    pub uart1_base: u32,
+    /// `USB_SERIAL_JTAG` peripheral base address (`0` if absent).
+    pub usb_jtag_base: u32,
+    /// Hardware RNG data register address.
+    pub rng_data_reg: u32,
     /// SPI0 flash cache controller base address.
     pub spi0_base: u32,
     /// SPI1 flash user-command controller base address.
@@ -117,12 +123,20 @@ pub struct SocProfile {
     pub rtc_cntl_base: u32,
     /// TIMG0 timer/watchdog controller base address.
     pub timg0_base: u32,
+    /// TIMG1 timer/watchdog controller base address (`0` if absent).
+    pub timg1_base: u32,
     /// eFuse controller base address.
     pub efuse_base: u32,
-    /// Hardware RSA bignum accelerator base address.
+    /// Hardware SHA accelerator base address.
+    pub sha_base: u32,
+    /// Hardware RSA bignum accelerator base address (`0` if absent).
     pub rsa_base: u32,
+    /// Hardware ECC point-multiplication accelerator base address (`0` if absent).
+    pub ecc_base: u32,
     /// Cache/MMU control base address (DPORT or EXTMEM).
     pub cache_mmu_base: u32,
+    /// Direct MMU table or indirect `SPI_MEM_MMU_ITEM_CONTENT_REG` base address.
+    pub mmu_table_base: u32,
     /// System/clock control base address (DPORT, SYSTEM, or PCR).
     pub sys_clk_base: u32,
     /// External flash DROM0 virtual window start.
@@ -153,8 +167,11 @@ pub struct SocProfile {
     pub mmu_page_size: u32,
     /// Maximum physical XIP flash span in bytes (`4 MiB..=64 MiB`).
     pub max_xip_flash_bytes: u32,
-    /// Width of the eFuse `SECURE_VERSION` anti-rollback counter (`16` or `32`).
+    /// Width of the eFuse `SECURE_VERSION` anti-rollback counter (`4`, `9`,
+    /// `16`, or `32`).
     pub secure_version_bits: u8,
+    /// Highest supported major silicon chip revision (`v2.x` or `v3.x`).
+    pub max_major_chip_rev: u8,
 }
 
 /// Hardware profile for ESP32 (`xtensa-esp32-none-elf`).
@@ -178,15 +195,22 @@ pub const ESP32_PROFILE: SocProfile = SocProfile {
     dram_seg_len: 0x5FC0,
     stack_top: 0x3FFF_7FF0,
     uart0_base: 0x3FF4_0000,
+    uart1_base: 0x3FF5_0000,
+    usb_jtag_base: 0,
+    rng_data_reg: 0x6003_5144,
     spi0_base: 0x3FF4_3000,
     spi1_base: 0x3FF4_2000,
     gpio_base: 0x3FF4_4000,
     io_mux_base: 0x3FF4_9000,
     rtc_cntl_base: 0x3FF4_8000,
     timg0_base: 0x3FF5_F000,
+    timg1_base: 0x3FF6_0000,
     efuse_base: 0x3FF5_A000,
+    sha_base: 0x3FF0_3000,
     rsa_base: 0x3FF0_2000,
+    ecc_base: 0,
     cache_mmu_base: 0x3FF0_0000,
+    mmu_table_base: 0x3FF1_0000,
     sys_clk_base: 0x3FF0_0000,
     drom0_start: 0x3F40_0000,
     drom0_end: 0x3F80_0000,
@@ -203,6 +227,7 @@ pub const ESP32_PROFILE: SocProfile = SocProfile {
     mmu_page_size: 65_536,
     max_xip_flash_bytes: 16 * 1024 * 1024,
     secure_version_bits: 32,
+    max_major_chip_rev: 3,
 };
 
 /// Hardware profile for ESP32-S2 (`xtensa-esp32s2-none-elf`).
@@ -226,18 +251,25 @@ pub const ESP32S2_PROFILE: SocProfile = SocProfile {
     dram_seg_len: 0x5B00,
     stack_top: 0x3FFE_CB00,
     uart0_base: 0x3F40_0000,
+    uart1_base: 0x3F41_0000,
+    usb_jtag_base: 0,
+    rng_data_reg: 0x6003_5110,
     spi0_base: 0x3F40_3000,
     spi1_base: 0x3F40_2000,
     gpio_base: 0x3F40_4000,
     io_mux_base: 0x3F40_9000,
     rtc_cntl_base: 0x3F40_8000,
     timg0_base: 0x3F41_F000,
+    timg1_base: 0x3F42_0000,
     efuse_base: 0x3F41_A000,
+    sha_base: 0x6003_B000,
     rsa_base: 0x6003_C000,
+    ecc_base: 0,
     cache_mmu_base: 0x6180_0000,
+    mmu_table_base: 0x6180_1000,
     sys_clk_base: 0x3F4C_0000,
     drom0_start: 0x3F00_0000,
-    drom0_end: 0x3FF8_0000,
+    drom0_end: 0x3F40_0000,
     irom0_start: 0x4008_0000,
     irom0_end: 0x4080_0000,
     rom_ets_printf: 0x4000_FEE0,
@@ -250,7 +282,8 @@ pub const ESP32S2_PROFILE: SocProfile = SocProfile {
     rom_spiflash_read: 0x4001_728C,
     mmu_page_size: 65_536,
     max_xip_flash_bytes: 16 * 1024 * 1024,
-    secure_version_bits: 32,
+    secure_version_bits: 16,
+    max_major_chip_rev: 2,
 };
 
 /// Hardware profile for ESP32-S3 (`xtensa-esp32s3-none-elf`).
@@ -274,15 +307,22 @@ pub const ESP32S3_PROFILE: SocProfile = SocProfile {
     dram_seg_len: 0x5000,
     stack_top: 0x3FCE_9700,
     uart0_base: 0x6000_0000,
+    uart1_base: 0x6001_0000,
+    usb_jtag_base: 0x6003_8000,
+    rng_data_reg: 0x6003_507C,
     spi0_base: 0x6000_3000,
     spi1_base: 0x6000_2000,
     gpio_base: 0x6000_4000,
     io_mux_base: 0x6000_9000,
     rtc_cntl_base: 0x6000_8000,
     timg0_base: 0x6001_F000,
+    timg1_base: 0x6002_0000,
     efuse_base: 0x6000_7000,
+    sha_base: 0x6003_B000,
     rsa_base: 0x6003_C000,
+    ecc_base: 0,
     cache_mmu_base: 0x600C_4000,
+    mmu_table_base: 0x600C_5000,
     sys_clk_base: 0x600C_0000,
     drom0_start: 0x3C00_0000,
     drom0_end: 0x3D00_0000,
@@ -298,7 +338,8 @@ pub const ESP32S3_PROFILE: SocProfile = SocProfile {
     rom_spiflash_read: 0x4000_0A20,
     mmu_page_size: 65_536,
     max_xip_flash_bytes: 64 * 1024 * 1024,
-    secure_version_bits: 32,
+    secure_version_bits: 16,
+    max_major_chip_rev: 3,
 };
 
 /// Hardware profile for ESP32-C2 (`riscv32imc-unknown-none-elf`).
@@ -322,15 +363,22 @@ pub const ESP32C2_PROFILE: SocProfile = SocProfile {
     dram_seg_len: 0x5000,
     stack_top: 0x3FCD_CB70,
     uart0_base: 0x6000_0000,
+    uart1_base: 0x6001_0000,
+    usb_jtag_base: 0,
+    rng_data_reg: 0x6002_60B0,
     spi0_base: 0x6000_3000,
     spi1_base: 0x6000_2000,
     gpio_base: 0x6000_4000,
     io_mux_base: 0x6000_9000,
     rtc_cntl_base: 0x6000_8000,
     timg0_base: 0x6001_F000,
+    timg1_base: 0,
     efuse_base: 0x6000_8800,
-    rsa_base: 0x6003_E000,
+    sha_base: 0x6003_B000,
+    rsa_base: 0,
+    ecc_base: 0x6003_E000,
     cache_mmu_base: 0x600C_4000,
+    mmu_table_base: 0x600C_5000,
     sys_clk_base: 0x600C_0000,
     drom0_start: 0x3C00_0000,
     drom0_end: 0x3C40_0000,
@@ -346,7 +394,8 @@ pub const ESP32C2_PROFILE: SocProfile = SocProfile {
     rom_spiflash_read: 0x4000_013C,
     mmu_page_size: 65_536,
     max_xip_flash_bytes: 4 * 1024 * 1024,
-    secure_version_bits: 16,
+    secure_version_bits: 4,
+    max_major_chip_rev: 2,
 };
 
 /// Hardware profile for ESP32-C3 (`riscv32imc-unknown-none-elf`).
@@ -370,15 +419,22 @@ pub const ESP32C3_PROFILE: SocProfile = SocProfile {
     dram_seg_len: 0x5000,
     stack_top: 0x3FCD_C710,
     uart0_base: 0x6000_0000,
+    uart1_base: 0x6001_0000,
+    usb_jtag_base: 0x6004_3000,
+    rng_data_reg: 0x6002_60B0,
     spi0_base: 0x6000_3000,
     spi1_base: 0x6000_2000,
     gpio_base: 0x6000_4000,
     io_mux_base: 0x6000_9000,
     rtc_cntl_base: 0x6000_8000,
     timg0_base: 0x6001_F000,
+    timg1_base: 0x6002_0000,
     efuse_base: 0x6000_8800,
+    sha_base: 0x6003_B000,
     rsa_base: 0x6003_C000,
+    ecc_base: 0,
     cache_mmu_base: 0x600C_4000,
+    mmu_table_base: 0x600C_5000,
     sys_clk_base: 0x600C_0000,
     drom0_start: 0x3C00_0000,
     drom0_end: 0x3C80_0000,
@@ -394,7 +450,8 @@ pub const ESP32C3_PROFILE: SocProfile = SocProfile {
     rom_spiflash_read: 0x4000_0130,
     mmu_page_size: 65_536,
     max_xip_flash_bytes: 8 * 1024 * 1024,
-    secure_version_bits: 32,
+    secure_version_bits: 16,
+    max_major_chip_rev: 3,
 };
 
 /// Hardware profile for ESP32-C5 (`riscv32imac-unknown-none-elf`).
@@ -406,27 +463,34 @@ pub const ESP32C5_PROFILE: SocProfile = SocProfile {
     bootloader_flash_offset: 0x2000,
     is_dual_core: false,
     has_rtc_ram: true,
-    app_dram: (0x4080_0000, 0x4084_BBA0),
-    app_iram: (0x4080_0000, 0x4084_BBA0),
+    app_dram: (0x4080_0000, 0x4084_ABA0),
+    app_iram: (0x4080_0000, 0x4084_ABA0),
     rtc_fast_iram: Some((0x5000_0000, 0x5000_4000)),
     rtc_slow_ram: None,
     name: "esp32c5",
     target_triple: "riscv32imac-unknown-none-elf",
-    iram_seg_origin: 0x4084_BBA0,
-    iram_seg_len: 0x9A00,
+    iram_seg_origin: 0x4084_ABA0,
+    iram_seg_len: 0xAA00,
     dram_seg_origin: 0x4085_55A0,
     dram_seg_len: 0x5000,
     stack_top: 0x4085_C5A0,
     uart0_base: 0x6000_0000,
+    uart1_base: 0x6000_1000,
+    usb_jtag_base: 0x6000_F000,
+    rng_data_reg: 0x600B_2828,
     spi0_base: 0x6000_2000,
     spi1_base: 0x6000_3000,
     gpio_base: 0x6009_1000,
     io_mux_base: 0x6009_0000,
     rtc_cntl_base: 0x600B_1C00,
     timg0_base: 0x6000_8000,
+    timg1_base: 0x6000_9000,
     efuse_base: 0x600B_4800,
+    sha_base: 0x6008_9000,
     rsa_base: 0x6008_A000,
+    ecc_base: 0x6008_B000,
     cache_mmu_base: 0x600C_8000,
+    mmu_table_base: 0x6000_237C,
     sys_clk_base: 0x6009_6000,
     drom0_start: 0x4200_0000,
     drom0_end: 0x4400_0000,
@@ -442,7 +506,8 @@ pub const ESP32C5_PROFILE: SocProfile = SocProfile {
     rom_spiflash_read: 0x4000_0160,
     mmu_page_size: 65_536,
     max_xip_flash_bytes: 32 * 1024 * 1024,
-    secure_version_bits: 32,
+    secure_version_bits: 9,
+    max_major_chip_rev: 2,
 };
 
 /// Hardware profile for ESP32-C6 (`riscv32imac-unknown-none-elf`).
@@ -466,15 +531,22 @@ pub const ESP32C6_PROFILE: SocProfile = SocProfile {
     dram_seg_len: 0x5000,
     stack_top: 0x4087_C610,
     uart0_base: 0x6000_0000,
+    uart1_base: 0x6000_1000,
+    usb_jtag_base: 0x6000_F000,
+    rng_data_reg: 0x600B_2808,
     spi0_base: 0x6000_2000,
     spi1_base: 0x6000_3000,
     gpio_base: 0x6009_1000,
     io_mux_base: 0x6009_0000,
     rtc_cntl_base: 0x600B_1C00,
     timg0_base: 0x6000_8000,
+    timg1_base: 0x6000_9000,
     efuse_base: 0x600B_0800,
+    sha_base: 0x6008_9000,
     rsa_base: 0x6008_A000,
+    ecc_base: 0x6008_B000,
     cache_mmu_base: 0x600C_8000,
+    mmu_table_base: 0x6000_237C,
     sys_clk_base: 0x6009_6000,
     drom0_start: 0x4200_0000,
     drom0_end: 0x4300_0000,
@@ -490,7 +562,8 @@ pub const ESP32C6_PROFILE: SocProfile = SocProfile {
     rom_spiflash_read: 0x4000_0150,
     mmu_page_size: 32_768,
     max_xip_flash_bytes: 16 * 1024 * 1024,
-    secure_version_bits: 32,
+    secure_version_bits: 16,
+    max_major_chip_rev: 2,
 };
 
 /// Hardware profile for ESP32-H2 (`riscv32imac-unknown-none-elf`).
@@ -514,15 +587,22 @@ pub const ESP32H2_PROFILE: SocProfile = SocProfile {
     dram_seg_len: 0x5000,
     stack_top: 0x4084_DFD0,
     uart0_base: 0x6000_0000,
+    uart1_base: 0x6000_1000,
+    usb_jtag_base: 0x6000_F000,
+    rng_data_reg: 0x600B_280C,
     spi0_base: 0x6000_2000,
     spi1_base: 0x6000_3000,
     gpio_base: 0x6009_1000,
     io_mux_base: 0x6009_0000,
     rtc_cntl_base: 0x600B_1C00,
-    timg0_base: 0x6000_8000,
+    timg0_base: 0x6000_9000,
+    timg1_base: 0x6000_A000,
     efuse_base: 0x600B_0800,
+    sha_base: 0x6008_9000,
     rsa_base: 0x6008_A000,
+    ecc_base: 0x6008_B000,
     cache_mmu_base: 0x600C_8000,
+    mmu_table_base: 0x6000_237C,
     sys_clk_base: 0x6009_6000,
     drom0_start: 0x4200_0000,
     drom0_end: 0x4300_0000,
@@ -539,6 +619,7 @@ pub const ESP32H2_PROFILE: SocProfile = SocProfile {
     mmu_page_size: 65_536,
     max_xip_flash_bytes: 16 * 1024 * 1024,
     secure_version_bits: 16,
+    max_major_chip_rev: 2,
 };
 
 /// Hardware profile for ESP32-P4 (`riscv32imac-unknown-none-elf`).
@@ -562,15 +643,22 @@ pub const ESP32P4_PROFILE: SocProfile = SocProfile {
     dram_seg_len: 0x5000,
     stack_top: 0x4FFB_CFC0,
     uart0_base: 0x500C_A000,
+    uart1_base: 0x500C_B000,
+    usb_jtag_base: 0x500D_2000,
+    rng_data_reg: 0x5011_01A4,
     spi0_base: 0x5008_C000,
     spi1_base: 0x5008_D000,
     gpio_base: 0x500E_0000,
     io_mux_base: 0x500E_1000,
     rtc_cntl_base: 0x5011_6000,
     timg0_base: 0x500C_2000,
+    timg1_base: 0x500C_3000,
     efuse_base: 0x5012_D000,
+    sha_base: 0x5009_1000,
     rsa_base: 0x5009_2000,
+    ecc_base: 0x5009_3000,
     cache_mmu_base: 0x3FF1_0000,
+    mmu_table_base: 0x5008_C37C,
     sys_clk_base: 0x500E_6000,
     drom0_start: 0x4000_0000,
     drom0_end: 0x4400_0000,
@@ -580,13 +668,14 @@ pub const ESP32P4_PROFILE: SocProfile = SocProfile {
     rom_ets_delay_us: 0x4FC0_003C,
     rom_uart_tx_flush: 0x4FC0_0074,
     rom_rtc_get_reset_reason: 0x4FC0_0018,
-    rom_cache_disable: 0x4FC0_0404,
-    rom_cache_enable: 0x4FC0_0404,
+    rom_cache_disable: 0x4FC0_04D0,
+    rom_cache_enable: 0x4FC0_04D4,
     rom_cache_invalidate: 0x4FC0_0404,
     rom_spiflash_read: 0x4FC0_0158,
     mmu_page_size: 65_536,
     max_xip_flash_bytes: 64 * 1024 * 1024,
-    secure_version_bits: 32,
+    secure_version_bits: 16,
+    max_major_chip_rev: 3,
 };
 
 // DEVIATION R8-8: Mutually exclusive nine-SoC feature guard requires
@@ -659,105 +748,43 @@ compile_error!(
      esp32c6, esp32h2, esp32p4)."
 );
 
+const fn select_explicit_soc_feature() -> Option<SocProfile> {
+    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
+    // Approved by Jose Molina on 2026-12-13.
+    if cfg!(feature = "esp32") {
+        Some(ESP32_PROFILE)
+    } else if cfg!(feature = "esp32s2") {
+        Some(ESP32S2_PROFILE)
+    } else if cfg!(feature = "esp32s3") {
+        Some(ESP32S3_PROFILE)
+    } else if cfg!(feature = "esp32c2") {
+        Some(ESP32C2_PROFILE)
+    } else if cfg!(feature = "esp32c3") {
+        Some(ESP32C3_PROFILE)
+    } else if cfg!(feature = "esp32c5") {
+        Some(ESP32C5_PROFILE)
+    } else if cfg!(feature = "esp32c6") {
+        Some(ESP32C6_PROFILE)
+    } else if cfg!(feature = "esp32h2") {
+        Some(ESP32H2_PROFILE)
+    } else if cfg!(feature = "esp32p4") {
+        Some(ESP32P4_PROFILE)
+    } else {
+        None
+    }
+}
+
 const fn select_active_soc() -> SocProfile {
-    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
-    // Approved by Jose Molina on 2026-12-12.
-    #[cfg(feature = "esp32s2")]
-    {
-        ESP32S2_PROFILE
+    if let Some(profile) = select_explicit_soc_feature() {
+        return profile;
     }
-    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
-    // Approved by Jose Molina on 2026-12-12.
-    #[cfg(feature = "esp32s3")]
-    {
-        ESP32S3_PROFILE
-    }
-    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
-    // Approved by Jose Molina on 2026-12-13.
-    #[cfg(feature = "esp32c2")]
-    {
-        ESP32C2_PROFILE
-    }
-    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
-    // Approved by Jose Molina on 2026-12-12.
-    #[cfg(feature = "esp32c3")]
-    {
-        ESP32C3_PROFILE
-    }
-    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
-    // Approved by Jose Molina on 2026-12-13.
-    #[cfg(feature = "esp32c5")]
-    {
-        ESP32C5_PROFILE
-    }
-    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
-    // Approved by Jose Molina on 2026-12-12.
-    #[cfg(feature = "esp32c6")]
-    {
+    // DEVIATION R8-8: Default target-arch SoC fallback requires compile-time
+    // cfg gating. Approved by Jose Molina on 2026-12-13.
+    if cfg!(all(target_arch = "riscv32", target_feature = "a")) {
         ESP32C6_PROFILE
-    }
-    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
-    // Approved by Jose Molina on 2026-12-13.
-    #[cfg(feature = "esp32h2")]
-    {
-        ESP32H2_PROFILE
-    }
-    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
-    // Approved by Jose Molina on 2026-12-13.
-    #[cfg(feature = "esp32p4")]
-    {
-        ESP32P4_PROFILE
-    }
-    // DEVIATION R8-8: Default RISC-V target selection requires compile-time cfg
-    // gating. Approved by Jose Molina on 2026-12-13.
-    #[cfg(all(
-        not(feature = "esp32s2"),
-        not(feature = "esp32s3"),
-        not(feature = "esp32c2"),
-        not(feature = "esp32c3"),
-        not(feature = "esp32c5"),
-        not(feature = "esp32c6"),
-        not(feature = "esp32h2"),
-        not(feature = "esp32p4"),
-        not(feature = "esp32"),
-        target_arch = "riscv32",
-        target_feature = "a"
-    ))]
-    {
-        ESP32C6_PROFILE
-    }
-    // DEVIATION R8-8: Default RISC-V target selection requires compile-time cfg
-    // gating. Approved by Jose Molina on 2026-12-13.
-    #[cfg(all(
-        not(feature = "esp32s2"),
-        not(feature = "esp32s3"),
-        not(feature = "esp32c2"),
-        not(feature = "esp32c3"),
-        not(feature = "esp32c5"),
-        not(feature = "esp32c6"),
-        not(feature = "esp32h2"),
-        not(feature = "esp32p4"),
-        not(feature = "esp32"),
-        target_arch = "riscv32",
-        not(target_feature = "a")
-    ))]
-    {
+    } else if cfg!(target_arch = "riscv32") {
         ESP32C3_PROFILE
-    }
-    // DEVIATION R8-8: Default Xtensa/host target selection requires
-    // compile-time cfg gating. Approved by Jose Molina on 2026-12-13.
-    #[cfg(all(
-        not(feature = "esp32s2"),
-        not(feature = "esp32s3"),
-        not(feature = "esp32c2"),
-        not(feature = "esp32c3"),
-        not(feature = "esp32c5"),
-        not(feature = "esp32c6"),
-        not(feature = "esp32h2"),
-        not(feature = "esp32p4"),
-        any(feature = "esp32", not(target_arch = "riscv32"))
-    ))]
-    {
+    } else {
         ESP32_PROFILE
     }
 }
@@ -852,10 +879,28 @@ pub fn validate_soc_profile(profile: &SocProfile) -> Result<(), &'static str> {
         "invalid irom0 window",
     )?;
     ensure(profile.uart0_base != 0, "uart0_base is zero")?;
+    ensure(profile.uart1_base != 0, "uart1_base is zero")?;
+    ensure(profile.rng_data_reg != 0, "rng_data_reg is zero")?;
     ensure(profile.spi0_base != 0, "spi0_base is zero")?;
     ensure(profile.spi1_base != 0, "spi1_base is zero")?;
     ensure(profile.efuse_base != 0, "efuse_base is zero")?;
+    ensure(profile.sha_base != 0, "sha_base is zero")?;
+    ensure(profile.mmu_table_base != 0, "mmu_table_base is zero")?;
     ensure(profile.rom_spiflash_read != 0, "rom_spiflash_read is zero")?;
+    ensure(
+        profile.rom_cache_disable != profile.rom_cache_enable
+            && profile.rom_cache_disable != profile.rom_cache_invalidate
+            && profile.rom_cache_enable != profile.rom_cache_invalidate,
+        "duplicate cache ROM entrypoint",
+    )?;
+    ensure(
+        matches!(profile.secure_version_bits, 4 | 9 | 16 | 32),
+        "invalid secure_version_bits",
+    )?;
+    ensure(
+        (2..=3).contains(&profile.max_major_chip_rev),
+        "invalid max_major_chip_rev",
+    )?;
     Ok(())
 }
 
@@ -864,7 +909,7 @@ pub fn validate_soc_profile(profile: &SocProfile) -> Result<(), &'static str> {
 // DEVIATION R8-8: Bare-metal singleton claiming requires target_arch cfg
 // gating. Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-#[inline]
+#[inline(never)]
 pub(crate) fn claim_singleton(flag: &core::sync::atomic::AtomicBool) -> bool {
     use core::sync::atomic::Ordering;
     // DEVIATION R8-8: Atomic CAS availability depends on target_has_atomic cfg.
@@ -889,7 +934,10 @@ pub(crate) fn claim_singleton(flag: &core::sync::atomic::AtomicBool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{profile_for, ArchKind, SocFamily, ACTIVE_SOC, ALL_SOC_PROFILES, ESP32_PROFILE};
+    use super::{
+        profile_for, ArchKind, SocFamily, ACTIVE_SOC, ALL_SOC_PROFILES, ESP32C2_PROFILE,
+        ESP32H2_PROFILE, ESP32P4_PROFILE, ESP32S2_PROFILE, ESP32_PROFILE,
+    };
 
     #[test]
     fn all_soc_profiles_have_aligned_non_overlapping_sram_geometry() {
@@ -898,6 +946,10 @@ mod tests {
             assert!(prof.iram_seg_len >= 0x8000, "{} iram len", prof.name);
             assert!(prof.dram_seg_len >= 0x5000, "{} dram len", prof.name);
             assert_ne!(prof.uart0_base, 0, "{} uart0", prof.name);
+            assert_ne!(prof.uart1_base, 0, "{} uart1", prof.name);
+            assert_ne!(prof.rng_data_reg, 0, "{} rng", prof.name);
+            assert_ne!(prof.sha_base, 0, "{} sha", prof.name);
+            assert_ne!(prof.mmu_table_base, 0, "{} mmu_table", prof.name);
             assert_ne!(prof.rtc_cntl_base, 0, "{} rtc", prof.name);
             assert_ne!(prof.cache_mmu_base, 0, "{} cache/mmu", prof.name);
             assert_ne!(prof.rom_ets_printf, 0, "{} ets_printf", prof.name);
@@ -936,5 +988,52 @@ mod tests {
                 SocFamily::Esp32C5 | SocFamily::Esp32P4 => assert_eq!(budget, 24_576),
             }
         }
+    }
+
+    #[test]
+    fn verified_esp_idf_v55_security_widths_revisions_and_fixes() {
+        for prof in &ALL_SOC_PROFILES {
+            let expected_bits = match prof.family {
+                SocFamily::Esp32 => 32,
+                SocFamily::Esp32C5 => 9,
+                SocFamily::Esp32C2 => 4,
+                SocFamily::Esp32S2
+                | SocFamily::Esp32S3
+                | SocFamily::Esp32C3
+                | SocFamily::Esp32C6
+                | SocFamily::Esp32H2
+                | SocFamily::Esp32P4 => 16,
+            };
+            assert_eq!(
+                prof.secure_version_bits, expected_bits,
+                "{} secure_version_bits",
+                prof.name
+            );
+            let expected_rev = match prof.family {
+                SocFamily::Esp32 | SocFamily::Esp32S3 | SocFamily::Esp32C3 | SocFamily::Esp32P4 => {
+                    3
+                }
+                SocFamily::Esp32S2
+                | SocFamily::Esp32C2
+                | SocFamily::Esp32C5
+                | SocFamily::Esp32C6
+                | SocFamily::Esp32H2 => 2,
+            };
+            assert_eq!(
+                prof.max_major_chip_rev, expected_rev,
+                "{} max_major_chip_rev",
+                prof.name
+            );
+        }
+
+        assert_eq!(ESP32H2_PROFILE.timg0_base, 0x6000_9000);
+        assert_eq!(ESP32H2_PROFILE.timg1_base, 0x6000_A000);
+        assert_eq!(ESP32C2_PROFILE.timg1_base, 0);
+        assert_eq!(ESP32C2_PROFILE.rsa_base, 0);
+        assert_eq!(ESP32C2_PROFILE.ecc_base, 0x6003_E000);
+        assert_eq!(ESP32S2_PROFILE.drom0_end, 0x3F40_0000);
+        assert_eq!(ESP32P4_PROFILE.rom_cache_disable, 0x4FC0_04D0);
+        assert_eq!(ESP32P4_PROFILE.rom_cache_enable, 0x4FC0_04D4);
+        assert_eq!(ESP32P4_PROFILE.rom_cache_invalidate, 0x4FC0_0404);
     }
 }

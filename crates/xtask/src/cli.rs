@@ -8,8 +8,8 @@ const USAGE: &str = concat!(
     "Usage: cargo xtask <subcommand> [args...]\n\n",
     "Subcommands:\n",
     "  build-bootloader [--chip <SOC>] [--flash-mode <M>] [--flash-freq <F>] ",
-    "[--flash-size <S>] [--partition-offset <HEX>] [--out <PATH>]\n",
-    "  build-bootloader --elf <PATH> [--chip <SOC>] [--out <PATH>]         ",
+    "[--flash-size <S>] [--part-offset <HEX|DEC>] [--features <CSV>] [--out <PATH>]\n",
+    "  build-bootloader --elf <PATH> [--chip <SOC>] [--part-offset <HEX|DEC>] [--out <PATH>] ",
     "Pack and verify a prebuilt ELF (no cargo build)\n",
     "  wrap-esp-image-elf --input <BIN> --output <ELF> [--entry <HEX>]    ",
     "Wrap a 0xE9 ESP32 image into an EM_XTENSA ELF32",
@@ -142,6 +142,14 @@ mod tests {
         assert!(
             USAGE.contains("--entry <HEX>"),
             "USAGE must document --entry <HEX>: {USAGE}"
+        );
+        assert!(
+            USAGE.contains("--features <CSV>"),
+            "USAGE must document --features <CSV>: {USAGE}"
+        );
+        assert!(
+            USAGE.contains("--part-offset <HEX|DEC>"),
+            "USAGE must document --part-offset <HEX|DEC>: {USAGE}"
         );
     }
 

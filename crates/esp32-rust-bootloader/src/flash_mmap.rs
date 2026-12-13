@@ -5,8 +5,13 @@
 //! hardware SPI0 decryptor, then tears down the scratch mapping before
 //! application MMU programming.
 
-use crate::rom_boundary::{CacheControl, CpuId, FlashError};
-use crate::soc::{ensure, ACTIVE_SOC};
+use crate::rom_boundary::mmu_layout_for_soc;
+use crate::rom_boundary::CacheControl;
+use crate::rom_boundary::CpuId;
+use crate::rom_boundary::FlashError;
+use crate::soc::ensure;
+use crate::soc::SocProfile;
+use crate::soc::ACTIVE_SOC;
 
 /// Maximum number of scratch MMU read iterations (`4096 * 16 KiB = 64 MiB`).
 const MAX_MMAP_READ_CHUNKS: usize = 4096;
@@ -14,6 +19,8 @@ const MAX_MMAP_READ_CHUNKS: usize = 4096;
 /// Two-page `DROM0` scratch window for SPI0 hardware-decrypted flash reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BootMmapScratch {
+    drom0_start: u32,
+    drom0_end: u32,
     vaddr_base: u32,
     page_size: u32,
     mapped: bool,
@@ -26,22 +33,46 @@ impl Default for BootMmapScratch {
 }
 
 impl BootMmapScratch {
-    /// Creates a new unmapped `BootMmapScratch` at the top of `DROM0`.
+    /// Creates a new unmapped `BootMmapScratch` at the top of `DROM0` for
+    /// `soc`, honoring the chip's MMU page size and entry table span.
     #[must_use]
-    pub const fn new() -> Self {
-        let page_size = ACTIVE_SOC.mmu_page_size;
-        let vaddr_base = ACTIVE_SOC.drom0_end - 2 * page_size;
+    pub const fn for_soc(soc: &SocProfile) -> Self {
+        let page_size = soc.mmu_page_size;
+        let mmu_entries = mmu_layout_for_soc(soc.family).entries;
+        let mmu_span = mmu_entries.saturating_mul(page_size);
+        let hw_end = soc.drom0_start.saturating_add(mmu_span);
+        let drom0_end = if hw_end < soc.drom0_end {
+            hw_end
+        } else {
+            soc.drom0_end
+        };
+        let vaddr_base = drom0_end - 2 * page_size;
         Self {
+            drom0_start: soc.drom0_start,
+            drom0_end,
             vaddr_base,
             page_size,
             mapped: false,
         }
     }
 
+    /// Creates a new unmapped `BootMmapScratch` at the top of `DROM0` for
+    /// [`ACTIVE_SOC`].
+    #[must_use]
+    pub const fn new() -> Self {
+        Self::for_soc(&ACTIVE_SOC)
+    }
+
     /// Returns the base virtual address of the two-page `DROM0` scratch window.
     #[must_use]
     pub const fn vaddr_base(&self) -> u32 {
         self.vaddr_base
+    }
+
+    /// Returns the active MMU page granularity in bytes (`16`/`32`/`64 KiB`).
+    #[must_use]
+    pub const fn page_size(&self) -> u32 {
+        self.page_size
     }
 
     /// Returns `true` when scratch pages are currently mapped in the PRO MMU.
@@ -65,8 +96,12 @@ impl BootMmapScratch {
             self.page_size > 0 && self.page_size.is_power_of_two(),
             FlashError::ReadFailed,
         )?;
+        let scratch_end = self
+            .vaddr_base
+            .checked_add(self.page_size.saturating_mul(2))
+            .ok_or(FlashError::OutOfBounds)?;
         ensure(
-            self.vaddr_base >= ACTIVE_SOC.drom0_start,
+            self.vaddr_base >= self.drom0_start && scratch_end <= self.drom0_end,
             FlashError::OutOfBounds,
         )?;
         ensure(
@@ -77,8 +112,9 @@ impl BootMmapScratch {
         let page_mask = self.page_size - 1;
         let paddr_aligned = paddr & !page_mask;
         let in_page = paddr & page_mask;
+        let len_u32 = u32::try_from(len).map_err(|_| FlashError::OutOfBounds)?;
         let span = in_page
-            .checked_add(len as u32)
+            .checked_add(len_u32)
             .ok_or(FlashError::OutOfBounds)?;
         let page_count = if span > self.page_size { 2 } else { 1 };
         ensure(page_count == 1 || page_count == 2, FlashError::OutOfBounds)?;
@@ -125,7 +161,7 @@ impl BootMmapScratch {
             FlashError::ReadFailed,
         )?;
         ensure(
-            self.vaddr_base < ACTIVE_SOC.drom0_end,
+            self.vaddr_base >= self.drom0_start && self.vaddr_base < self.drom0_end,
             FlashError::OutOfBounds,
         )?;
         let total_u32 = u32::try_from(out.len()).map_err(|_| FlashError::OutOfBounds)?;
@@ -147,8 +183,9 @@ impl BootMmapScratch {
             }
             let remaining = out.len() - written;
             let chunk_len = remaining.min(self.page_size as usize);
+            let written_u32 = u32::try_from(written).map_err(|_| FlashError::OutOfBounds)?;
             let curr_off = offset
-                .checked_add(written as u32)
+                .checked_add(written_u32)
                 .ok_or(FlashError::OutOfBounds)?;
             let vaddr = self.map_window(cache, curr_off, chunk_len)?;
             let dst = out
@@ -181,24 +218,33 @@ impl BootMmapScratch {
     ) -> Result<(), FlashError> {
         ensure(self.page_size > 0, FlashError::ReadFailed)?;
         ensure(u32::try_from(out.len()).is_ok(), FlashError::OutOfBounds)?;
-        self.read_with_mapper(cache, offset, out, read_volatile_drom_window)
+        let drom_start = self.drom0_start;
+        let drom_end = self.drom0_end;
+        let psize = self.page_size;
+        self.read_with_mapper(cache, offset, out, |vaddr, paddr, dst| {
+            read_volatile_drom_window(vaddr, paddr, dst, drom_start, drom_end, psize)
+        })
     }
 }
 
 // DEVIATION R8-8: Target architecture cfg gate for hardware DROM0 reads.
 // Approved by Jose Molina on 2026-12-13.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-fn read_volatile_drom_window(vaddr: u32, _paddr: u32, dst: &mut [u8]) -> Result<(), FlashError> {
+fn read_volatile_drom_window(
+    vaddr: u32,
+    _paddr: u32,
+    dst: &mut [u8],
+    drom0_start: u32,
+    drom0_end: u32,
+    page_size: u32,
+) -> Result<(), FlashError> {
     let dst_len = u32::try_from(dst.len()).map_err(|_| FlashError::OutOfBounds)?;
     let end = vaddr.checked_add(dst_len).ok_or(FlashError::OutOfBounds)?;
     ensure(
-        vaddr >= ACTIVE_SOC.drom0_start && end <= ACTIVE_SOC.drom0_end,
+        vaddr >= drom0_start && end <= drom0_end,
         FlashError::OutOfBounds,
     )?;
-    ensure(
-        dst.len() <= ACTIVE_SOC.mmu_page_size as usize,
-        FlashError::OutOfBounds,
-    )?;
+    ensure(dst.len() <= page_size as usize, FlashError::OutOfBounds)?;
 
     for (idx, byte) in dst.iter_mut().enumerate() {
         let addr = vaddr + idx as u32;
@@ -325,5 +371,100 @@ mod tests {
         assert!(!scratch.is_mapped());
         assert!(cache.mmu_init_calls >= 1);
         assert!(cache.flush_calls >= 1);
+    }
+
+    #[test]
+    fn boot_mmap_scratch_esp32c6_32kib_and_esp32p4_64kib() {
+        use crate::rom_boundary::mmu_slot_index_for_soc;
+        use crate::soc::{ALL_SOC_PROFILES, ESP32C6_PROFILE, ESP32P4_PROFILE};
+
+        struct RecordingCache {
+            mapped_vaddr: u32,
+            mapped_paddr: u32,
+            mapped_pages: u32,
+        }
+
+        impl CacheControl for RecordingCache {
+            fn disable_and_flush(&mut self) {}
+            fn mmu_init(&mut self, _cpu: CpuId) {}
+            fn mmu_map_pages(
+                &mut self,
+                _cpu: CpuId,
+                vaddr: u32,
+                paddr: u32,
+                page_count: u32,
+            ) -> bool {
+                self.mapped_vaddr = vaddr;
+                self.mapped_paddr = paddr;
+                self.mapped_pages = page_count;
+                true
+            }
+            fn flush_cache(&mut self, _cpu: CpuId) {}
+            fn enable_cache(&mut self, _cpu: CpuId) {}
+            fn flush_uart0(&mut self) {}
+            fn delay_us(&mut self, _us: u32) {}
+        }
+
+        // ESP32-C6: 32 KiB page size, DROM0 starts at 0x4200_0000
+        // (256 MMU entries = 8 MiB).
+        let mut c6 = BootMmapScratch::for_soc(&ESP32C6_PROFILE);
+        assert_eq!(c6.page_size(), 32_768);
+        assert_eq!(c6.vaddr_base(), 0x427F_0000);
+        let mut c6_cache = RecordingCache {
+            mapped_vaddr: 0,
+            mapped_paddr: 0,
+            mapped_pages: 0,
+        };
+        let mut c6_buf = [0u8; 16];
+        c6.read_with_mapper(&mut c6_cache, 32_768 - 8, &mut c6_buf, |vaddr, _, dst| {
+            assert_eq!(vaddr, 0x427F_0000 + (32_768 - 8));
+            assert!(vaddr + dst.len() as u32 <= 0x4280_0000);
+            dst.fill(0xC6);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(c6_cache.mapped_vaddr, 0x427F_0000);
+        assert_eq!(c6_cache.mapped_paddr, 0);
+        assert_eq!(c6_cache.mapped_pages, 2);
+        assert_eq!(c6_buf, [0xC6; 16]);
+
+        c6.read_with_mapper(&mut c6_cache, 32_768 + 16, &mut c6_buf, |vaddr, _, dst| {
+            assert_eq!(vaddr, 0x427F_0010);
+            dst.fill(0x6C);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(c6_cache.mapped_paddr, 32_768);
+        assert_eq!(c6_cache.mapped_pages, 1);
+        assert_eq!(c6_buf, [0x6C; 16]);
+
+        // ESP32-P4: 64 KiB page size, DROM0 0x4000_0000..0x4400_0000 (1024 entries).
+        let mut p4 = BootMmapScratch::for_soc(&ESP32P4_PROFILE);
+        assert_eq!(p4.page_size(), 65_536);
+        assert_eq!(p4.vaddr_base(), 0x43FE_0000);
+        let mut p4_cache = RecordingCache {
+            mapped_vaddr: 0,
+            mapped_paddr: 0,
+            mapped_pages: 0,
+        };
+        let mut p4_buf = [0u8; 16];
+        p4.read_with_mapper(&mut p4_cache, 65_536 - 8, &mut p4_buf, |vaddr, _, dst| {
+            assert_eq!(vaddr, 0x43FE_0000 + (65_536 - 8));
+            assert!(vaddr + dst.len() as u32 <= 0x4400_0000);
+            dst.fill(0xF4);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(p4_cache.mapped_vaddr, 0x43FE_0000);
+        assert_eq!(p4_cache.mapped_paddr, 0);
+        assert_eq!(p4_cache.mapped_pages, 2);
+        assert_eq!(p4_buf, [0xF4; 16]);
+
+        for prof in &ALL_SOC_PROFILES {
+            let scratch = BootMmapScratch::for_soc(prof);
+            assert!(scratch.vaddr_base() >= prof.drom0_start);
+            assert!(scratch.vaddr_base() + 2 * scratch.page_size() <= prof.drom0_end);
+            assert!(mmu_slot_index_for_soc(prof, scratch.vaddr_base()).is_some());
+        }
     }
 }

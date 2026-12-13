@@ -205,10 +205,14 @@ const fn mont_m_dash(m0: u32) -> u32 {
 }
 
 fn fe_is_zero<const W: usize>(a: &Fe<W>) -> bool {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     a.iter().fold(0u32, |acc, &x| acc | x) == 0
 }
 
 fn fe_gte<const W: usize>(a: &Fe<W>, b: &Fe<W>) -> bool {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     for rev in 0..W {
         let idx = W - 1 - rev;
         let av = a.get(idx).copied().unwrap_or(0);
@@ -220,7 +224,15 @@ fn fe_gte<const W: usize>(a: &Fe<W>, b: &Fe<W>) -> bool {
     true
 }
 
+#[inline]
+const fn low_u32(val: u64) -> u32 {
+    let [b0, b1, b2, b3, ..] = val.to_le_bytes();
+    u32::from_le_bytes([b0, b1, b2, b3])
+}
+
 fn fe_add_raw<const W: usize>(a: &Fe<W>, b: &Fe<W>) -> (Fe<W>, u32) {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     let mut out = [0u32; W];
     let mut carry = 0u64;
     for idx in 0..W {
@@ -228,14 +240,16 @@ fn fe_add_raw<const W: usize>(a: &Fe<W>, b: &Fe<W>) -> (Fe<W>, u32) {
         let bv = u64::from(b.get(idx).copied().unwrap_or(0));
         let sum = av + bv + carry;
         if let Some(slot) = out.get_mut(idx) {
-            *slot = sum as u32;
+            *slot = low_u32(sum);
         }
         carry = sum >> 32;
     }
-    (out, carry as u32)
+    (out, low_u32(carry))
 }
 
 fn fe_sub_raw<const W: usize>(a: &Fe<W>, b: &Fe<W>) -> (Fe<W>, u32) {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     let mut out = [0u32; W];
     let mut borrow = 0u64;
     for idx in 0..W {
@@ -243,20 +257,22 @@ fn fe_sub_raw<const W: usize>(a: &Fe<W>, b: &Fe<W>) -> (Fe<W>, u32) {
         let bv = u64::from(b.get(idx).copied().unwrap_or(0)) + borrow;
         if av >= bv {
             if let Some(slot) = out.get_mut(idx) {
-                *slot = (av - bv) as u32;
+                *slot = low_u32(av - bv);
             }
             borrow = 0;
         } else {
             if let Some(slot) = out.get_mut(idx) {
-                *slot = ((1u64 << 32) + av - bv) as u32;
+                *slot = low_u32((1u64 << 32) + av - bv);
             }
             borrow = 1;
         }
     }
-    (out, borrow as u32)
+    (out, low_u32(borrow))
 }
 
 fn fe_add_mod<const W: usize>(a: &Fe<W>, b: &Fe<W>, m: &Fe<W>) -> Fe<W> {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     let (sum, carry) = fe_add_raw(a, b);
     if carry != 0 || fe_gte(&sum, m) {
         fe_sub_raw(&sum, m).0
@@ -266,6 +282,8 @@ fn fe_add_mod<const W: usize>(a: &Fe<W>, b: &Fe<W>, m: &Fe<W>) -> Fe<W> {
 }
 
 fn fe_sub_mod<const W: usize>(a: &Fe<W>, b: &Fe<W>, m: &Fe<W>) -> Fe<W> {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     let (diff, borrow) = fe_sub_raw(a, b);
     if borrow != 0 {
         fe_add_raw(&diff, m).0
@@ -274,53 +292,56 @@ fn fe_sub_mod<const W: usize>(a: &Fe<W>, b: &Fe<W>, m: &Fe<W>) -> Fe<W> {
     }
 }
 
-fn mont_mul<const W: usize>(a: &Fe<W>, b: &Fe<W>, m: &Fe<W>, m_dash: u32) -> Fe<W> {
-    let mut t = [0u32; W];
+fn mont_mul<const W: usize>(left: &Fe<W>, right: &Fe<W>, modulus: &Fe<W>, m_dash: u32) -> Fe<W> {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
+    let mut acc = [0u32; W];
     let mut top = 0u64;
-    for i in 0..W {
-        let ai = u64::from(a.get(i).copied().unwrap_or(0));
+    for outer in 0..W {
+        let left_limb = u64::from(left.get(outer).copied().unwrap_or(0));
         let mut carry = 0u64;
-        for j in 0..W {
-            let bj = u64::from(b.get(j).copied().unwrap_or(0));
-            let tj = u64::from(t.get(j).copied().unwrap_or(0));
-            let prod = ai * bj + tj + carry;
-            if let Some(slot) = t.get_mut(j) {
-                *slot = prod as u32;
+        for inner in 0..W {
+            let right_limb = u64::from(right.get(inner).copied().unwrap_or(0));
+            let acc_limb = u64::from(acc.get(inner).copied().unwrap_or(0));
+            let prod = left_limb * right_limb + acc_limb + carry;
+            if let Some(slot) = acc.get_mut(inner) {
+                *slot = low_u32(prod);
             }
             carry = prod >> 32;
         }
         let sum_top = top + carry;
-        let t_next = sum_top & 0xFFFF_FFFF;
-        let top2 = sum_top >> 32;
+        let acc_next = sum_top & 0xFFFF_FFFF;
+        let top_hi = sum_top >> 32;
 
-        let u = (t.first().copied().unwrap_or(0)).wrapping_mul(m_dash);
-        let u64v = u64::from(u);
-        let mut m_carry = (u64::from(t.first().copied().unwrap_or(0))
-            + u64v * u64::from(m.first().copied().unwrap_or(0)))
+        let factor = u64::from((acc.first().copied().unwrap_or(0)).wrapping_mul(m_dash));
+        let mut mod_carry = (u64::from(acc.first().copied().unwrap_or(0))
+            + factor * u64::from(modulus.first().copied().unwrap_or(0)))
             >> 32;
-        for j in 1..W {
-            let mj = u64::from(m.get(j).copied().unwrap_or(0));
-            let tj = u64::from(t.get(j).copied().unwrap_or(0));
-            let prod = tj + u64v * mj + m_carry;
-            if let Some(slot) = t.get_mut(j - 1) {
-                *slot = prod as u32;
+        for inner in 1..W {
+            let mod_limb = u64::from(modulus.get(inner).copied().unwrap_or(0));
+            let acc_limb = u64::from(acc.get(inner).copied().unwrap_or(0));
+            let prod = acc_limb + factor * mod_limb + mod_carry;
+            if let Some(slot) = acc.get_mut(inner - 1) {
+                *slot = low_u32(prod);
             }
-            m_carry = prod >> 32;
+            mod_carry = prod >> 32;
         }
-        let last = t_next + m_carry;
-        if let Some(slot) = t.get_mut(W - 1) {
-            *slot = last as u32;
+        let last_limb = acc_next + mod_carry;
+        if let Some(slot) = acc.get_mut(W - 1) {
+            *slot = low_u32(last_limb);
         }
-        top = top2 + (last >> 32);
+        top = top_hi + (last_limb >> 32);
     }
-    if top != 0 || fe_gte(&t, m) {
-        fe_sub_raw(&t, m).0
+    if top != 0 || fe_gte(&acc, modulus) {
+        fe_sub_raw(&acc, modulus).0
     } else {
-        t
+        acc
     }
 }
 
 fn mont_r2<const W: usize>(m: &Fe<W>) -> Fe<W> {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure((m.first().copied().unwrap_or(0) & 1) == 1, ());
     let mut cur = [0u32; W];
     if let Some(slot) = cur.get_mut(0) {
         *slot = 1;
@@ -340,6 +361,8 @@ fn fe_pow_mod<const W: usize>(
     m: &Fe<W>,
     m_dash: u32,
 ) -> Fe<W> {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     let mut res = *one_mont;
     let mut cur = *base_mont;
     for limb_idx in 0..W {
@@ -355,6 +378,8 @@ fn fe_pow_mod<const W: usize>(
 }
 
 fn fe_inv_mont<const W: usize>(a_mont: &Fe<W>, one_mont: &Fe<W>, m: &Fe<W>, m_dash: u32) -> Fe<W> {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure((m.first().copied().unwrap_or(0) & 1) == 1, ());
     let mut two = [0u32; W];
     if let Some(slot) = two.get_mut(0) {
         *slot = 2;
@@ -393,6 +418,8 @@ fn fe_from_be_bytes<const W: usize>(bytes: &[u8]) -> Result<Fe<W>, SecureBootErr
 }
 
 fn jac_double<const W: usize>(pt: &JacPoint<W>, p: &Fe<W>, pd: u32) -> JacPoint<W> {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     if fe_is_zero(&pt.z) {
         return *pt;
     }
@@ -430,22 +457,27 @@ fn jac_double<const W: usize>(pt: &JacPoint<W>, p: &Fe<W>, pd: u32) -> JacPoint<
     }
 }
 
-fn jac_add<const W: usize>(p1: &JacPoint<W>, p2: &JacPoint<W>, p: &Fe<W>, pd: u32) -> JacPoint<W> {
+fn jac_add<const W: usize>(
+    p1: &JacPoint<W>,
+    p2: &JacPoint<W>,
+    prime: &Fe<W>,
+    pd: u32,
+) -> JacPoint<W> {
     if fe_is_zero(&p1.z) {
         return *p2;
     }
     if fe_is_zero(&p2.z) {
         return *p1;
     }
-    let z1z1 = mont_mul(&p1.z, &p1.z, p, pd);
-    let z2z2 = mont_mul(&p2.z, &p2.z, p, pd);
-    let u1 = mont_mul(&p1.x, &z2z2, p, pd);
-    let u2 = mont_mul(&p2.x, &z1z1, p, pd);
-    let s1 = mont_mul(&p1.y, &mont_mul(&p2.z, &z2z2, p, pd), p, pd);
-    let s2 = mont_mul(&p2.y, &mont_mul(&p1.z, &z1z1, p, pd), p, pd);
+    let z1z1 = mont_mul(&p1.z, &p1.z, prime, pd);
+    let z2z2 = mont_mul(&p2.z, &p2.z, prime, pd);
+    let u1 = mont_mul(&p1.x, &z2z2, prime, pd);
+    let u2 = mont_mul(&p2.x, &z1z1, prime, pd);
+    let s1 = mont_mul(&p1.y, &mont_mul(&p2.z, &z2z2, prime, pd), prime, pd);
+    let s2 = mont_mul(&p2.y, &mont_mul(&p1.z, &z1z1, prime, pd), prime, pd);
     if u1 == u2 {
         return if s1 == s2 {
-            jac_double(p1, p, pd)
+            jac_double(p1, prime, pd)
         } else {
             JacPoint {
                 x: [0u32; W],
@@ -454,32 +486,23 @@ fn jac_add<const W: usize>(p1: &JacPoint<W>, p2: &JacPoint<W>, p: &Fe<W>, pd: u3
             }
         };
     }
-    let h = fe_sub_mod(&u2, &u1, p);
-    let h2 = fe_add_mod(&h, &h, p);
-    let i = mont_mul(&h2, &h2, p, pd);
-    let j = mont_mul(&h, &i, p, pd);
-    let s_diff = fe_sub_mod(&s2, &s1, p);
-    let r = fe_add_mod(&s_diff, &s_diff, p);
-    let v = mont_mul(&u1, &i, p, pd);
-    let v2 = fe_add_mod(&v, &v, p);
-    let x3 = fe_sub_mod(&fe_sub_mod(&mont_mul(&r, &r, p, pd), &j, p), &v2, p);
-    let s1j = mont_mul(&s1, &j, p, pd);
-    let y3 = fe_sub_mod(
-        &mont_mul(&r, &fe_sub_mod(&v, &x3, p), p, pd),
-        &fe_add_mod(&s1j, &s1j, p),
-        p,
-    );
-    let z12 = fe_add_mod(&p1.z, &p2.z, p);
-    let z3 = mont_mul(
-        &fe_sub_mod(
-            &fe_sub_mod(&mont_mul(&z12, &z12, p, pd), &z1z1, p),
-            &z2z2,
-            p,
-        ),
-        &h,
-        p,
-        pd,
-    );
+    let delta_u = fe_sub_mod(&u2, &u1, prime);
+    let double_du = fe_add_mod(&delta_u, &delta_u, prime);
+    let quad_du = mont_mul(&double_du, &double_du, prime, pd);
+    let cube_du = mont_mul(&delta_u, &quad_du, prime, pd);
+    let s_diff = fe_sub_mod(&s2, &s1, prime);
+    let slope = fe_add_mod(&s_diff, &s_diff, prime);
+    let u1_quad = mont_mul(&u1, &quad_du, prime, pd);
+    let two_u1_quad = fe_add_mod(&u1_quad, &u1_quad, prime);
+    let slope_sq = mont_mul(&slope, &slope, prime, pd);
+    let x3 = fe_sub_mod(&fe_sub_mod(&slope_sq, &cube_du, prime), &two_u1_quad, prime);
+    let s1_cube = mont_mul(&s1, &cube_du, prime, pd);
+    let y_term = mont_mul(&slope, &fe_sub_mod(&u1_quad, &x3, prime), prime, pd);
+    let y3 = fe_sub_mod(&y_term, &fe_add_mod(&s1_cube, &s1_cube, prime), prime);
+    let z_sum = fe_add_mod(&p1.z, &p2.z, prime);
+    let z_sq = mont_mul(&z_sum, &z_sum, prime, pd);
+    let z_mid = fe_sub_mod(&fe_sub_mod(&z_sq, &z1z1, prime), &z2z2, prime);
+    let z3 = mont_mul(&z_mid, &delta_u, prime, pd);
     JacPoint {
         x: x3,
         y: y3,
@@ -488,21 +511,22 @@ fn jac_add<const W: usize>(p1: &JacPoint<W>, p2: &JacPoint<W>, p: &Fe<W>, pd: u3
 }
 
 fn check_on_curve<const W: usize>(
-    qx_m: &Fe<W>,
-    qy_m: &Fe<W>,
+    x_mont: &Fe<W>,
+    y_mont: &Fe<W>,
     three_m: &Fe<W>,
     b_m: &Fe<W>,
     p: &Fe<W>,
     pd: u32,
 ) -> Result<(), SecureBootError> {
+    ensure(!fe_is_zero(p), SecureBootError::SignatureInvalid)?;
     ensure(
-        !fe_is_zero(qx_m) || !fe_is_zero(qy_m),
+        !fe_is_zero(x_mont) || !fe_is_zero(y_mont),
         SecureBootError::SignatureInvalid,
     )?;
-    let lhs = mont_mul(qy_m, qy_m, p, pd);
-    let x2 = mont_mul(qx_m, qx_m, p, pd);
-    let x3 = mont_mul(&x2, qx_m, p, pd);
-    let ax = mont_mul(three_m, qx_m, p, pd);
+    let lhs = mont_mul(y_mont, y_mont, p, pd);
+    let x2 = mont_mul(x_mont, x_mont, p, pd);
+    let x3 = mont_mul(&x2, x_mont, p, pd);
+    let ax = mont_mul(three_m, x_mont, p, pd);
     let rhs = fe_add_mod(&fe_sub_mod(&x3, &ax, p), b_m, p);
     ensure(lhs == rhs, SecureBootError::SignatureInvalid)?;
     Ok(())
@@ -516,6 +540,8 @@ fn shamir_mul<const W: usize>(
     p: &Fe<W>,
     pd: u32,
 ) -> JacPoint<W> {
+    let _ = ensure(W >= 6, ());
+    let _ = ensure(W <= 12, ());
     let g_plus_q = jac_add(g, q, p, pd);
     let mut acc = JacPoint {
         x: [0u32; W],
@@ -539,12 +565,19 @@ fn shamir_mul<const W: usize>(
     acc
 }
 
-fn verify_ecdsa_generic<const W: usize>(
+struct EcdsaInputs<const W: usize> {
+    qx: Fe<W>,
+    qy: Fe<W>,
+    r: Fe<W>,
+    s: Fe<W>,
+}
+
+fn parse_ecdsa_inputs<const W: usize>(
     curve: &CurveParams<W>,
     pubkey_xy: (&[u8], &[u8]),
-    digest: &[u8],
     sig_rs: (&[u8], &[u8]),
-) -> Result<(), SecureBootError> {
+) -> Result<EcdsaInputs<W>, SecureBootError> {
+    ensure(W >= 6 && W <= 12, SecureBootError::SignatureInvalid)?;
     let qx = fe_from_be_bytes::<W>(pubkey_xy.0)?;
     let qy = fe_from_be_bytes::<W>(pubkey_xy.1)?;
     ensure(
@@ -561,51 +594,73 @@ fn verify_ecdsa_generic<const W: usize>(
         !fe_is_zero(&s) && !fe_gte(&s, &curve.n),
         SecureBootError::SignatureInvalid,
     )?;
+    Ok(EcdsaInputs { qx, qy, r, s })
+}
 
-    let pd = mont_m_dash(curve.p.first().copied().unwrap_or(1));
-    let nd = mont_m_dash(curve.n.first().copied().unwrap_or(1));
-    let r2_p = mont_r2(&curve.p);
-    let r2_n = mont_r2(&curve.n);
-    let mut one = [0u32; W];
-    if let Some(slot) = one.get_mut(0) {
-        *slot = 1;
-    }
-    let one_p = mont_mul(&one, &r2_p, &curve.p, pd);
-    let one_n = mont_mul(&one, &r2_n, &curve.n, nd);
-
-    let mut three = [0u32; W];
-    if let Some(slot) = three.get_mut(0) {
-        *slot = 3;
-    }
-    let three_p = mont_mul(&three, &r2_p, &curve.p, pd);
-    let qx_m = mont_mul(&qx, &r2_p, &curve.p, pd);
-    let qy_m = mont_mul(&qy, &r2_p, &curve.p, pd);
-    let b_m = mont_mul(&curve.b, &r2_p, &curve.p, pd);
-    check_on_curve(&qx_m, &qy_m, &three_p, &b_m, &curve.p, pd)?;
-
+fn compute_ecdsa_scalars<const W: usize>(
+    n: &Fe<W>,
+    r: &Fe<W>,
+    s: &Fe<W>,
+    digest: &[u8],
+    one: &Fe<W>,
+) -> Result<(Fe<W>, Fe<W>), SecureBootError> {
+    ensure(!fe_is_zero(n), SecureBootError::SignatureInvalid)?;
+    ensure(!fe_is_zero(s), SecureBootError::SignatureInvalid)?;
+    let nd = mont_m_dash(n.first().copied().unwrap_or(1));
+    let r2_n = mont_r2(n);
+    let one_n = mont_mul(one, &r2_n, n, nd);
     let z_len = core::cmp::min(digest.len(), W * 4);
     let z_slice = digest
         .get(..z_len)
         .ok_or(SecureBootError::SignatureInvalid)?;
     let mut z = fe_from_be_bytes::<W>(z_slice)?;
-    if fe_gte(&z, &curve.n) {
-        z = fe_sub_raw(&z, &curve.n).0;
+    if fe_gte(&z, n) {
+        z = fe_sub_raw(&z, n).0;
     }
-    let s_m = mont_mul(&s, &r2_n, &curve.n, nd);
-    let w_m = fe_inv_mont(&s_m, &one_n, &curve.n, nd);
-    let z_m = mont_mul(&z, &r2_n, &curve.n, nd);
-    let r_m = mont_mul(&r, &r2_n, &curve.n, nd);
-    let u1 = mont_mul(&mont_mul(&z_m, &w_m, &curve.n, nd), &one, &curve.n, nd);
-    let u2 = mont_mul(&mont_mul(&r_m, &w_m, &curve.n, nd), &one, &curve.n, nd);
+    let s_m = mont_mul(s, &r2_n, n, nd);
+    let w_m = fe_inv_mont(&s_m, &one_n, n, nd);
+    let z_m = mont_mul(&z, &r2_n, n, nd);
+    let r_m = mont_mul(r, &r2_n, n, nd);
+    let u1 = mont_mul(&mont_mul(&z_m, &w_m, n, nd), one, n, nd);
+    let u2 = mont_mul(&mont_mul(&r_m, &w_m, n, nd), one, n, nd);
+    ensure(!fe_is_zero(&w_m), SecureBootError::SignatureInvalid)?;
+    Ok((u1, u2))
+}
 
+fn verify_ecdsa_generic<const W: usize>(
+    curve: &CurveParams<W>,
+    pubkey_xy: (&[u8], &[u8]),
+    digest: &[u8],
+    sig_rs: (&[u8], &[u8]),
+) -> Result<(), SecureBootError> {
+    let inputs = parse_ecdsa_inputs::<W>(curve, pubkey_xy, sig_rs)?;
+    ensure(!fe_is_zero(&curve.p), SecureBootError::SignatureInvalid)?;
+    let pd = mont_m_dash(curve.p.first().copied().unwrap_or(1));
+    let r2_p = mont_r2(&curve.p);
+    let mut one = [0u32; W];
+    if let Some(slot) = one.get_mut(0) {
+        *slot = 1;
+    }
+    let one_p = mont_mul(&one, &r2_p, &curve.p, pd);
+    let mut three = [0u32; W];
+    if let Some(slot) = three.get_mut(0) {
+        *slot = 3;
+    }
+    let three_p = mont_mul(&three, &r2_p, &curve.p, pd);
+    let x_mont = mont_mul(&inputs.qx, &r2_p, &curve.p, pd);
+    let y_mont = mont_mul(&inputs.qy, &r2_p, &curve.p, pd);
+    let b_m = mont_mul(&curve.b, &r2_p, &curve.p, pd);
+    check_on_curve(&x_mont, &y_mont, &three_p, &b_m, &curve.p, pd)?;
+
+    let (u1, u2) = compute_ecdsa_scalars(&curve.n, &inputs.r, &inputs.s, digest, &one)?;
     let g_pt = JacPoint {
         x: mont_mul(&curve.gx, &r2_p, &curve.p, pd),
         y: mont_mul(&curve.gy, &r2_p, &curve.p, pd),
         z: one_p,
     };
     let q_pt = JacPoint {
-        x: qx_m,
-        y: qy_m,
+        x: x_mont,
+        y: y_mont,
         z: one_p,
     };
     let res = shamir_mul(&g_pt, &q_pt, &u1, &u2, &curve.p, pd);
@@ -617,7 +672,7 @@ fn verify_ecdsa_generic<const W: usize>(
     if fe_gte(&rx, &curve.n) {
         rx = fe_sub_raw(&rx, &curve.n).0;
     }
-    ensure(rx == r, SecureBootError::SignatureInvalid)?;
+    ensure(rx == inputs.r, SecureBootError::SignatureInvalid)?;
     Ok(())
 }
 
@@ -627,6 +682,10 @@ pub struct SoftwareEcdsaP192;
 
 impl SoftwareEcdsaP192 {
     /// Verifies a NIST P-192 ECDSA signature `(r, s)` over `digest` (`32` B).
+    ///
+    /// Expects big-endian byte order for `pubkey` (`Qx[24] || Qy[24]`),
+    /// `digest` (big-endian SHA-256 truncated to its leftmost `24` bytes per
+    /// FIPS 186-4 / RFC 6979), and `sig` (`r[24] || s[24]`).
     ///
     /// # Errors
     ///
@@ -638,6 +697,9 @@ impl SoftwareEcdsaP192 {
         digest: &[u8; 32],
         sig: &[u8; 48],
     ) -> Result<(), SecureBootError> {
+        ensure(pubkey.len() == 48, SecureBootError::SignatureInvalid)?;
+        ensure(digest.len() == 32, SecureBootError::SignatureInvalid)?;
+        ensure(sig.len() == 48, SecureBootError::SignatureInvalid)?;
         let qx = pubkey.get(..24).ok_or(SecureBootError::SignatureInvalid)?;
         let qy = pubkey
             .get(24..48)
@@ -655,6 +717,9 @@ pub struct SoftwareEcdsaP384;
 impl SoftwareEcdsaP384 {
     /// Verifies a NIST P-384 ECDSA signature `(r, s)` over `digest` (`48` B).
     ///
+    /// Expects big-endian byte order for `pubkey` (`Qx[48] || Qy[48]`),
+    /// `digest` (big-endian SHA-384), and `sig` (`r[48] || s[48]`).
+    ///
     /// # Errors
     ///
     /// Returns [`SecureBootError::SignatureInvalid`] on non-canonical inputs,
@@ -665,6 +730,9 @@ impl SoftwareEcdsaP384 {
         digest: &[u8; 48],
         sig: &[u8; 96],
     ) -> Result<(), SecureBootError> {
+        ensure(pubkey.len() == 96, SecureBootError::SignatureInvalid)?;
+        ensure(digest.len() == 48, SecureBootError::SignatureInvalid)?;
+        ensure(sig.len() == 96, SecureBootError::SignatureInvalid)?;
         let qx = pubkey.get(..48).ok_or(SecureBootError::SignatureInvalid)?;
         let qy = pubkey
             .get(48..96)
@@ -676,11 +744,17 @@ impl SoftwareEcdsaP384 {
 }
 
 /// Verifies a NIST P-256 ECDSA signature `(r, s)` over `digest` (`32` B).
+///
+/// Expects big-endian byte order for `pubkey` (`Qx[32] || Qy[32]`),
+/// `digest` (big-endian SHA-256), and `sig` (`r[32] || s[32]`).
 pub(crate) fn verify_p256_ecdsa(
     pubkey: &[u8; 64],
     digest: &[u8; 32],
     sig: &[u8; 64],
 ) -> Result<(), SecureBootError> {
+    ensure(pubkey.len() == 64, SecureBootError::SignatureInvalid)?;
+    ensure(digest.len() == 32, SecureBootError::SignatureInvalid)?;
+    ensure(sig.len() == 64, SecureBootError::SignatureInvalid)?;
     let qx = pubkey.get(..32).ok_or(SecureBootError::SignatureInvalid)?;
     let qy = pubkey
         .get(32..64)
@@ -767,6 +841,114 @@ mod tests {
         max_r[..48].fill(0xFF);
         assert_eq!(
             SoftwareEcdsaP384.verify_p384(&P384_G_PUBKEY, &digest, &max_r),
+            Err(SecureBootError::SignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn p192_rfc6979_sha256_kat_verifies_and_rejects_tamper() {
+        // RFC 6979 Section A.2.3 (ECDSA, NIST P-192, SHA-256, msg = "sample").
+        let mut sha = crate::image_verify::Sha256::new();
+        sha.update(b"sample");
+        let digest = sha.finalize();
+        let pubkey: [u8; 48] = [
+            // Ux
+            0xac, 0x2c, 0x77, 0xf5, 0x29, 0xf9, 0x16, 0x89, 0xfe, 0xa0, 0xea, 0x5e, 0xfe, 0xc7,
+            0xf2, 0x10, 0xd8, 0xee, 0xa0, 0xb9, 0xe0, 0x47, 0xed, 0x56, // Uy
+            0x3b, 0xc7, 0x23, 0xe5, 0x76, 0x70, 0xbd, 0x48, 0x87, 0xeb, 0xc7, 0x32, 0xc5, 0x23,
+            0x06, 0x3d, 0x0a, 0x7c, 0x95, 0x7b, 0xc9, 0x7c, 0x1c, 0x43,
+        ];
+        let sig: [u8; 48] = [
+            // r
+            0x4b, 0x0b, 0x8c, 0xe9, 0x8a, 0x92, 0x86, 0x6a, 0x28, 0x20, 0xe2, 0x0a, 0xa6, 0xb7,
+            0x5b, 0x56, 0x38, 0x2e, 0x0f, 0x9b, 0xfd, 0x5e, 0xcb, 0x55, // s
+            0xcc, 0xdb, 0x00, 0x69, 0x26, 0xea, 0x95, 0x65, 0xcb, 0xad, 0xc8, 0x40, 0x82, 0x9d,
+            0x8c, 0x38, 0x4e, 0x06, 0xde, 0x1f, 0x1e, 0x38, 0x1b, 0x85,
+        ];
+        assert_eq!(
+            SoftwareEcdsaP192.verify_p192(&pubkey, &digest, &sig),
+            Ok(())
+        );
+
+        let mut bad_r = sig;
+        bad_r[0] ^= 0x01;
+        assert_eq!(
+            SoftwareEcdsaP192.verify_p192(&pubkey, &digest, &bad_r),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        let mut bad_s = sig;
+        bad_s[24] ^= 0x01;
+        assert_eq!(
+            SoftwareEcdsaP192.verify_p192(&pubkey, &digest, &bad_s),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        let mut bad_pk = pubkey;
+        bad_pk[0] ^= 0x01;
+        assert_eq!(
+            SoftwareEcdsaP192.verify_p192(&bad_pk, &digest, &sig),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 0x01;
+        assert_eq!(
+            SoftwareEcdsaP192.verify_p192(&pubkey, &bad_digest, &sig),
+            Err(SecureBootError::SignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn p384_rfc6979_sha384_kat_verifies_and_rejects_tamper() {
+        // RFC 6979 Section A.2.6 (ECDSA, NIST P-384, SHA-384, msg = "sample").
+        let digest = crate::secure_boot_v1::sha384_digest(b"sample").unwrap();
+        let pubkey: [u8; 96] = [
+            // Ux
+            0xec, 0x3a, 0x4e, 0x41, 0x5b, 0x4e, 0x19, 0xa4, 0x56, 0x86, 0x18, 0x02, 0x9f, 0x42,
+            0x7f, 0xa5, 0xda, 0x9a, 0x8b, 0xc4, 0xae, 0x92, 0xe0, 0x2e, 0x06, 0xaa, 0xe5, 0x28,
+            0x6b, 0x30, 0x0c, 0x64, 0xde, 0xf8, 0xf0, 0xea, 0x90, 0x55, 0x86, 0x60, 0x64, 0xa2,
+            0x54, 0x51, 0x54, 0x80, 0xbc, 0x13, // Uy
+            0x80, 0x15, 0xd9, 0xb7, 0x2d, 0x7d, 0x57, 0x24, 0x4e, 0xa8, 0xef, 0x9a, 0xc0, 0xc6,
+            0x21, 0x89, 0x67, 0x08, 0xa5, 0x93, 0x67, 0xf9, 0xdf, 0xb9, 0xf5, 0x4c, 0xa8, 0x4b,
+            0x3f, 0x1c, 0x9d, 0xb1, 0x28, 0x8b, 0x23, 0x1c, 0x3a, 0xe0, 0xd4, 0xfe, 0x73, 0x44,
+            0xfd, 0x25, 0x33, 0x26, 0x47, 0x20,
+        ];
+        let sig: [u8; 96] = [
+            // r
+            0x94, 0xed, 0xbb, 0x92, 0xa5, 0xec, 0xb8, 0xaa, 0xd4, 0x73, 0x6e, 0x56, 0xc6, 0x91,
+            0x91, 0x6b, 0x3f, 0x88, 0x14, 0x06, 0x66, 0xce, 0x9f, 0xa7, 0x3d, 0x64, 0xc4, 0xea,
+            0x95, 0xad, 0x13, 0x3c, 0x81, 0xa6, 0x48, 0x15, 0x2e, 0x44, 0xac, 0xf9, 0x6e, 0x36,
+            0xdd, 0x1e, 0x80, 0xfa, 0xbe, 0x46, // s
+            0x99, 0xef, 0x4a, 0xeb, 0x15, 0xf1, 0x78, 0xce, 0xa1, 0xfe, 0x40, 0xdb, 0x26, 0x03,
+            0x13, 0x8f, 0x13, 0x0e, 0x74, 0x0a, 0x19, 0x62, 0x45, 0x26, 0x20, 0x3b, 0x63, 0x51,
+            0xd0, 0xa3, 0xa9, 0x4f, 0xa3, 0x29, 0xc1, 0x45, 0x78, 0x6e, 0x67, 0x9e, 0x7b, 0x82,
+            0xc7, 0x1a, 0x38, 0x62, 0x8a, 0xc8,
+        ];
+        assert_eq!(
+            SoftwareEcdsaP384.verify_p384(&pubkey, &digest, &sig),
+            Ok(())
+        );
+
+        let mut bad_r = sig;
+        bad_r[0] ^= 0x01;
+        assert_eq!(
+            SoftwareEcdsaP384.verify_p384(&pubkey, &digest, &bad_r),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        let mut bad_s = sig;
+        bad_s[48] ^= 0x01;
+        assert_eq!(
+            SoftwareEcdsaP384.verify_p384(&pubkey, &digest, &bad_s),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        let mut bad_pk = pubkey;
+        bad_pk[0] ^= 0x01;
+        assert_eq!(
+            SoftwareEcdsaP384.verify_p384(&bad_pk, &digest, &sig),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        let mut bad_digest = digest;
+        bad_digest[0] ^= 0x01;
+        assert_eq!(
+            SoftwareEcdsaP384.verify_p384(&pubkey, &bad_digest, &sig),
             Err(SecureBootError::SignatureInvalid)
         );
     }

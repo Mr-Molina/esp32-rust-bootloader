@@ -1,18 +1,26 @@
 //! Generation 1 hardware HAL backend (`ESP32`: `DPORT`, `RTC_CNTL`, `GPIO16`).
 
-use crate::soc::{ensure, SocProfile, ESP32_PROFILE};
+use crate::soc::ensure;
+use crate::soc::HalGeneration;
+use crate::soc::SocProfile;
+use crate::soc::ESP32_PROFILE;
 
 /// `RTC_CNTL_WDTWPROTECT_REG` unlock key.
 pub const WDT_UNLOCK_KEY: u32 = 0x50D8_3AA1;
-
 /// `DPORT_APPCPU_CTRL_A_REG` (`ESP32`).
 pub const DPORT_APPCPU_CTRL_A_REG: u32 = 0x3FF0_002C;
 /// `DPORT_APPCPU_CTRL_B_REG` (`ESP32`).
 pub const DPORT_APPCPU_CTRL_B_REG: u32 = 0x3FF0_0030;
 /// `DPORT_PRO_CACHE_CTRL_REG` (`ESP32`).
 pub const DPORT_PRO_CACHE_CTRL_REG: u32 = 0x3FF0_0040;
+/// `DPORT_PRO_CACHE_CTRL1_REG` (`ESP32`).
+pub const DPORT_PRO_CACHE_CTRL1_REG: u32 = 0x3FF0_0044;
 /// `DPORT_APP_CACHE_CTRL_REG` (`ESP32`).
 pub const DPORT_APP_CACHE_CTRL_REG: u32 = 0x3FF0_0058;
+/// `DPORT_APP_CACHE_CTRL1_REG` (`ESP32`).
+pub const DPORT_APP_CACHE_CTRL1_REG: u32 = 0x3FF0_005C;
+/// `DPORT_PRO_CACHE_MASK_DROM0` (`BIT4`) plus `IRAM0`/`IRAM1`/`IROM0`/`DRAM1`.
+pub const DPORT_CACHE_MASK_FLASH_BITS: u32 = 0x1F;
 /// `DPORT_PRO_MMU_TABLE_BASE` (`ESP32`).
 pub const DPORT_PRO_MMU_TABLE_BASE: u32 = 0x3FF1_0000;
 /// `DPORT_APP_MMU_TABLE_BASE` (`ESP32`).
@@ -36,6 +44,38 @@ pub trait Gen1MmioBus {
     fn write_u32(&mut self, addr: u32, val: u32);
 }
 
+/// Bare-metal volatile MMIO bus for `Gen1Esp32Hal`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Gen1VolatileBus;
+
+impl Gen1MmioBus for Gen1VolatileBus {
+    fn read_u32(&self, addr: u32) -> u32 {
+        if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
+            return 0;
+        }
+        // DEVIATION R9-1: Volatile MMIO read for bare-metal Gen1 HAL.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Raw pointer cast to verified ESP32 MMIO address.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: ESP32 peripherals are memory-mapped at fixed MMIO addresses.
+        // SAFETY: `addr` is non-zero and 4-byte aligned in ESP32 DPORT/APB MMIO.
+        unsafe { core::ptr::read_volatile(addr as *const u32) }
+    }
+
+    fn write_u32(&mut self, addr: u32, val: u32) {
+        if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
+            return;
+        }
+        // DEVIATION R9-1: Volatile MMIO write for bare-metal Gen1 HAL.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Raw pointer cast to verified ESP32 MMIO address.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: ESP32 peripherals are memory-mapped at fixed MMIO addresses.
+        // SAFETY: `addr` is non-zero and 4-byte aligned in ESP32 DPORT/APB MMIO.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+    }
+}
+
 /// Generation 1 (`ESP32`) hardware driver parameterized over [`Gen1MmioBus`].
 pub struct Gen1Esp32Hal<B: Gen1MmioBus> {
     bus: B,
@@ -48,6 +88,10 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
     /// # Errors
     /// Returns an error if `profile` is not dual-core ESP32.
     pub fn new(bus: B, profile: SocProfile) -> Result<Self, &'static str> {
+        ensure(
+            profile.hal_gen == HalGeneration::Gen1Esp32,
+            "gen1 requires Gen1Esp32 profile",
+        )?;
         ensure(profile.is_dual_core, "gen1 requires dual-core ESP32")?;
         ensure(profile.uart0_base != 0, "invalid uart0_base")?;
         Ok(Self { bus, profile })
@@ -93,6 +137,26 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
         ensure(self.profile.io_mux_base != 0, "invalid io_mux_base")?;
         self.bus.write_u32(GPIO_OUT_W1TS_REG, 1 << 16);
         self.bus.write_u32(GPIO_ENABLE_W1TS_REG, 1 << 16);
+        Ok(())
+    }
+
+    /// Unmasks PRO and APP flash cache windows in `DPORT_*_CACHE_CTRL1_REG`.
+    ///
+    /// # Errors
+    /// Returns an error if `cache_mmu_base` is invalid.
+    pub fn unmask_flash_cache(&mut self) -> Result<(), &'static str> {
+        ensure(self.profile.cache_mmu_base != 0, "invalid cache_mmu_base")?;
+        ensure(DPORT_CACHE_MASK_FLASH_BITS == 0x1F, "invalid mask bits")?;
+        let pro_val = self.bus.read_u32(DPORT_PRO_CACHE_CTRL1_REG);
+        self.bus.write_u32(
+            DPORT_PRO_CACHE_CTRL1_REG,
+            pro_val & !DPORT_CACHE_MASK_FLASH_BITS,
+        );
+        let app_val = self.bus.read_u32(DPORT_APP_CACHE_CTRL1_REG);
+        self.bus.write_u32(
+            DPORT_APP_CACHE_CTRL1_REG,
+            app_val & !DPORT_CACHE_MASK_FLASH_BITS,
+        );
         Ok(())
     }
 
@@ -154,6 +218,10 @@ pub fn validate_gen1_profile() -> Result<(), &'static str> {
         ESP32_PROFILE.chip_id == 0x0000,
         "esp32 chip_id must be 0x0000",
     )?;
+    ensure(
+        ESP32_PROFILE.hal_gen == HalGeneration::Gen1Esp32,
+        "esp32 hal_gen must be Gen1Esp32",
+    )?;
     Ok(())
 }
 
@@ -197,8 +265,12 @@ mod tests {
     }
 
     impl Gen1MmioBus for MockGen1Bus {
-        fn read_u32(&self, _addr: u32) -> u32 {
-            0
+        fn read_u32(&self, addr: u32) -> u32 {
+            if addr == DPORT_PRO_CACHE_CTRL1_REG || addr == DPORT_APP_CACHE_CTRL1_REG {
+                0x3F
+            } else {
+                0
+            }
         }
 
         fn write_u32(&mut self, addr: u32, val: u32) {
@@ -210,17 +282,23 @@ mod tests {
     }
 
     #[test]
-    fn gen1_hal_holds_app_cpu_unlocks_wdt_and_maps_both_cores() {
+    fn gen1_hal_holds_app_cpu_unlocks_wdt_unmasks_cache_and_maps_both_cores() {
+        validate_gen1_profile().expect("gen1 profile");
         let mut hal = Gen1Esp32Hal::new(MockGen1Bus::new(), ESP32_PROFILE).expect("gen1 init");
         hal.hold_secondary_core_in_reset().expect("hold app cpu");
         hal.disable_watchdogs().expect("disable wdt");
         hal.isolate_psram_cs().expect("gpio16");
+        hal.unmask_flash_cache().expect("unmask");
         hal.map_cache_window(0x3F40_0000, 0x0001_0000, 1)
             .expect("map mmu");
+        hal.write_breadcrumb(0xB007_0001).expect("breadcrumb");
         let bus = hal.into_bus();
         assert!(bus.writes[..bus.count].contains(&(DPORT_APPCPU_CTRL_A_REG, 1)));
         assert!(bus.writes[..bus.count].contains(&(RTC_CNTL_WDTWPROTECT_REG, WDT_UNLOCK_KEY)));
         assert!(bus.writes[..bus.count].contains(&(GPIO_OUT_W1TS_REG, 1 << 16)));
+        assert!(bus.writes[..bus.count].contains(&(DPORT_PRO_CACHE_CTRL1_REG, 0x20)));
+        assert!(bus.writes[..bus.count].contains(&(DPORT_APP_CACHE_CTRL1_REG, 0x20)));
+        assert!(bus.writes[..bus.count].contains(&(RTC_CNTL_STORE0_REG, 0xB007_0001)));
         assert!(bus.writes[..bus.count]
             .iter()
             .any(|&(a, _)| a == DPORT_PRO_MMU_TABLE_BASE + 0x40 * 4));

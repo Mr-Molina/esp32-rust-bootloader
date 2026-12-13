@@ -2,6 +2,13 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-13 18:19 | Antigravity (IDE) | [esp32-rust-bootloader] Full P0-P2 ESP-IDF v5.5 Parity Remediation & 27-Target Certification
+**Scope**: Remediated all P0/P1/P2 audit defects across 32 files (bootloader + xtask): encrypted boot order, DROM0 unmask, two-phase brownout-atomic flash encryption, safe deep-sleep RTC retain, SBv1 AES-256-ECB+SHA-512, SBv2 ECDSA v3 (P-192/P-256/P-384) + RFC 6979 KATs, 9-SoC Mask ROM/HAL/eFuse/SHA/RSA/ECC/RNG/clock/MPU/console wiring, and xtask hardening.
+- **Key Outcomes**:
+  - All 380 unit tests, cargo fmt --check, RUSTFLAGS=-D warnings build, strict pedantic clippy, google_rust_audit --strict (0/0), independent challenger sign-off, and 27/27 live chip/profile builds (ESP32 default 26,512 B, 0 warnings, 0 GCC tags) passed.
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: All 32 source edits committed and synced to origin/main. Next hardware step: flash and boot-test real ESP32-family silicon or QEMU targets when hardware or emulators are available.
+
 ## 2026-12-13 15:26 | Antigravity (IDE) | [esp32-rust-bootloader] All-Scenario ESP-IDF v5.5 Bootloader Parity (Plans 1-5)
 **Scope**: Implemented and verified Plans 1-5 across all nine ESP-IDF v5.5 SoCs, HAL generations Gen1-Gen4, HW crypto, SBv1/v2, Flash Encryption MMAP, and multi-arch xtask.
 - **Key Outcomes**:

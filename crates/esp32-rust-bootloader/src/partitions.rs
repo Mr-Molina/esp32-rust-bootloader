@@ -31,11 +31,12 @@
 //!   for its image fails only that candidate, not the whole table.
 
 use crate::rom_boundary::{
-    AlignedBounce64, EfuseControl, FlashError, FlashIo, SecureBootMode, MAX_ROM_FLASH_SIZE,
+    AlignedBounce64, EfuseControl, FlashError, FlashIo, RevokePolicy, SecureBootMode,
+    MAX_ROM_FLASH_SIZE,
 };
 use crate::secure_boot::{
-    hash_flash_span, verify_v2_signature_sector, RsaModExp, SecureBootError,
-    SECURE_BOOT_SIG_SECTOR_BYTES,
+    verify_v2_signature_sector_for_span, verify_v2_signature_sector_slots_for_span, RsaModExp,
+    SecureBootError, SECURE_BOOT_SIG_SECTOR_BYTES,
 };
 
 /// Flash offset of the primary partition table (`0x8000`).
@@ -781,11 +782,64 @@ fn verify_partition_layout(
     Ok(())
 }
 
-/// Verifies a Secure Boot v2 signature sector for the 4 KiB partition table.
+/// Verifies a Secure Boot v2 signature sector for the 4 KiB partition table
+/// stored at `part_offset`.
 ///
-/// Hashes `4096` bytes starting at [`PARTITION_TABLE_OFFSET`] (`0x8000`) and
-/// checks the signature block at `sig_offset` against eFuse BLK2 when
-/// [`SecureBootMode::V2`] is active.
+/// Hashes `4096` bytes starting at `part_offset` (SHA-256 or SHA-384 as
+/// required by the signature block) and checks the signature block at
+/// `sig_offset` against eFuse key digest slots when [`SecureBootMode::V2`] is
+/// active.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if `part_offset` or `sig_offset` is not 4 KiB
+/// aligned, reading flash fails, or signature verification fails.
+pub fn verify_partition_table_v2_signature_at<F, E, R>(
+    flash: &mut F,
+    efuse: &mut E,
+    rsa: &mut R,
+    part_offset: u32,
+    sig_offset: u32,
+) -> Result<(), SecureBootError>
+where
+    F: FlashIo,
+    E: EfuseControl,
+    R: RsaModExp,
+{
+    crate::soc::ensure(
+        part_offset.is_multiple_of(0x1000),
+        SecureBootError::OutOfBounds,
+    )?;
+    crate::soc::ensure(
+        sig_offset.is_multiple_of(0x1000),
+        SecureBootError::OutOfBounds,
+    )?;
+    if efuse.read_secure_boot_mode() != SecureBootMode::V2 {
+        return Ok(());
+    }
+    let span = (part_offset, SECURE_BOOT_SIG_SECTOR_BYTES);
+    let slots = efuse.read_secure_boot_v2_slots();
+    if slots.iter().any(|s| s.active) {
+        verify_v2_signature_sector_slots_for_span(
+            flash,
+            efuse,
+            rsa,
+            span,
+            sig_offset,
+            RevokePolicy::Conservative,
+        )
+    } else {
+        let mut key_digest = [0u8; 32];
+        efuse.read_secure_boot_key_digest(&mut key_digest);
+        verify_v2_signature_sector_for_span(flash, rsa, span, sig_offset, &key_digest)
+    }
+}
+
+/// Verifies a Secure Boot v2 signature sector for the 4 KiB partition table at
+/// [`PARTITION_TABLE_OFFSET`] (`0x8000`).
+///
+/// Delegates to [`verify_partition_table_v2_signature_at`] with
+/// [`PARTITION_TABLE_OFFSET`].
 ///
 /// # Errors
 ///
@@ -802,14 +856,7 @@ where
     E: EfuseControl,
     R: RsaModExp,
 {
-    if efuse.read_secure_boot_mode() != SecureBootMode::V2 {
-        return Ok(());
-    }
-    let mut key_digest = [0u8; 32];
-    efuse.read_secure_boot_key_digest(&mut key_digest);
-    let table_digest =
-        hash_flash_span(flash, PARTITION_TABLE_OFFSET, SECURE_BOOT_SIG_SECTOR_BYTES)?;
-    verify_v2_signature_sector(flash, rsa, sig_offset, &key_digest, &table_digest)
+    verify_partition_table_v2_signature_at(flash, efuse, rsa, PARTITION_TABLE_OFFSET, sig_offset)
 }
 
 #[cfg(test)]
@@ -1472,5 +1519,87 @@ mod tests {
         assert_eq!(layout.data_partitions().len(), 1);
         assert_eq!(&layout.data_partitions()[0].label[..3], b"nvs");
         assert_eq!(layout.factory.map(|s| s.offset), Some(0x2_0000));
+    }
+
+    #[test]
+    fn verify_partition_table_v2_signature_at_custom_offset_hashes_part_offset() {
+        let mut flash = MockFlash::<16>::new();
+        let mut table = [0xFFu8; 64];
+        let factory = make_entry(PART_TYPE_APP, PART_SUBTYPE_FACTORY, 0x2_0000, 0x10_0000);
+        let md5 = encode_md5_entry(&factory);
+        table[0..32].copy_from_slice(&factory);
+        table[32..64].copy_from_slice(&md5);
+        flash.write_raw(0xD000, &table).expect("write table 0xD000");
+
+        // Build ESP-IDF v5.5 version 0x03 P-256 signature block over [0xD000..0xE000).
+        let digest: [u8; 32] = [
+            0xe3, 0x58, 0x31, 0xe3, 0xff, 0x3e, 0x27, 0x36, 0x86, 0xd0, 0x2c, 0x85, 0xa9, 0x99,
+            0x3d, 0x1a, 0x40, 0x12, 0xd2, 0xd3, 0xd4, 0x86, 0xbe, 0xdc, 0x8a, 0x66, 0x9f, 0x08,
+            0x9e, 0xcd, 0xe6, 0xba,
+        ];
+        let qx_be: [u8; 32] = [
+            0x60, 0xfe, 0xd4, 0xba, 0x25, 0x5a, 0x9d, 0x31, 0xc9, 0x61, 0xeb, 0x74, 0xc6, 0x35,
+            0x6d, 0x68, 0xc0, 0x49, 0xb8, 0x92, 0x3b, 0x61, 0xfa, 0x6c, 0xe6, 0x69, 0x62, 0x2e,
+            0x60, 0xf2, 0x9f, 0xb6,
+        ];
+        let qy_be: [u8; 32] = [
+            0x79, 0x03, 0xfe, 0x10, 0x08, 0xb8, 0xbc, 0x99, 0xa4, 0x1a, 0xe9, 0xe9, 0x56, 0x28,
+            0xbc, 0x64, 0xf2, 0xf1, 0xb2, 0x0c, 0x2d, 0x7e, 0x9f, 0x51, 0x77, 0xa3, 0xc2, 0x94,
+            0xd4, 0x46, 0x22, 0x99,
+        ];
+        let r_be: [u8; 32] = [
+            0x55, 0x16, 0x60, 0x97, 0x0e, 0xa2, 0xe8, 0x53, 0x7f, 0x7d, 0x8a, 0xac, 0xb0, 0x79,
+            0xcf, 0x0f, 0xad, 0x90, 0xb2, 0x57, 0x7d, 0x1d, 0xf4, 0xef, 0x74, 0xbd, 0x82, 0x19,
+            0x22, 0x70, 0x85, 0x89,
+        ];
+        let s_be: [u8; 32] = [
+            0x93, 0x4a, 0xb3, 0x6c, 0x25, 0xce, 0xde, 0xfc, 0x95, 0x51, 0xd2, 0x3b, 0xb0, 0xeb,
+            0x04, 0xcf, 0x97, 0xd6, 0x9e, 0xfc, 0x0e, 0x07, 0xbd, 0xcf, 0x28, 0xe9, 0x77, 0xa7,
+            0x69, 0x15, 0x70, 0x1c,
+        ];
+        let mut sig_blk = [0u8; crate::secure_boot::SECURE_BOOT_V2_SIG_BLOCK_BYTES];
+        sig_blk[0] = crate::secure_boot::SECURE_BOOT_V2_MAGIC;
+        sig_blk[1] = crate::secure_boot::SECURE_BOOT_V2_ECDSA_VERSION;
+        sig_blk[2] = crate::secure_boot::SECURE_BOOT_V2_SHA256;
+        sig_blk[4..36].copy_from_slice(&digest);
+        sig_blk[36] = 2;
+        sig_blk[37..69].copy_from_slice(&qx_be);
+        sig_blk[37..69].reverse();
+        sig_blk[69..101].copy_from_slice(&qy_be);
+        sig_blk[69..101].reverse();
+        sig_blk[101..133].copy_from_slice(&r_be);
+        sig_blk[101..133].reverse();
+        sig_blk[133..165].copy_from_slice(&s_be);
+        sig_blk[133..165].reverse();
+        let crc = crate::secure_boot::crc32_ieee(&sig_blk[..1196]).to_le_bytes();
+        sig_blk[1196..1200].copy_from_slice(&crc);
+        flash.write_raw(0xE000, &sig_blk).expect("write sig 0xE000");
+
+        let mut sha = crate::image_verify::Sha256::new();
+        sha.update(&sig_blk[36..101]);
+        let mut efuse = crate::rom_boundary::MockEfuse::new();
+        efuse.secure_boot_mode = SecureBootMode::V2;
+        efuse.secure_boot_key_digest = sha.finalize();
+        let mut rsa = crate::secure_boot::SoftwareRsa;
+
+        assert_eq!(
+            verify_partition_table_v2_signature_at(
+                &mut flash, &mut efuse, &mut rsa, 0xD000, 0xE000
+            ),
+            Ok(())
+        );
+        // Legacy default 0x8000 offset must fail with DigestMismatch.
+        assert_eq!(
+            verify_partition_table_v2_signature(&mut flash, &mut efuse, &mut rsa, 0xE000),
+            Err(SecureBootError::DigestMismatch)
+        );
+        // Flipping a byte inside [0xD000..0xE000) must fail with DigestMismatch.
+        flash.write_raw(0xD010, &[0x00]).expect("tamper table");
+        assert_eq!(
+            verify_partition_table_v2_signature_at(
+                &mut flash, &mut efuse, &mut rsa, 0xD000, 0xE000
+            ),
+            Err(SecureBootError::DigestMismatch)
+        );
     }
 }

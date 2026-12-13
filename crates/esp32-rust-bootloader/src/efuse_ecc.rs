@@ -19,7 +19,7 @@ pub enum EfuseError {
     KeyManagerRecoveryFailed,
 }
 
-/// Active SoC Flash Encryption counter and key-management scheme.
+/// Active `SoC` Flash Encryption counter and key-management scheme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashCryptScheme {
     /// ESP32 AES-256 with 7-bit `FLASH_CRYPT_CNT`.
@@ -57,7 +57,8 @@ pub fn encode_efuse_esp32_3_4(
                 *slot = byte;
             }
             xor_val ^= byte;
-            mul_val += (i as u32 + 1) * byte.count_ones();
+            let weight = u32::try_from(i).map_err(|_| EfuseError::InvalidInput)? + 1;
+            mul_val += weight * byte.count_ones();
         }
         if let Some(slot6) = dst.get_mut(6) {
             *slot6 = xor_val;

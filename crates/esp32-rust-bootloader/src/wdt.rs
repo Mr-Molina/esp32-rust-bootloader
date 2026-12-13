@@ -144,11 +144,38 @@ pub const RTC_CNTL_SWD_CONF_REG: u32 = 0x3FF4_80D8;
 /// Super-WDT write-protection register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_SWD_WPROTECT_REG: u32 = 0x3FF4_80DC;
 
-/// Super-WDT write-protection unlock key.
+/// Super-WDT write-protection unlock key (`Gen2`: `S2`/`S3`/`C2`/`C3`).
 pub const RTC_CNTL_SWD_WKEY: u32 = 0x8F1D_312A;
 
-/// Super-WDT auto-feed enable bit.
+/// Generation 2 (`S2`/`S3`/`C2`/`C3`) Super-WDT unlock key.
+pub const GEN2_SWD_WKEY: u32 = 0x8F1D_312A;
+
+/// Super-WDT auto-feed enable bit (`Gen2`: `BIT31`).
 pub const RTC_CNTL_SWD_AUTO_FEED_EN: u32 = 1 << 31;
+
+/// Generation 2 (`S2`/`S3`/`C2`/`C3`) Super-WDT auto-feed enable bit (`BIT31`).
+pub const GEN2_SWD_AUTO_FEED_EN: u32 = 1 << 31;
+
+/// Generation 2 (`S2`/`S3`/`C2`/`C3`) Super-WDT disable bit (`BIT30`).
+pub const GEN2_SWD_DISABLE: u32 = 1 << 30;
+
+/// Generation 1/2 (`ESP32`/`S2`/`S3`/`C2`/`C3`) `RWDT` flash-boot mode bit
+/// (`BIT10`).
+pub const GEN2_RWDT_FLASHBOOT_MOD_EN: u32 = 1 << 10;
+
+/// Generation 3/4 (`C5`/`C6`/`H2`/`P4`) `LP_WDT` Super-WDT unlock key.
+pub const LP_WDT_SWD_WKEY: u32 = 0x50D8_3AA1;
+
+/// Generation 3/4 (`C5`/`C6`/`H2`/`P4`) `LP_WDT` Super-WDT auto-feed bit
+/// (`BIT18`).
+pub const LP_WDT_SWD_AUTO_FEED_EN: u32 = 1 << 18;
+
+/// Generation 3/4 (`C5`/`C6`/`H2`/`P4`) `LP_WDT` Super-WDT disable bit
+/// (`BIT30`).
+pub const LP_WDT_SWD_DISABLE: u32 = 1 << 30;
+
+/// Generation 3/4 (`C5`/`C6`/`H2`/`P4`) `LP_WDT` flash-boot mode bit (`BIT12`).
+pub const LP_RWDT_FLASHBOOT_MOD_EN: u32 = 1 << 12;
 
 /// Analog FIB / clock-glitch reset select register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_FIB_SEL_REG: u32 = 0x3FF4_80EC;
@@ -261,6 +288,54 @@ pub const RTC_WDT_BOOT_CFG0: u32 = RTC_CNTL_WDT_EN
     | RTC_CNTL_WDT_PROCPU_RESET_EN
     | RTC_CNTL_WDT_APPCPU_RESET_EN;
 
+/// Generation 3/4 `LP_WDT_CONFIG0` word: enabled, stage 0 = system reset,
+/// 3.2 us CPU/system reset pulse lengths (`[18:16]`/`[15:13]`), flash-boot
+/// mode (`BIT12`) cleared, CPU reset enabled (`BIT11`/`BIT10`).
+pub const LP_WDT_BOOT_CFG0: u32 = RTC_CNTL_WDT_EN
+    | (RTC_WDT_STG_SEL_RESET_SYSTEM << RTC_CNTL_WDT_STG0_S)
+    | (RTC_WDT_RESET_LENGTH_3_2US << 16)
+    | (RTC_WDT_RESET_LENGTH_3_2US << 13)
+    | (1 << 11)
+    | (1 << 10);
+
+/// Generation-specific Super-WDT and `RWDT`/`LP_WDT` configuration constants.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SwdGenParams {
+    /// Write-protection unlock key for `SWD_WPROTECT`.
+    pub wkey: u32,
+    /// Auto-feed enable bit in `SWD_CONF`.
+    pub auto_feed_en: u32,
+    /// Super-WDT disable bit in `SWD_CONF`.
+    pub disable_bit: u32,
+    /// Flash-boot mode bit in `WDTCONFIG0`.
+    pub rwdt_flashboot_bit: u32,
+    /// Stage-0 boot configuration word for `WDTCONFIG0` with flash-boot clear.
+    pub rwdt_boot_cfg0: u32,
+}
+
+/// Returns the Super-WDT and `RWDT`/`LP_WDT` parameters for `hal_gen`.
+#[must_use]
+pub const fn swd_params_for_gen(hal_gen: crate::soc::HalGeneration) -> SwdGenParams {
+    match hal_gen {
+        crate::soc::HalGeneration::Gen1Esp32 | crate::soc::HalGeneration::Gen2Extmem => {
+            SwdGenParams {
+                wkey: GEN2_SWD_WKEY,
+                auto_feed_en: GEN2_SWD_AUTO_FEED_EN,
+                disable_bit: GEN2_SWD_DISABLE,
+                rwdt_flashboot_bit: GEN2_RWDT_FLASHBOOT_MOD_EN,
+                rwdt_boot_cfg0: RTC_WDT_BOOT_CFG0,
+            }
+        }
+        crate::soc::HalGeneration::Gen3PmuLp | crate::soc::HalGeneration::Gen4P4 => SwdGenParams {
+            wkey: LP_WDT_SWD_WKEY,
+            auto_feed_en: LP_WDT_SWD_AUTO_FEED_EN,
+            disable_bit: LP_WDT_SWD_DISABLE,
+            rwdt_flashboot_bit: LP_RWDT_FLASHBOOT_MOD_EN,
+            rwdt_boot_cfg0: LP_WDT_BOOT_CFG0,
+        },
+    }
+}
+
 /// Verified 4-byte-aligned ESP32 MMIO registers accessed by the bootloader
 /// watchdog, brownout, RF isolation, and APP CPU reset routines.
 ///
@@ -323,6 +398,30 @@ pub enum VddSdioMode {
 }
 
 impl WdtReg {
+    /// All twenty verified `WdtReg` variants for exhaustive HAL mapping checks.
+    pub const ALL: [Self; 20] = [
+        Self::DportAppCpuCtrlA,
+        Self::DportAppCpuCtrlB,
+        Self::RtcCntlOptions0,
+        Self::RtcCntlStore0,
+        Self::RtcCntlDigPwc,
+        Self::RtcCntlDigIso,
+        Self::RtcCntlWdtConfig0,
+        Self::RtcCntlWdtConfig1,
+        Self::RtcCntlWdtFeed,
+        Self::RtcCntlWdtWprotect,
+        Self::RtcCntlSwCpuStall,
+        Self::RtcCntlBrownOut,
+        Self::Timg0WdtConfig0,
+        Self::Timg0WdtWprotect,
+        Self::RtcCntlSdioConf,
+        Self::Timg1WdtConfig0,
+        Self::Timg1WdtWprotect,
+        Self::RtcCntlSwdConf,
+        Self::RtcCntlSwdWprotect,
+        Self::RtcCntlFibSel,
+    ];
+
     /// Returns the verified 4-byte-aligned physical MMIO address for this
     /// register.
     #[must_use]
@@ -429,10 +528,16 @@ pub fn configure_vddsdio_boost<W: WdtMmio>(
     VddSdioMode::Boost1v9
 }
 
-/// Disables `MWDT0` and `MWDT1`, enables `SWD` auto-feed and analog
-/// clock-glitch reset, and arms `RTC_WDT` stage 0 for `9_000` ms using
-/// `slow_clk_hz`.
-pub fn configure_all_watchdogs_and_glitch<W: WdtMmio>(wdt: &mut W, slow_clk_hz: u32) {
+/// Disables `MWDT0` and `MWDT1`, enables generation-specific `SWD` auto-feed
+/// and analog clock-glitch reset, and arms `RTC_WDT`/`LP_WDT` stage 0 for
+/// `9_000` ms using `slow_clk_hz` and `hal_gen`.
+pub fn configure_all_watchdogs_and_glitch_for_gen<W: WdtMmio>(
+    wdt: &mut W,
+    slow_clk_hz: u32,
+    hal_gen: crate::soc::HalGeneration,
+) {
+    let params = swd_params_for_gen(hal_gen);
+
     wdt.write_u32(WdtReg::Timg0WdtWprotect, RTC_WDT_WKEY);
     wdt.write_u32(WdtReg::Timg0WdtConfig0, 0);
     wdt.write_u32(WdtReg::Timg0WdtWprotect, 0);
@@ -441,9 +546,9 @@ pub fn configure_all_watchdogs_and_glitch<W: WdtMmio>(wdt: &mut W, slow_clk_hz: 
     wdt.write_u32(WdtReg::Timg1WdtConfig0, 0);
     wdt.write_u32(WdtReg::Timg1WdtWprotect, 0);
 
-    wdt.write_u32(WdtReg::RtcCntlSwdWprotect, RTC_CNTL_SWD_WKEY);
+    wdt.write_u32(WdtReg::RtcCntlSwdWprotect, params.wkey);
     let swd = wdt.read_u32(WdtReg::RtcCntlSwdConf);
-    wdt.write_u32(WdtReg::RtcCntlSwdConf, swd | RTC_CNTL_SWD_AUTO_FEED_EN);
+    wdt.write_u32(WdtReg::RtcCntlSwdConf, swd | params.auto_feed_en);
     wdt.write_u32(WdtReg::RtcCntlSwdWprotect, 0);
 
     let fib = wdt.read_u32(WdtReg::RtcCntlFibSel);
@@ -451,13 +556,21 @@ pub fn configure_all_watchdogs_and_glitch<W: WdtMmio>(wdt: &mut W, slow_clk_hz: 
 
     let ticks = rtc_wdt_timeout_ticks(RTC_WDT_BOOT_TIMEOUT_MS, slow_clk_hz)
         .unwrap_or(RTC_WDT_BOOT_STG0_TICKS);
+    let cfg0 = params.rwdt_boot_cfg0 & !params.rwdt_flashboot_bit;
     wdt.write_u32(WdtReg::RtcCntlWdtWprotect, RTC_WDT_WKEY);
     wdt.write_u32(WdtReg::RtcCntlWdtConfig0, 0);
     wdt.write_u32(WdtReg::RtcCntlWdtConfig1, ticks);
     wdt.write_u32(WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED);
-    wdt.write_u32(WdtReg::RtcCntlWdtConfig0, RTC_WDT_BOOT_CFG0);
+    wdt.write_u32(WdtReg::RtcCntlWdtConfig0, cfg0);
     wdt.write_u32(WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED);
     wdt.write_u32(WdtReg::RtcCntlWdtWprotect, 0);
+}
+
+/// Disables `MWDT0` and `MWDT1`, enables `SWD` auto-feed and analog
+/// clock-glitch reset, and arms `RTC_WDT`/`LP_WDT` stage 0 for `9_000` ms
+/// using `ACTIVE_SOC.hal_gen`.
+pub fn configure_all_watchdogs_and_glitch<W: WdtMmio>(wdt: &mut W, slow_clk_hz: u32) {
+    configure_all_watchdogs_and_glitch_for_gen(wdt, slow_clk_hz, crate::soc::ACTIVE_SOC.hal_gen);
 }
 
 /// Feeds (restarts) the RTC watchdog stage-0 timer.
@@ -1033,5 +1146,54 @@ mod tests {
         assert!(saw_glitch_rst);
         // 9000 ms * 160_000 Hz / 1000 = 1_440_000 ticks
         assert_eq!(rtc_wdt_ticks, 1_440_000);
+    }
+
+    #[test]
+    fn test_swd_keys_and_bits_by_hal_generation() {
+        let g2 = swd_params_for_gen(crate::soc::HalGeneration::Gen2Extmem);
+        assert_eq!(g2.wkey, 0x8F1D_312A);
+        assert_eq!(g2.auto_feed_en, 1 << 31);
+        assert_eq!(g2.disable_bit, 1 << 30);
+        assert_eq!(g2.rwdt_flashboot_bit, 1 << 10);
+        assert_eq!(g2.rwdt_boot_cfg0 & g2.rwdt_flashboot_bit, 0);
+
+        for gen in [
+            crate::soc::HalGeneration::Gen3PmuLp,
+            crate::soc::HalGeneration::Gen4P4,
+        ] {
+            let lp = swd_params_for_gen(gen);
+            assert_eq!(lp.wkey, 0x50D8_3AA1);
+            assert_eq!(lp.auto_feed_en, 1 << 18);
+            assert_eq!(lp.disable_bit, 1 << 30);
+            assert_eq!(lp.rwdt_flashboot_bit, 1 << 12);
+            assert_eq!(lp.rwdt_boot_cfg0 & lp.rwdt_flashboot_bit, 0);
+        }
+
+        let mut mock_gen2 = MockWdtMmio::new();
+        configure_all_watchdogs_and_glitch_for_gen(
+            &mut mock_gen2,
+            150_000,
+            crate::soc::HalGeneration::Gen2Extmem,
+        );
+        assert!(
+            mock_gen2.log[..mock_gen2.log_len].contains(&(WdtReg::RtcCntlSwdWprotect, 0x8F1D_312A))
+        );
+        assert!(mock_gen2.log[..mock_gen2.log_len].contains(&(WdtReg::RtcCntlSwdConf, 1 << 31)));
+
+        for gen in [
+            crate::soc::HalGeneration::Gen3PmuLp,
+            crate::soc::HalGeneration::Gen4P4,
+        ] {
+            let mut mock_lp = MockWdtMmio::new();
+            configure_all_watchdogs_and_glitch_for_gen(&mut mock_lp, 150_000, gen);
+            assert!(
+                mock_lp.log[..mock_lp.log_len].contains(&(WdtReg::RtcCntlSwdWprotect, 0x50D8_3AA1))
+            );
+            assert!(mock_lp.log[..mock_lp.log_len].contains(&(WdtReg::RtcCntlSwdConf, 1 << 18)));
+            assert!(!mock_lp.log[..mock_lp.log_len]
+                .contains(&(WdtReg::RtcCntlSwdWprotect, 0x8F1D_312A)));
+            assert!(mock_lp.log[..mock_lp.log_len]
+                .contains(&(WdtReg::RtcCntlWdtConfig0, LP_WDT_BOOT_CFG0)));
+        }
     }
 }
