@@ -100,6 +100,15 @@ impl Default for AlignedBounce64 {
     }
 }
 
+/// Flash read mode for SPI1 raw access vs. SPI0 hardware-decrypted MMU access.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashDecryptState {
+    /// Reads return raw SPI1 NOR flash bytes without hardware decryption.
+    PlaintextSpi1,
+    /// Reads map through SPI0 MMU cache to return hardware-decrypted plaintext.
+    HardwareMmapDecrypt,
+}
+
 /// SPI flash read/write/erase contract.
 pub trait FlashIo {
     /// Returns the physical SPI flash capacity in bytes.
@@ -110,17 +119,42 @@ pub trait FlashIo {
         crate::partitions::FLASH_SIZE_BYTES
     }
 
-    /// Reads bytes from `offset` into `buf`.
+    /// Reads bytes from `offset` into `buf` (hardware-decrypted when
+    /// [`FlashDecryptState::HardwareMmapDecrypt`] is active).
     ///
     /// # Errors
     /// Returns [`FlashError`] on out-of-bounds access or hardware read failure.
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError>;
+
+    /// Reads raw NOR flash bytes from `offset` into `buf` via SPI1 without
+    /// hardware decryption, used for first-boot encryption state detection.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on out-of-bounds access or hardware read failure.
+    fn read_raw_ciphertext(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        self.read(offset, buf)
+    }
+
+    /// Configures whether [`FlashIo::read`] returns raw SPI1 bytes or
+    /// hardware-decrypted SPI0 MMU bytes.
+    fn set_hardware_decryption_active(&mut self, state: FlashDecryptState) {
+        let _ = state;
+    }
 
     /// Writes `data` starting at `offset`.
     ///
     /// # Errors
     /// Returns [`FlashError`] on alignment, bounds, or hardware write failure.
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError>;
+
+    /// Writes plaintext journal slot `data` into the reserved `4 KiB`
+    /// encryption journal sector (`part_offset - 0x1000`).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on alignment, bounds, or hardware write failure.
+    fn write_journal_sector(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        self.write(offset, data)
+    }
 
     /// Encrypts and writes 16-byte-aligned `data` starting at `offset`
     /// (`>= MIN_WRITABLE_FLASH_OFFSET`).
@@ -307,6 +341,27 @@ pub const fn next_flash_crypt_cnt_bit(flash_crypt_cnt: u8) -> Option<u8> {
     }
 }
 
+/// Security lockout eFuses burned for Development vs. Release Flash Encryption.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct EfuseSecurityLockouts {
+    /// Disable flash encryption during UART/USB download (`DISABLE_DL_ENCRYPT`).
+    pub disable_dl_encrypt: bool,
+    /// Disable flash decryption during UART/USB download (`DISABLE_DL_DECRYPT`).
+    pub disable_dl_decrypt: bool,
+    /// Disable flash cache during UART/USB download (`DISABLE_DL_CACHE`).
+    pub disable_dl_cache: bool,
+    /// Permanently disable JTAG debugging (`JTAG_DISABLE` / `HARD_DIS_JTAG`).
+    pub disable_jtag: bool,
+    /// Enable ROM Security Download mode (`ENABLE_SECURITY_DOWNLOAD`).
+    pub enable_security_download: bool,
+    /// Permanently disable ROM download mode (`DIS_DOWNLOAD_MODE`).
+    pub disable_rom_dl_mode: bool,
+    /// Saturate `FLASH_CRYPT_CNT` (`0x7F`) or `SPI_BOOT_CRYPT_CNT` (`0x7`).
+    pub saturate_crypt_cnt: bool,
+    /// Write-protect `FLASH_CRYPT_CNT` / `SPI_BOOT_CRYPT_CNT` (`WR_DIS`).
+    pub write_protect_crypt_cnt: bool,
+}
+
 /// Hardware-independent eFuse controller contract for flash encryption.
 pub trait EfuseControl {
     /// Reads the 7-bit `FLASH_CRYPT_CNT` field from eFuse BLK0.
@@ -348,6 +403,61 @@ pub trait EfuseControl {
     /// Returns [`FlashError`] if `version` is out of range or eFuse programming
     /// fails.
     fn burn_secure_version(&mut self, _version: u32) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Returns the active SoC Flash Encryption counter and key scheme.
+    fn flash_crypt_scheme(&self) -> crate::efuse_ecc::FlashCryptScheme {
+        crate::efuse_ecc::FlashCryptScheme::Esp32Aes256Cnt7
+    }
+
+    /// Returns `true` when a valid Flash Encryption key is present in eFuse
+    /// or deployed in Key Manager.
+    fn has_valid_flash_encryption_key(&self) -> bool {
+        true
+    }
+
+    /// Deploys the `C5`/`P4` Key Manager Flash Encryption key from the
+    /// `0x0..0x2000` recovery header when [`FlashCryptScheme::KeyManagerXts`]
+    /// is active.
+    ///
+    /// # Errors
+    /// Returns [`crate::efuse_ecc::EfuseError`] if the recovery header is
+    /// missing or invalid.
+    fn deploy_key_manager_flash_key<F: FlashIo>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        if !matches!(
+            self.flash_crypt_scheme(),
+            crate::efuse_ecc::FlashCryptScheme::KeyManagerXts
+        ) {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 4];
+        flash
+            .read_raw_ciphertext(0x0, &mut hdr)
+            .map_err(|_| crate::efuse_ecc::EfuseError::KeyManagerRecoveryFailed)?;
+        crate::efuse_ecc::validate_key_manager_recovery_header(&hdr)
+    }
+
+    /// Burns download/JTAG security lockout eFuses (before write-protecting
+    /// `FLASH_CRYPT_CNT` on ESP32 ECO3).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming fails.
+    fn burn_security_lockouts(
+        &mut self,
+        _lockouts: EfuseSecurityLockouts,
+    ) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Write-protects `FLASH_CRYPT_CNT` / `SPI_BOOT_CRYPT_CNT` (`WR_DIS`).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming fails.
+    fn write_protect_flash_crypt_cnt(&mut self) -> Result<(), FlashError> {
         Ok(())
     }
 }
@@ -400,6 +510,17 @@ pub struct MockEfuse {
     pub secure_version_mask: u32,
     /// Injects failure on `burn_secure_version`.
     pub fail_burn_secure_version: bool,
+    /// Simulated SoC Flash Encryption scheme.
+    pub crypt_scheme: crate::efuse_ecc::FlashCryptScheme,
+    /// Simulated key presence / Key Manager deployment status.
+    pub has_valid_key: bool,
+    /// Lockouts recorded by `burn_security_lockouts` and
+    /// `write_protect_flash_crypt_cnt`.
+    pub recorded_lockouts: EfuseSecurityLockouts,
+    /// Burn sequence number when download/JTAG lockouts were burned.
+    pub dl_lockouts_burned_seq: u32,
+    /// Burn sequence number when `write_protect_flash_crypt_cnt` was burned.
+    pub wp_crypt_cnt_burned_seq: u32,
 }
 
 #[cfg(test)]
@@ -417,6 +538,20 @@ impl MockEfuse {
             secure_boot_key_digest: [0u8; 32],
             secure_version_mask: 0,
             fail_burn_secure_version: false,
+            crypt_scheme: crate::efuse_ecc::FlashCryptScheme::Esp32Aes256Cnt7,
+            has_valid_key: true,
+            recorded_lockouts: EfuseSecurityLockouts {
+                disable_dl_encrypt: false,
+                disable_dl_decrypt: false,
+                disable_dl_cache: false,
+                disable_jtag: false,
+                enable_security_download: false,
+                disable_rom_dl_mode: false,
+                saturate_crypt_cnt: false,
+                write_protect_crypt_cnt: false,
+            },
+            dl_lockouts_burned_seq: 0,
+            wp_crypt_cnt_burned_seq: 0,
         }
     }
 }
@@ -477,6 +612,69 @@ impl EfuseControl for MockEfuse {
             self.secure_version_mask |= target_mask;
             self.burn_count = self.burn_count.saturating_add(1);
         }
+        Ok(())
+    }
+
+    fn flash_crypt_scheme(&self) -> crate::efuse_ecc::FlashCryptScheme {
+        self.crypt_scheme
+    }
+
+    fn has_valid_flash_encryption_key(&self) -> bool {
+        if matches!(
+            self.crypt_scheme,
+            crate::efuse_ecc::FlashCryptScheme::KeyManagerXts
+        ) {
+            return self.has_valid_key && self.burn_count > 0;
+        }
+        self.has_valid_key
+    }
+
+    fn deploy_key_manager_flash_key<F: FlashIo>(
+        &mut self,
+        flash: &mut F,
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        if !matches!(
+            self.crypt_scheme,
+            crate::efuse_ecc::FlashCryptScheme::KeyManagerXts
+        ) {
+            return Ok(());
+        }
+        let mut hdr = [0u8; 4];
+        flash
+            .read_raw_ciphertext(0x0, &mut hdr)
+            .map_err(|_| crate::efuse_ecc::EfuseError::KeyManagerRecoveryFailed)?;
+        crate::efuse_ecc::validate_key_manager_recovery_header(&hdr)?;
+        self.has_valid_key = true;
+        self.burn_count = self.burn_count.saturating_add(1);
+        Ok(())
+    }
+
+    fn burn_security_lockouts(
+        &mut self,
+        lockouts: EfuseSecurityLockouts,
+    ) -> Result<(), FlashError> {
+        self.recorded_lockouts.disable_dl_encrypt |= lockouts.disable_dl_encrypt;
+        self.recorded_lockouts.disable_dl_decrypt |= lockouts.disable_dl_decrypt;
+        self.recorded_lockouts.disable_dl_cache |= lockouts.disable_dl_cache;
+        self.recorded_lockouts.disable_jtag |= lockouts.disable_jtag;
+        self.recorded_lockouts.enable_security_download |= lockouts.enable_security_download;
+        self.recorded_lockouts.disable_rom_dl_mode |= lockouts.disable_rom_dl_mode;
+        self.recorded_lockouts.saturate_crypt_cnt |= lockouts.saturate_crypt_cnt;
+        if lockouts.saturate_crypt_cnt {
+            self.flash_crypt_cnt = match self.crypt_scheme {
+                crate::efuse_ecc::FlashCryptScheme::Esp32Aes256Cnt7 => EFUSE_FLASH_CRYPT_CNT_MAX,
+                _ => 0x07,
+            };
+        }
+        self.burn_count = self.burn_count.saturating_add(1);
+        self.dl_lockouts_burned_seq = self.burn_count;
+        Ok(())
+    }
+
+    fn write_protect_flash_crypt_cnt(&mut self) -> Result<(), FlashError> {
+        self.recorded_lockouts.write_protect_crypt_cnt = true;
+        self.burn_count = self.burn_count.saturating_add(1);
+        self.wp_crypt_cnt_burned_seq = self.burn_count;
         Ok(())
     }
 }
@@ -1034,6 +1232,7 @@ pub struct MockFlash<const SLOTS: usize> {
     sectors: [[u8; FLASH_SECTOR_SIZE]; SLOTS],
     capacity_bytes: u32,
     write_floor: u32,
+    decrypt_state: FlashDecryptState,
 }
 
 #[cfg(test)]
@@ -1053,6 +1252,7 @@ impl<const SLOTS: usize> MockFlash<SLOTS> {
             sectors: [[0xFFu8; FLASH_SECTOR_SIZE]; SLOTS],
             capacity_bytes,
             write_floor: MIN_WRITABLE_FLASH_OFFSET,
+            decrypt_state: FlashDecryptState::PlaintextSpi1,
         }
     }
 
@@ -1141,9 +1341,35 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
             let curr = start + i;
             let sector = curr / FLASH_SECTOR_SIZE;
             let sec_offset = curr % FLASH_SECTOR_SIZE;
+            let raw = self.sectors[sector][sec_offset];
+            *byte = match self.decrypt_state {
+                FlashDecryptState::PlaintextSpi1 => raw,
+                FlashDecryptState::HardwareMmapDecrypt => mock_encrypt_byte(curr as u32, raw),
+            };
+        }
+        Ok(())
+    }
+
+    fn read_raw_ciphertext(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
+        let start = offset as usize;
+        let end = start
+            .checked_add(buf.len())
+            .ok_or(FlashError::OutOfBounds)?;
+        if end > total_bytes {
+            return Err(FlashError::OutOfBounds);
+        }
+        for (i, byte) in buf.iter_mut().enumerate() {
+            let curr = start + i;
+            let sector = curr / FLASH_SECTOR_SIZE;
+            let sec_offset = curr % FLASH_SECTOR_SIZE;
             *byte = self.sectors[sector][sec_offset];
         }
         Ok(())
+    }
+
+    fn set_hardware_decryption_active(&mut self, state: FlashDecryptState) {
+        self.decrypt_state = state;
     }
 
     fn set_write_floor(&mut self, floor: u32) {
@@ -1154,6 +1380,26 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
         let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
         let chip_size = u32::try_from(total_bytes).map_err(|_| FlashError::OutOfBounds)?;
         validate_rom_write_bounds_with_floor(offset, data.len(), chip_size, self.write_floor, 3)?;
+        let start = offset as usize;
+        for (i, &byte) in data.iter().enumerate() {
+            let curr = start + i;
+            let sector = curr / FLASH_SECTOR_SIZE;
+            let sec_offset = curr % FLASH_SECTOR_SIZE;
+            self.sectors[sector][sec_offset] &= byte;
+        }
+        Ok(())
+    }
+
+    fn write_journal_sector(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
+        let chip_size = u32::try_from(total_bytes).map_err(|_| FlashError::OutOfBounds)?;
+        validate_rom_write_bounds_with_floor(
+            offset,
+            data.len(),
+            chip_size,
+            BOOTLOADER_FLASH_OFFSET,
+            3,
+        )?;
         let start = offset as usize;
         for (i, &byte) in data.iter().enumerate() {
             let curr = start + i;
@@ -1422,6 +1668,7 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
 pub struct RomFlash {
     _not_send_sync: PhantomData<*mut ()>,
     write_floor: u32,
+    decrypt_state: FlashDecryptState,
 }
 
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
@@ -1439,6 +1686,7 @@ impl RomFlash {
                 write_floor: min_writable_flash_offset(
                     crate::config::ACTIVE_BOOT_CONFIG.part_offset,
                 ),
+                decrypt_state: FlashDecryptState::PlaintextSpi1,
             })
         } else {
             None
@@ -1544,6 +1792,74 @@ impl FlashCacheOps for RomFlashCacheOps {
         // unsafe. Approved by Jose Molina on 2026-12-12.
         unsafe {
             Cache_Read_Enable_rom(cpu.as_u32());
+        }
+    }
+}
+
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl CacheControl for RomFlashCacheOps {
+    fn disable_and_flush(&mut self) {
+        self.cache_read_disable(CpuId::Pro);
+        self.cache_read_disable(CpuId::App);
+        self.cache_flush(CpuId::Pro);
+        self.cache_flush(CpuId::App);
+    }
+
+    fn mmu_init(&mut self, cpu: CpuId) {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Reset MMU table under exclusive `RomCacheLock`.
+        // SAFETY: `cpu` is validated `CpuId` (0 or 1) and `self._lock` is held.
+        unsafe {
+            mmu_init(cpu.as_u32());
+        }
+    }
+
+    fn mmu_map_pages(&mut self, cpu: CpuId, vaddr: u32, paddr: u32, page_count: u32) -> bool {
+        const ROM_MMU_PAGE_SIZE_KIB: i32 = 64;
+        let chip_size = rom_flash_chip_size();
+        if validate_rom_mmu_map_pages(cpu.as_u32(), vaddr, paddr, page_count, chip_size).is_err() {
+            return false;
+        }
+        let Ok(num) = i32::try_from(page_count) else {
+            return false;
+        };
+        let cpu_raw = cpu.as_i32();
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Program MMU scratch pages under exclusive `RomCacheLock`.
+        // SAFETY: `cpu_raw`, `vaddr`, `paddr`, and `num` are validated above.
+        let ret = unsafe {
+            cache_flash_mmu_set_rom(cpu_raw, 0, vaddr, paddr, ROM_MMU_PAGE_SIZE_KIB, num)
+        };
+        ret == 0
+    }
+
+    fn flush_cache(&mut self, cpu: CpuId) {
+        self.cache_flush(cpu);
+    }
+
+    fn enable_cache(&mut self, cpu: CpuId) {
+        self.cache_read_enable(cpu);
+    }
+
+    fn flush_uart0(&mut self) {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI requires unsafe.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Drain UART0 TX FIFO before cache reconfiguration.
+        // SAFETY: UART0 is initialized by ROM before stage-2 execution.
+        let _ = unsafe { uart_tx_flush(0) };
+    }
+
+    fn delay_us(&mut self, us: u32) {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI requires unsafe.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Mask ROM microsecond delay.
+        // SAFETY: `ets_delay_us` is a pure busy-wait in Mask ROM.
+        unsafe {
+            ets_delay_us(us);
         }
     }
 }
@@ -1890,7 +2206,26 @@ impl FlashIo for RomFlash {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::ReadFailed);
         };
+        match self.decrypt_state {
+            FlashDecryptState::PlaintextSpi1 => {
+                with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_read(offset, buf))
+            }
+            FlashDecryptState::HardwareMmapDecrypt => {
+                let mut scratch = crate::flash_mmap::BootMmapScratch::new();
+                scratch.read_decrypted(&mut cache_ops, offset, buf)
+            }
+        }
+    }
+
+    fn read_raw_ciphertext(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::ReadFailed);
+        };
         with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_read(offset, buf))
+    }
+
+    fn set_hardware_decryption_active(&mut self, state: FlashDecryptState) {
+        self.decrypt_state = state;
     }
 
     fn set_write_floor(&mut self, floor: u32) {
@@ -1900,6 +2235,21 @@ impl FlashIo for RomFlash {
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
         let chip_size = rom_flash_chip_size();
         validate_rom_write_bounds_with_floor(offset, data.len(), chip_size, self.write_floor, 3)?;
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::WriteFailed);
+        };
+        with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_write(offset, data))
+    }
+
+    fn write_journal_sector(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let chip_size = rom_flash_chip_size();
+        validate_rom_write_bounds_with_floor(
+            offset,
+            data.len(),
+            chip_size,
+            BOOTLOADER_FLASH_OFFSET,
+            3,
+        )?;
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::WriteFailed);
         };
@@ -2099,6 +2449,44 @@ impl EfuseControl for RomEfuse {
             return Ok(());
         }
         Self::burn_block_word(EFUSE_BLK3_WDATA0_REG, 8, 4, new_bits)
+    }
+
+    fn burn_security_lockouts(
+        &mut self,
+        lockouts: EfuseSecurityLockouts,
+    ) -> Result<(), FlashError> {
+        let mut word6 = 0u32;
+        if lockouts.disable_jtag {
+            word6 |= 1 << 6;
+        }
+        if lockouts.disable_dl_encrypt {
+            word6 |= 1 << 7;
+        }
+        if lockouts.disable_dl_decrypt {
+            word6 |= 1 << 8;
+        }
+        if lockouts.disable_dl_cache {
+            word6 |= 1 << 9;
+        }
+        if lockouts.disable_rom_dl_mode {
+            word6 |= 1 << 27;
+        }
+        if lockouts.enable_security_download {
+            word6 |= 1 << 28;
+        }
+        if word6 != 0 {
+            Self::burn_block_word(EFUSE_BLK0_WDATA0_REG, 7, 6, word6)?;
+        }
+        if lockouts.saturate_crypt_cnt {
+            let sat = u32::from(EFUSE_FLASH_CRYPT_CNT_MAX) << EFUSE_RD_FLASH_CRYPT_CNT_SHIFT;
+            Self::burn_block_word(EFUSE_BLK0_WDATA0_REG, 7, 0, sat)?;
+        }
+        Ok(())
+    }
+
+    fn write_protect_flash_crypt_cnt(&mut self) -> Result<(), FlashError> {
+        const EFUSE_WR_DIS_FLASH_CRYPT_CNT: u32 = 1 << 2;
+        Self::burn_block_word(EFUSE_BLK0_WDATA0_REG, 7, 0, EFUSE_WR_DIS_FLASH_CRYPT_CNT)
     }
 }
 

@@ -76,7 +76,7 @@ pub const PART_SUBTYPE_DATA_OTA: u8 = 0x00;
 pub const PART_FLAG_ENCRYPTED: u32 = 1 << 0;
 
 /// Maximum number of encrypted non-OTA data partitions tracked in layout.
-pub const MAX_ENCRYPTED_DATA_PARTITIONS: usize = 8;
+pub const MAX_ENCRYPTED_DATA_PARTITIONS: usize = 32;
 
 /// Total SPI flash capacity for ESP32-WROVER 4 MiB modules (`0x0040_0000`).
 pub const FLASH_SIZE_BYTES: u32 = 4 * 1024 * 1024;
@@ -117,6 +117,8 @@ pub enum PartitionError {
     Md5Mismatch,
     /// Requested partition was not found.
     NotFound,
+    /// More than [`MAX_ENCRYPTED_DATA_PARTITIONS`] encrypted data partitions.
+    TooManyEncryptedPartitions,
 }
 
 impl core::fmt::Display for PartitionError {
@@ -126,6 +128,9 @@ impl core::fmt::Display for PartitionError {
             Self::InvalidTable => write!(f, "Invalid partition table structure"),
             Self::Md5Mismatch => write!(f, "Partition table MD5 checksum mismatch"),
             Self::NotFound => write!(f, "Partition not found"),
+            Self::TooManyEncryptedPartitions => {
+                write!(f, "Too many encrypted data partitions (max 32)")
+            }
         }
     }
 }
@@ -730,10 +735,11 @@ fn assign_partition_slot(
         layout.otadata = Some(span);
     } else if ptype == PART_TYPE_DATA && (flags & PART_FLAG_ENCRYPTED) != 0 {
         let idx = layout.encrypted_data_count as usize;
-        if let Some(enc_slot) = layout.encrypted_data.get_mut(idx) {
-            *enc_slot = Some(span);
-            layout.encrypted_data_count += 1;
-        }
+        let Some(enc_slot) = layout.encrypted_data.get_mut(idx) else {
+            return Err(PartitionError::TooManyEncryptedPartitions);
+        };
+        *enc_slot = Some(span);
+        layout.encrypted_data_count += 1;
     } else if ptype == PART_TYPE_APP && subtype == PART_SUBTYPE_FACTORY {
         layout.factory = Some(span);
         *app_found = true;
@@ -1257,7 +1263,8 @@ mod tests {
         let mut idx = 1;
         while idx < entries {
             let offset = 0x100000 + (idx as u32) * 0x1000;
-            let e = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_SPIFFS, offset, 0x1000);
+            let mut e = make_entry(PART_TYPE_DATA, PART_SUBTYPE_DATA_SPIFFS, offset, 0x1000);
+            e[28..32].copy_from_slice(&0u32.to_le_bytes());
             raw[idx * 32..(idx + 1) * 32].copy_from_slice(&e);
             idx += 1;
         }

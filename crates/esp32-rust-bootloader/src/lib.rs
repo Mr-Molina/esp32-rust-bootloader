@@ -7,6 +7,9 @@ pub mod boot;
 pub mod clock_spi_psram;
 pub mod config;
 pub mod console;
+pub mod efuse_ecc;
+pub mod flash_enc;
+pub mod flash_mmap;
 pub mod flash_vendor;
 pub mod gpio16;
 pub mod image_verify;
@@ -51,6 +54,14 @@ pub use console::{
     configure_console_uart, fmt_dec_u32, fmt_hex_u32, should_emit_log, write_usb_jtag_bounded,
     BootLogLevel, ConsoleError, ConsoleMmio, ACTIVE_BOOT_LOG_LEVEL, USB_JTAG_MAX_FIFO_POLLS,
 };
+pub use efuse_ecc::{
+    encode_efuse_esp32_3_4, encode_efuse_rs_44_32, next_spi_boot_crypt_cnt_bit, EfuseError,
+    FlashCryptScheme,
+};
+pub use flash_enc::{
+    apply_flash_encryption_lockouts, migrate_flash_encryption_idempotent, EncJournalEntry,
+};
+pub use flash_mmap::BootMmapScratch;
 pub use flash_vendor::{
     configure_qio_wp_pin, detect_flash_capacity_bytes, is_xmc_chip_strict, xmc_startup_flow,
     FlashAddrWidth, FlashVendorError,
@@ -80,13 +91,14 @@ pub use otadata::{
 pub use partitions::{
     encode_md5_entry, md5_digest, parse_partition_table, parse_partition_table_with_opts,
     DataPartitionEntry, Md5Hasher, PartitionError, PartitionLayout, PartitionParseOpts,
-    PartitionSpan, MAX_DATA_PARTITIONS, PART_FLAG_ENCRYPTED, PART_SUBTYPE_TEST,
+    PartitionSpan, MAX_DATA_PARTITIONS, MAX_ENCRYPTED_DATA_PARTITIONS, PART_FLAG_ENCRYPTED,
+    PART_SUBTYPE_TEST,
 };
 pub use rng::{BootloaderRng, RngError, RngMmio, TargetRngMmio, MAX_RNG_BYTES};
 pub use rom_boundary::{
     is_flash_encryption_enabled, min_writable_flash_offset, next_flash_crypt_cnt_bit,
-    AlignedBounce64, AlignedSectorBuf, CacheControl, CpuId, EfuseControl, FlashError, FlashIo,
-    NoopEfuse, SecureBootMode, FLASH_SECTOR_SIZE,
+    AlignedBounce64, AlignedSectorBuf, CacheControl, CpuId, EfuseControl, EfuseSecurityLockouts,
+    FlashDecryptState, FlashError, FlashIo, NoopEfuse, SecureBootMode, FLASH_SECTOR_SIZE,
 };
 #[cfg(test)]
 pub use rom_boundary::{MockCache, MockFlash};

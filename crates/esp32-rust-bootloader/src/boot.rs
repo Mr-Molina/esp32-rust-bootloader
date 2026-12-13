@@ -384,7 +384,7 @@ impl BootLogSink for NoopBootLog {
 }
 
 #[inline]
-fn emit_boot_log<L: BootLogSink>(log: &mut L, level: BootLogLevel, msg: &str) {
+pub(crate) fn emit_boot_log<L: BootLogSink>(log: &mut L, level: BootLogLevel, msg: &str) {
     if crate::console::should_emit_log(ACTIVE_BOOT_LOG_LEVEL, level) {
         log.log_boot(level, msg);
     }
@@ -1252,15 +1252,34 @@ where
     if (PROFILE_MASK & PROFILE_FLASH_ENC_BIT) == 0 {
         return Ok((layout, false));
     }
-    let enc_status =
-        match ensure_flash_encryption(hw.flash, sec.efuse, hw.wdt, log, &layout, enc_policy) {
-            Ok(status) => status,
-            Err(err) => {
-                record_boot_stage(hw.wdt, BOOT_FAIL_FLASH_ENCRYPTION);
-                emit_boot_log(log, BootLogLevel::Error, "E: boot: flash enc");
-                return Err(err);
-            }
-        };
+    let enc_status = if !matches!(enc_policy, BootEncryptionPolicy::Disabled)
+        && part_opts.table_offset >= 0x9000
+    {
+        crate::flash_enc::migrate_flash_encryption_idempotent(
+            hw.flash,
+            sec.efuse,
+            hw.wdt,
+            log,
+            &layout,
+            part_opts.table_offset,
+            crate::config::ACTIVE_BOOT_CONFIG.enc_release_mode,
+        )
+    } else {
+        ensure_flash_encryption(hw.flash, sec.efuse, hw.wdt, log, &layout, enc_policy)
+    };
+    let enc_status = match enc_status {
+        Ok(status) => status,
+        Err(err) => {
+            record_boot_stage(hw.wdt, BOOT_FAIL_FLASH_ENCRYPTION);
+            emit_boot_log(log, BootLogLevel::Error, "E: boot: flash enc");
+            return Err(err);
+        }
+    };
+    if matches!(enc_status, FlashEncryptionStatus::AlreadyEncrypted) {
+        hw.flash.set_hardware_decryption_active(
+            crate::rom_boundary::FlashDecryptState::HardwareMmapDecrypt,
+        );
+    }
     crate::soc::ensure(
         !matches!(enc_status, FlashEncryptionStatus::MigratedAndRebootRequired),
         BootError::FlashEncryptionRebootRequired,

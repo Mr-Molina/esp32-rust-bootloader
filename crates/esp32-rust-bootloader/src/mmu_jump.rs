@@ -763,6 +763,9 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
         &mut written_spans,
         &mut written_count,
     )?;
+    let mut scratch = crate::flash_mmap::BootMmapScratch::new();
+    scratch.teardown(cache);
+
     if let Err(err) = program_mmu_plans(cache, dport, &mmu_plans, plan_count) {
         scrub_written_spans(ram, &written_spans, written_count);
         return Err(err);
@@ -1632,8 +1635,8 @@ mod tests {
 
         // Verify Cache flush, MMU init parity, APP IA clear, and MMU map
         assert!(cache.disabled_and_flushed);
-        assert_eq!(cache.mmu_init_count, 2);
-        assert_eq!(&cache.mmu_inits[..2], &[0, 1]);
+        assert_eq!(cache.mmu_init_count, 3);
+        assert_eq!(&cache.mmu_inits[..3], &[0, 0, 1]);
         assert_eq!(dport.ia_clr_count, 2);
         assert_eq!(&dport.ia_clr_events[..2], &[true, false]);
         assert_eq!(cache.map_calls, 2); // CPU 0 and CPU 1
@@ -1644,8 +1647,8 @@ mod tests {
         assert_eq!(cache.mapped_vaddr[1], 0x3F40_0000);
         assert_eq!(cache.mapped_paddr[1], 0x20000);
         assert_eq!(cache.mapped_pages[1], 1);
-        assert_eq!(cache.flush_count, 1);
-        assert_eq!(cache.flushed_cpus[0], 1);
+        assert_eq!(cache.flush_count, 2);
+        assert_eq!(cache.flushed_cpus[..2], [0, 1]);
 
         // Verify DPORT cache unmask and re-enable
         assert!(dport.unmasked);
@@ -2146,15 +2149,15 @@ mod tests {
             assert_eq!(cache.active_map_counts, [0, 0]);
             assert_eq!(cache.active_maps[0], [None; 8]);
             assert_eq!(cache.active_maps[1], [None; 8]);
-            // Initial reset (0, 1) plus rollback reset (0, 1).
-            assert_eq!(cache.mmu_init_count, 4);
-            assert_eq!(&cache.mmu_inits[..4], &[0, 1, 0, 1]);
+            // Scratch teardown (0) + initial reset (0, 1) plus rollback reset (0, 1).
+            assert_eq!(cache.mmu_init_count, 5);
+            assert_eq!(&cache.mmu_inits[..5], &[0, 0, 1, 0, 1]);
             // APP MMU IA clear bracketed on both initial and rollback resets.
             assert_eq!(dport.ia_clr_count, 4);
             assert_eq!(&dport.ia_clr_events[..4], &[true, false, true, false]);
-            // Cache remains masked and disabled; UART flush is skipped.
+            // Cache remains masked and disabled; only teardown flushed PRO cache.
             assert!(!dport.unmasked);
-            assert_eq!(cache.flush_count, 0);
+            assert_eq!(cache.flush_count, 1);
             assert_eq!(cache.enabled_cpu, None);
             assert!(!cache.uart_flushed);
         }
