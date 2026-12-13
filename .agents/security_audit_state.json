@@ -22,10 +22,10 @@
   },
   "total_findings": 0,
   "scanner_errors": {},
-  "timestamp": 1797102590.9430153,
-  "scanned_at": "2026-12-12T19:09:50.943020+00:00",
+  "timestamp": 1797188705.622614,
+  "scanned_at": "2026-12-13T19:05:05.622621+00:00",
   "status": "success",
-  "manifest_hash": "a80da325f3884401a815860229ea85faced6182078e67a3439075250b980cda1",
+  "manifest_hash": "f1d64f7e2262fd1d60a1d9b59ebbf503fcedfff88b883337e925ce48b29d9dab",
   "manifest_hash_persisted": "/home/console-admin/Github/esp32-rust-bootloader/.agents/.manifest_hash",
   "workspace_marked_scanned": true
 }

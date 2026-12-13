@@ -2,6 +2,13 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-13 15:26 | Antigravity (IDE) | [esp32-rust-bootloader] All-Scenario ESP-IDF v5.5 Bootloader Parity (Plans 1-5)
+**Scope**: Implemented and verified Plans 1-5 across all nine ESP-IDF v5.5 SoCs, HAL generations Gen1-Gen4, HW crypto, SBv1/v2, Flash Encryption MMAP, and multi-arch xtask.
+- **Key Outcomes**:
+  - All 5 plans merged to main (d39bd57); 333 workspace tests pass, fmt/clippy/deny/google_rust_audit --strict pass with 0 errors and 0 warnings, and all 9 SoC .bin images fit within 0x8000 budgets.
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: All Plans 1-5 are complete and pushed to origin/main. Optional next step: hardware silicon or QEMU boot smoke testing.
+
 ## 2026-12-12 20:24 | Antigravity (IDE) | [esp32-rust-bootloader] Enforce Rust Style and Safety-Critical Compliance
 **Scope**: Aligned esp32-rust-bootloader and xtask with rust-pro-style.md and safety-critical-rust.md under approved hardware and scope deviations.
 - **Key Outcomes**:
