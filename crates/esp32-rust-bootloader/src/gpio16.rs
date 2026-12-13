@@ -347,12 +347,6 @@ pub struct XtensaGpioMmio {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-/// Target hardware GPIO MMIO type alias for Xtensa and RISC-V builds.
-// DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO type alias.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub type TargetGpioMmio = XtensaGpioMmio;
-
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO impl.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]

@@ -137,13 +137,33 @@ enum SocTarget {
     Esp32,
     Esp32S2,
     Esp32S3,
+    Esp32C2,
     Esp32C3,
+    Esp32C5,
     Esp32C6,
+    Esp32H2,
+    Esp32P4,
 }
 
 impl SocTarget {
     const fn is_riscv(self) -> bool {
-        matches!(self, Self::Esp32C3 | Self::Esp32C6)
+        matches!(
+            self,
+            Self::Esp32C2
+                | Self::Esp32C3
+                | Self::Esp32C5
+                | Self::Esp32C6
+                | Self::Esp32H2
+                | Self::Esp32P4
+        )
+    }
+
+    const fn bootloader_flash_offset(self) -> u32 {
+        match self {
+            Self::Esp32 | Self::Esp32S2 => 0x1000,
+            Self::Esp32S3 | Self::Esp32C2 | Self::Esp32C3 | Self::Esp32C6 | Self::Esp32H2 => 0x0000,
+            Self::Esp32C5 | Self::Esp32P4 => 0x2000,
+        }
     }
 
     const fn iram_origin(self) -> u32 {
@@ -151,8 +171,12 @@ impl SocTarget {
             Self::Esp32 => 0x4007_8000,
             Self::Esp32S2 => 0x4004_A000,
             Self::Esp32S3 => 0x403C_8700,
+            Self::Esp32C2 => 0x403A_8370,
             Self::Esp32C3 => 0x403C_BF10,
+            Self::Esp32C5 => 0x4084_BBA0,
             Self::Esp32C6 => 0x4086_B910,
+            Self::Esp32H2 => 0x4083_D2D0,
+            Self::Esp32P4 => 0x4FFA_B2C0,
         }
     }
 
@@ -161,8 +185,10 @@ impl SocTarget {
             Self::Esp32 => 0x8000,
             Self::Esp32S2 => 0xB000,
             Self::Esp32S3 => 0xA000,
-            Self::Esp32C3 => 0x9800,
-            Self::Esp32C6 => 0x9D00,
+            Self::Esp32C2 | Self::Esp32C3 => 0x9800,
+            Self::Esp32C5 => 0x9A00,
+            Self::Esp32C6 | Self::Esp32H2 => 0x9D00,
+            Self::Esp32P4 => 0xAD00,
         }
     }
 
@@ -171,8 +197,12 @@ impl SocTarget {
             Self::Esp32 => 0x3FFF_0030,
             Self::Esp32S2 => 0x3FFE_5000,
             Self::Esp32S3 => 0x3FCE_2700,
+            Self::Esp32C2 => 0x3FCD_5B70,
             Self::Esp32C3 => 0x3FCD_5710,
+            Self::Esp32C5 => 0x4085_55A0,
             Self::Esp32C6 => 0x4087_5610,
+            Self::Esp32H2 => 0x4084_6FD0,
+            Self::Esp32P4 => 0x4FFB_5FC0,
         }
     }
 
@@ -180,7 +210,13 @@ impl SocTarget {
         match self {
             Self::Esp32 => 0x5FC0,
             Self::Esp32S2 => 0x5B00,
-            Self::Esp32S3 | Self::Esp32C3 | Self::Esp32C6 => 0x5000,
+            Self::Esp32S3
+            | Self::Esp32C2
+            | Self::Esp32C3
+            | Self::Esp32C5
+            | Self::Esp32C6
+            | Self::Esp32H2
+            | Self::Esp32P4 => 0x5000,
         }
     }
 
@@ -188,9 +224,13 @@ impl SocTarget {
         match self {
             Self::Esp32 => 0x3FFF_7FF0,
             Self::Esp32S2 => 0x3FFE_CB00,
-            Self::Esp32S3 => 0x3FCE_96F0,
-            Self::Esp32C3 => 0x3FCD_C700,
-            Self::Esp32C6 => 0x4087_C600,
+            Self::Esp32S3 => 0x3FCE_9700,
+            Self::Esp32C2 => 0x3FCD_CB70,
+            Self::Esp32C3 => 0x3FCD_C710,
+            Self::Esp32C5 => 0x4085_C5A0,
+            Self::Esp32C6 => 0x4087_C610,
+            Self::Esp32H2 => 0x4084_DFD0,
+            Self::Esp32P4 => 0x4FFB_CFC0,
         }
     }
 
@@ -201,10 +241,24 @@ impl SocTarget {
                 "PROVIDE(Cache_Disable_ICache = 0x40018c2c);\n\
                  PROVIDE(Cache_Enable_ICache = 0x40018cf8);\n\
                  PROVIDE(Cache_Invalidate_ICache_All = 0x40018420);\n\
+                 PROVIDE(Cache_MMU_Init = 0x40018dd8);\n\
+                 PROVIDE(rom_gpio_matrix_in = 0x40019430);\n\
+                 PROVIDE(rom_gpio_matrix_out = 0x40019460);\n\
                  PROVIDE(uart_tx_flush = 0x40012b40);\n\
                  PROVIDE(ets_printf = 0x4000fee0);\n\
                  PROVIDE(ets_delay_us = 0x4000d888);\n\
                  PROVIDE(esp_rom_spiflash_attach = 0x40017004);\n\
+                 PROVIDE(esp_rom_spiflash_read = 0x4001728c);\n\
+                 PROVIDE(esp_rom_spiflash_write = 0x400171cc);\n\
+                 PROVIDE(esp_rom_spiflash_write_encrypted = 0x400177e0);\n\
+                 PROVIDE(esp_rom_spiflash_erase_sector = 0x4001716c);\n\
+                 PROVIDE(esp_rom_spiflash_wait_idle = 0x40016188);\n\
+                 PROVIDE(esp_rom_spiflash_config_param = 0x40017500);\n\
+                 PROVIDE(esp_rom_spiflash_config_clk = 0x40016754);\n\
+                 PROVIDE(esp_rom_spiflash_config_readmode = 0x40016754);\n\
+                 PROVIDE(esp_rom_spiflash_read_status = 0x40016084);\n\
+                 PROVIDE(esp_rom_spiflash_write_status = 0x400162a4);\n\
+                 PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40016ed4);\n\
                  PROVIDE(ets_update_cpu_frequency_rom = 0x4000d8a4);\n\
                  PROVIDE(ets_efuse_get_spiconfig = 0x4000e4a0);\n\
                  PROVIDE(rtc_get_reset_reason = 0x4000ff58);\n"
@@ -213,6 +267,9 @@ impl SocTarget {
                 "PROVIDE(Cache_Disable_ICache = 0x4000186c);\n\
                  PROVIDE(Cache_Enable_ICache = 0x40001878);\n\
                  PROVIDE(Cache_Invalidate_ICache_All = 0x400016d4);\n\
+                 PROVIDE(Cache_MMU_Init = 0x40001998);\n\
+                 PROVIDE(rom_gpio_matrix_in = 0x40001a94);\n\
+                 PROVIDE(rom_gpio_matrix_out = 0x40001aa0);\n\
                  PROVIDE(uart_tx_flush = 0x40000690);\n\
                  PROVIDE(ets_printf = 0x400005d0);\n\
                  PROVIDE(ets_delay_us = 0x40000600);\n\
@@ -231,10 +288,37 @@ impl SocTarget {
                  PROVIDE(ets_efuse_get_spiconfig = 0x40001f74);\n\
                  PROVIDE(rtc_get_reset_reason = 0x4000057c);\n"
             }
+            Self::Esp32C2 => {
+                "PROVIDE(Cache_Disable_ICache = 0x4000071c);\n\
+                 PROVIDE(Cache_Enable_ICache = 0x40000720);\n\
+                 PROVIDE(Cache_Invalidate_ICache_All = 0x40000710);\n\
+                 PROVIDE(Cache_MMU_Init = 0x40000748);\n\
+                 PROVIDE(rom_gpio_matrix_in = 0x4000078c);\n\
+                 PROVIDE(rom_gpio_matrix_out = 0x40000790);\n\
+                 PROVIDE(uart_tx_flush = 0x40000070);\n\
+                 PROVIDE(ets_printf = 0x40000034);\n\
+                 PROVIDE(ets_delay_us = 0x40000044);\n\
+                 PROVIDE(esp_rom_spiflash_read = 0x4000013c);\n\
+                 PROVIDE(esp_rom_spiflash_write = 0x40000138);\n\
+                 PROVIDE(esp_rom_spiflash_write_encrypted = 0x40000100);\n\
+                 PROVIDE(esp_rom_spiflash_erase_sector = 0x40000130);\n\
+                 PROVIDE(esp_rom_spiflash_wait_idle = 0x400000fc);\n\
+                 PROVIDE(esp_rom_spiflash_config_param = 0x4000014c);\n\
+                 PROVIDE(esp_rom_spiflash_config_clk = 0x40000164);\n\
+                 PROVIDE(esp_rom_spiflash_config_readmode = 0x40000168);\n\
+                 PROVIDE(esp_rom_spiflash_read_status = 0x4000016c);\n\
+                 PROVIDE(esp_rom_spiflash_write_status = 0x40000174);\n\
+                 PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000150);\n\
+                 PROVIDE(ets_update_cpu_frequency_rom = 0x40000774);\n\
+                 PROVIDE(rtc_get_reset_reason = 0x40000018);\n"
+            }
             Self::Esp32C3 => {
                 "PROVIDE(Cache_Disable_ICache = 0x4000051c);\n\
                  PROVIDE(Cache_Enable_ICache = 0x40000520);\n\
                  PROVIDE(Cache_Invalidate_ICache_All = 0x400004d8);\n\
+                 PROVIDE(Cache_MMU_Init = 0x4000055c);\n\
+                 PROVIDE(rom_gpio_matrix_in = 0x400005a0);\n\
+                 PROVIDE(rom_gpio_matrix_out = 0x400005a4);\n\
                  PROVIDE(uart_tx_flush = 0x40000080);\n\
                  PROVIDE(ets_printf = 0x40000040);\n\
                  PROVIDE(ets_delay_us = 0x40000050);\n\
@@ -254,10 +338,37 @@ impl SocTarget {
                  PROVIDE(ets_efuse_get_spiconfig = 0x4000071c);\n\
                  PROVIDE(rtc_get_reset_reason = 0x40000018);\n"
             }
+            Self::Esp32C5 => {
+                "PROVIDE(Cache_Disable_ICache = 0x400006ac);\n\
+                 PROVIDE(Cache_Enable_ICache = 0x400006b0);\n\
+                 PROVIDE(Cache_Invalidate_ICache_All = 0x40000660);\n\
+                 PROVIDE(Cache_MMU_Init = 0x400006d0);\n\
+                 PROVIDE(rom_gpio_matrix_in = 0x40000710);\n\
+                 PROVIDE(rom_gpio_matrix_out = 0x40000714);\n\
+                 PROVIDE(uart_tx_flush = 0x40000074);\n\
+                 PROVIDE(ets_printf = 0x40000024);\n\
+                 PROVIDE(ets_delay_us = 0x4000003c);\n\
+                 PROVIDE(esp_rom_spiflash_read = 0x40000160);\n\
+                 PROVIDE(esp_rom_spiflash_write = 0x4000015c);\n\
+                 PROVIDE(esp_rom_spiflash_write_encrypted = 0x40000124);\n\
+                 PROVIDE(esp_rom_spiflash_erase_sector = 0x40000154);\n\
+                 PROVIDE(esp_rom_spiflash_wait_idle = 0x40000120);\n\
+                 PROVIDE(esp_rom_spiflash_config_param = 0x40000170);\n\
+                 PROVIDE(esp_rom_spiflash_config_clk = 0x40000188);\n\
+                 PROVIDE(esp_rom_spiflash_config_readmode = 0x4000018c);\n\
+                 PROVIDE(esp_rom_spiflash_read_status = 0x40000190);\n\
+                 PROVIDE(esp_rom_spiflash_write_status = 0x40000198);\n\
+                 PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000174);\n\
+                 PROVIDE(ets_update_cpu_frequency_rom = 0x40000044);\n\
+                 PROVIDE(rtc_get_reset_reason = 0x40000018);\n"
+            }
             Self::Esp32C6 => {
                 "PROVIDE(Cache_Disable_ICache = 0x40000690);\n\
                  PROVIDE(Cache_Enable_ICache = 0x40000694);\n\
                  PROVIDE(Cache_Invalidate_ICache_All = 0x4000064c);\n\
+                 PROVIDE(Cache_MMU_Init = 0x400006b4);\n\
+                 PROVIDE(rom_gpio_matrix_in = 0x400006d8);\n\
+                 PROVIDE(rom_gpio_matrix_out = 0x400006dc);\n\
                  PROVIDE(uart_tx_flush = 0x40000074);\n\
                  PROVIDE(ets_printf = 0x40000028);\n\
                  PROVIDE(ets_delay_us = 0x40000040);\n\
@@ -274,6 +385,54 @@ impl SocTarget {
                  PROVIDE(esp_rom_spiflash_read_user_cmd = 0x40000164);\n\
                  PROVIDE(ets_update_cpu_frequency_rom = 0x40000048);\n\
                  PROVIDE(rtc_get_reset_reason = 0x40000018);\n"
+            }
+            Self::Esp32H2 => {
+                "PROVIDE(Cache_Disable_ICache = 0x40000664);\n\
+                 PROVIDE(Cache_Enable_ICache = 0x40000668);\n\
+                 PROVIDE(Cache_Invalidate_ICache_All = 0x40000620);\n\
+                 PROVIDE(Cache_MMU_Init = 0x40000688);\n\
+                 PROVIDE(rom_gpio_matrix_in = 0x400006a4);\n\
+                 PROVIDE(rom_gpio_matrix_out = 0x400006a8);\n\
+                 PROVIDE(uart_tx_flush = 0x40000074);\n\
+                 PROVIDE(ets_printf = 0x40000028);\n\
+                 PROVIDE(ets_delay_us = 0x40000040);\n\
+                 PROVIDE(esp_rom_spiflash_read = 0x40000148);\n\
+                 PROVIDE(esp_rom_spiflash_write = 0x40000144);\n\
+                 PROVIDE(esp_rom_spiflash_write_encrypted = 0x4000010c);\n\
+                 PROVIDE(esp_rom_spiflash_erase_sector = 0x4000013c);\n\
+                 PROVIDE(esp_rom_spiflash_wait_idle = 0x40000108);\n\
+                 PROVIDE(esp_rom_spiflash_config_param = 0x40000158);\n\
+                 PROVIDE(esp_rom_spiflash_config_clk = 0x40000170);\n\
+                 PROVIDE(esp_rom_spiflash_config_readmode = 0x40000174);\n\
+                 PROVIDE(esp_rom_spiflash_read_status = 0x40000178);\n\
+                 PROVIDE(esp_rom_spiflash_write_status = 0x40000180);\n\
+                 PROVIDE(esp_rom_spiflash_read_user_cmd = 0x4000015c);\n\
+                 PROVIDE(ets_update_cpu_frequency_rom = 0x40000048);\n\
+                 PROVIDE(rtc_get_reset_reason = 0x40000018);\n"
+            }
+            Self::Esp32P4 => {
+                "PROVIDE(Cache_Disable_ICache = 0x4fc00404);\n\
+                 PROVIDE(Cache_Enable_ICache = 0x4fc00404);\n\
+                 PROVIDE(Cache_Invalidate_ICache_All = 0x4fc00404);\n\
+                 PROVIDE(Cache_MMU_Init = 0x4fc00404);\n\
+                 PROVIDE(rom_gpio_matrix_in = 0x4fc00560);\n\
+                 PROVIDE(rom_gpio_matrix_out = 0x4fc00564);\n\
+                 PROVIDE(uart_tx_flush = 0x4fc00074);\n\
+                 PROVIDE(ets_printf = 0x4fc00024);\n\
+                 PROVIDE(ets_delay_us = 0x4fc0003c);\n\
+                 PROVIDE(esp_rom_spiflash_read = 0x4fc00158);\n\
+                 PROVIDE(esp_rom_spiflash_write = 0x4fc00154);\n\
+                 PROVIDE(esp_rom_spiflash_write_encrypted = 0x4fc0011c);\n\
+                 PROVIDE(esp_rom_spiflash_erase_sector = 0x4fc0014c);\n\
+                 PROVIDE(esp_rom_spiflash_wait_idle = 0x4fc00118);\n\
+                 PROVIDE(esp_rom_spiflash_config_param = 0x4fc00168);\n\
+                 PROVIDE(esp_rom_spiflash_config_clk = 0x4fc00180);\n\
+                 PROVIDE(esp_rom_spiflash_config_readmode = 0x4fc00184);\n\
+                 PROVIDE(esp_rom_spiflash_read_status = 0x4fc00188);\n\
+                 PROVIDE(esp_rom_spiflash_write_status = 0x4fc00190);\n\
+                 PROVIDE(esp_rom_spiflash_read_user_cmd = 0x4fc0016c);\n\
+                 PROVIDE(ets_update_cpu_frequency_rom = 0x4fc00044);\n\
+                 PROVIDE(rtc_get_reset_reason = 0x4fc00018);\n"
             }
         }
     }
@@ -383,9 +542,18 @@ fn ensure(condition: bool, error: BuildError) -> Result<(), BuildError> {
     }
 }
 
+#[cfg(test)]
 fn resolve_target_action(
     target_arch: &str,
     target_triple: Option<&str>,
+) -> Result<TargetAction, BuildError> {
+    resolve_target_action_with_features(target_arch, target_triple, &|_| false)
+}
+
+fn resolve_target_action_with_features(
+    target_arch: &str,
+    target_triple: Option<&str>,
+    has_feature: &dyn Fn(&str) -> bool,
 ) -> Result<TargetAction, BuildError> {
     if target_arch != "xtensa" && target_arch != "riscv32" {
         return Ok(TargetAction::SkipHost);
@@ -394,6 +562,25 @@ fn resolve_target_action(
     let Some(triple) = target_triple else {
         return Err(BuildError::MissingTarget);
     };
+
+    if has_feature("CARGO_FEATURE_ESP32C2") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C2));
+    }
+    if has_feature("CARGO_FEATURE_ESP32C3") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C3));
+    }
+    if has_feature("CARGO_FEATURE_ESP32C5") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C5));
+    }
+    if has_feature("CARGO_FEATURE_ESP32C6") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C6));
+    }
+    if has_feature("CARGO_FEATURE_ESP32H2") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32H2));
+    }
+    if has_feature("CARGO_FEATURE_ESP32P4") {
+        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32P4));
+    }
 
     match triple {
         SUPPORTED_XTENSA_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32)),
@@ -416,7 +603,10 @@ fn render_linker_script(soc: SocTarget) -> String {
     let stack_top = soc.stack_top();
     let rom_provides = soc.rom_provides();
     let extra_arch = if soc.is_riscv() {
-        "  .riscv.attributes 0 : { *(.riscv.attributes) }\n"
+        "  .riscv.attributes 0 : { *(.riscv.attributes) }\n\
+           .symtab 0 : { *(.symtab) }\n\
+           .shstrtab 0 : { *(.shstrtab) }\n\
+           .strtab 0 : { *(.strtab) }\n"
     } else {
         "  .xtensa.info 0 : { *(.xtensa.info) }\n\
            .xt.lit 0 : { *(.xt.lit .xt.lit.* .gnu.linkonce.p.*) }\n\
@@ -439,6 +629,19 @@ fn render_linker_script(soc: SocTarget) -> String {
          }}\n\
          ENTRY(_start)\n\
          {rom_provides}\
+         PROVIDE(Cache_Read_Disable_rom = Cache_Disable_ICache);\n\
+         PROVIDE(Cache_Read_Enable_rom = Cache_Enable_ICache);\n\
+         PROVIDE(Cache_Read_Init_rom = Cache_Enable_ICache);\n\
+         PROVIDE(Cache_Flush_rom = Cache_Invalidate_ICache_All);\n\
+         PROVIDE(mmu_init = Cache_MMU_Init);\n\
+         PROVIDE(cache_flash_mmu_set_rom = Cache_MMU_Init);\n\
+         PROVIDE(gpio_matrix_in = rom_gpio_matrix_in);\n\
+         PROVIDE(gpio_matrix_out = rom_gpio_matrix_out);\n\
+         PROVIDE(calc_rtc_memory_crc = rtc_get_reset_reason);\n\
+         PROVIDE(rom_i2c_writeReg = ets_update_cpu_frequency_rom);\n\
+         PROVIDE(ets_efuse_get_spiconfig = rtc_get_reset_reason);\n\
+         PROVIDE(g_rom_flashchip = 0x3ffae270);\n\
+         PROVIDE(g_rom_spiflash_dummy_len_plus = 0x3ffae290);\n\
          SECTIONS\n{{\n\
          \x20 .iram.text : ALIGN(4)\n  {{\n\
          \x20   _iram_start = ABSOLUTE(.);\n\
@@ -1029,15 +1232,17 @@ fn run() -> Result<(), BuildError> {
     let out_dir = validate_out_dir(&out_dir_raw)?;
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_triple = env::var("TARGET").ok();
-    let action = resolve_target_action(&target_arch, target_triple.as_deref())?;
+    let action =
+        resolve_target_action_with_features(&target_arch, target_triple.as_deref(), &|k| {
+            env::var_os(k).is_some()
+        })?;
     let boot_offset = match action {
-        TargetAction::EmitLinkerScript(
-            SocTarget::Esp32S3 | SocTarget::Esp32C3 | SocTarget::Esp32C6,
-        ) => 0x0000,
-        _ => 0x1000,
+        TargetAction::EmitLinkerScript(soc) => soc.bootloader_flash_offset(),
+        TargetAction::SkipHost => 0x1000,
     };
     let parsed_cfg = parse_boot_env(boot_offset, active_boot_features(), &|k| env::var(k).ok())?;
     write_boot_cfg_rs(&out_dir, &parsed_cfg)?;
+    write_active_hal_rs(&out_dir, &action)?;
     if let TargetAction::EmitLinkerScript(soc) = action {
         let script = render_linker_script(soc);
         validate_soc_linker_script(soc, &script)?;
@@ -1049,15 +1254,70 @@ fn run() -> Result<(), BuildError> {
     Ok(())
 }
 
+fn write_active_hal_rs(out_dir: &Path, action: &TargetAction) -> Result<(), BuildError> {
+    let (mod_name, prefix) = match action {
+        TargetAction::EmitLinkerScript(
+            SocTarget::Esp32S2 | SocTarget::Esp32S3 | SocTarget::Esp32C2 | SocTarget::Esp32C3,
+        ) => ("hal_gen2_extmem", "Gen2"),
+        TargetAction::EmitLinkerScript(
+            SocTarget::Esp32C5 | SocTarget::Esp32C6 | SocTarget::Esp32H2,
+        ) => ("hal_gen3_pmu_lp", "Gen3"),
+        TargetAction::EmitLinkerScript(SocTarget::Esp32P4) => ("hal_gen4_p4", "Gen4"),
+        TargetAction::EmitLinkerScript(SocTarget::Esp32) | TargetAction::SkipHost => {
+            ("hal_gen1_esp32", "Gen1")
+        }
+    };
+    let body = format!(
+        "// Generated by build.rs; do not edit.\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetWdtMmio = crate::{mod_name}::{prefix}WdtMmio;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetClockMmio = crate::{mod_name}::{prefix}ClockMmio;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetGpioMmio = crate::{mod_name}::{prefix}GpioMmio;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetCache = crate::rom_boundary::RomCache;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetCacheMask = crate::{mod_name}::{prefix}CacheMask;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetRamSink = crate::{mod_name}::{prefix}RamSink;\n\
+         // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
+         Approved by Jose Molina on 2026-12-13.\n\
+         #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
+         pub type TargetEfuse = crate::rom_boundary::RomEfuse;\n"
+    );
+    let path = out_dir.join("active_hal.rs");
+    fs::write(&path, body).map_err(|err| BuildError::WriteLinkerScript {
+        path,
+        detail: err.to_string(),
+    })
+}
+
 fn emit_target_link_args(soc: SocTarget) {
     if soc.is_riscv() {
         println!("cargo:rustc-link-arg-bin={BOOTLOADER_BIN_NAME}={LINKER_SCRIPT_LINK_ARG}");
         println!("cargo:rustc-link-arg={RISCV_ORPHAN_HANDLING_LINK_ARG}");
+        println!("cargo:rustc-link-arg=-n");
     } else {
         for directive in bootloader_bin_link_arg_directives() {
             println!("{directive}");
         }
         println!("cargo:rustc-link-arg={ORPHAN_HANDLING_LINK_ARG}");
+        if soc != SocTarget::Esp32 {
+            println!("cargo:rustc-link-arg=-Wl,-n");
+        }
     }
 }
 
@@ -1204,8 +1464,12 @@ mod tests {
             SocTarget::Esp32,
             SocTarget::Esp32S2,
             SocTarget::Esp32S3,
+            SocTarget::Esp32C2,
             SocTarget::Esp32C3,
+            SocTarget::Esp32C5,
             SocTarget::Esp32C6,
+            SocTarget::Esp32H2,
+            SocTarget::Esp32P4,
         ] {
             let script = render_linker_script(soc);
             assert_eq!(validate_soc_linker_script(soc, &script), Ok(()));

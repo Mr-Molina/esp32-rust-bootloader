@@ -13,6 +13,10 @@ pub mod flash_enc;
 pub mod flash_mmap;
 pub mod flash_vendor;
 pub mod gpio16;
+pub mod hal_gen1_esp32;
+pub mod hal_gen2_extmem;
+pub mod hal_gen3_pmu_lp;
+pub mod hal_gen4_p4;
 pub mod hw_crypto;
 pub mod image_verify;
 pub mod mem_protect;
@@ -40,9 +44,7 @@ pub use boot::{run_bootloader, run_bootloader_with_hooks};
 #[cfg(target_arch = "xtensa")]
 pub use boot::{run_xtensa_boot, run_xtensa_boot_with_hooks};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub use clock_spi_psram::{
-    attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, TargetClockMmio, XtensaClockMmio,
-};
+pub use clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, XtensaClockMmio};
 pub use clock_spi_psram::{
     calibrate_rtc_slow_clk_hz, clamp_target_cpu_freq, configure_system_clocks, configure_ticks,
     estimate_xtal_mhz, uart0_clkdiv_for_115200, ClockError, ClockMmio, ClockReadReg, ClockWriteReg,
@@ -72,14 +74,14 @@ pub use flash_vendor::{
 };
 pub use gpio16::{init_gpio16_psram_cs, Gpio16ReadReg, Gpio16WriteReg, GpioMmio};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub use gpio16::{init_gpio16_xtensa, TargetGpioMmio, XtensaGpioMmio};
+pub use gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 pub use hw_crypto::{
     CryptoHwError, EccPointVerifier, EcdsaCurve, HwEcc, HwSha256, Sha256Accelerator, ShaMmioOps,
     SoftwareSha256Accel, TargetHwSha256, TargetShaMmio, MAX_SHA_BUSY_POLLS,
 };
 pub use image_verify::{
-    parse_app_image_for_fast_wake, verify_app_image, ImageLoadMode, ImageVerifyError, SegmentKind,
-    VerifiedImage, VerifiedSegment,
+    parse_app_image_for_fast_wake, verify_app_image, verify_app_image_for_soc, ImageLoadMode,
+    ImageVerifyError, SegmentKind, VerifiedImage, VerifiedSegment,
 };
 pub use mem_protect::{
     apply_region_protection, validate_region_table, MemProtectOps, MpuRegion, MpuRegionAttr,
@@ -133,15 +135,20 @@ pub use secure_boot::{
     SecureBootV2Algo, SecureBootV2Block, SoftwareRsa,
 };
 pub use secure_boot_v1::{ensure_secure_boot_v1_provisioned, SecureBootV1IvDigest};
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub use soc::{
+    TargetCache, TargetCacheMask, TargetClockMmio, TargetEfuse, TargetGpioMmio, TargetRamSink,
+    TargetWdtMmio,
+};
 pub use strap::{
     check_long_hold_gpio, erase_factory_reset_partitions, StrapError, StrapHoldOutcome,
     StrapPullMode,
 };
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub use wdt::XtensaWdtMmio;
 pub use wdt::{
     configure_all_watchdogs_and_glitch, configure_brownout_and_isolation, configure_vddsdio_boost,
     configure_watchdogs, configure_watchdogs_and_isolation, hold_app_cpu_in_reset,
     record_boot_stage, rtc_wdt_feed, sw_reset_and_halt, trigger_sw_reset, VddSdioMode, WdtMmio,
     WdtReg, BOOT_BREADCRUMB_REG,
 };
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub use wdt::{TargetWdtMmio, XtensaWdtMmio};

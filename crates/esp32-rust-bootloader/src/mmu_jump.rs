@@ -1200,7 +1200,7 @@ pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
         // JUSTIFICATION: Diverging fault reset on invalid entry address.
         // SAFETY: Single-core boot CPU with interrupts masked; execution
         // diverges immediately inside `sw_reset_and_halt`.
-        let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
+        let mut wdt = unsafe { crate::soc::TargetWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
     }
     // DEVIATION R9-1: Bare-metal inline assembly jump to verified entry
@@ -1234,7 +1234,7 @@ pub unsafe fn jump_to_wake_stub(entry_addr: u32) -> ! {
         // JUSTIFICATION: Diverging fault reset on invalid wake stub address.
         // SAFETY: Single-core boot CPU with interrupts masked; execution
         // diverges immediately inside `sw_reset_and_halt`.
-        let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
+        let mut wdt = unsafe { crate::soc::TargetWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
     }
     // DEVIATION R9-1: Bare-metal inline assembly jump to verified wake stub.

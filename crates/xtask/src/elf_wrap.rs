@@ -28,6 +28,185 @@ pub const ESP_SEGMENT_HEADER_LEN: usize = 8;
 
 /// ELF machine code for Tensilica Xtensa (`EM_XTENSA`).
 pub const EM_XTENSA: u16 = 94;
+/// ELF machine code for RISC-V (`EM_RISCV`).
+pub const EM_RISCV: u16 = 243;
+
+/// Supported ESP-IDF v5.5 target SoCs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChipTarget {
+    /// ESP32 (`xtensa-esp32-none-elf`).
+    Esp32,
+    /// ESP32-S2 (`xtensa-esp32s2-none-elf`).
+    Esp32S2,
+    /// ESP32-S3 (`xtensa-esp32s3-none-elf`).
+    Esp32S3,
+    /// ESP32-C2 (`riscv32imc-unknown-none-elf`).
+    Esp32C2,
+    /// ESP32-C3 (`riscv32imc-unknown-none-elf`).
+    Esp32C3,
+    /// ESP32-C5 (`riscv32imac-unknown-none-elf`).
+    Esp32C5,
+    /// ESP32-C6 (`riscv32imac-unknown-none-elf`).
+    Esp32C6,
+    /// ESP32-H2 (`riscv32imac-unknown-none-elf`).
+    Esp32H2,
+    /// ESP32-P4 (`riscv32imac-unknown-none-elf`).
+    Esp32P4,
+}
+
+impl ChipTarget {
+    /// Parses a lowercase `--chip` name.
+    ///
+    /// # Errors
+    /// Returns an error if `name` is not one of the nine supported SoCs.
+    pub fn from_name(name: &str) -> Result<Self, String> {
+        ensure(!name.is_empty(), "Empty --chip name")?;
+        ensure(name.len() <= 16, "Invalid --chip name length")?;
+        match name {
+            "esp32" => Ok(Self::Esp32),
+            "esp32s2" => Ok(Self::Esp32S2),
+            "esp32s3" => Ok(Self::Esp32S3),
+            "esp32c2" => Ok(Self::Esp32C2),
+            "esp32c3" => Ok(Self::Esp32C3),
+            "esp32c5" => Ok(Self::Esp32C5),
+            "esp32c6" => Ok(Self::Esp32C6),
+            "esp32h2" => Ok(Self::Esp32H2),
+            "esp32p4" => Ok(Self::Esp32P4),
+            _ => Err(format!("Unsupported --chip '{name}'")),
+        }
+    }
+
+    /// Returns the Cargo feature / lowercase chip name.
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Esp32 => "esp32",
+            Self::Esp32S2 => "esp32s2",
+            Self::Esp32S3 => "esp32s3",
+            Self::Esp32C2 => "esp32c2",
+            Self::Esp32C3 => "esp32c3",
+            Self::Esp32C5 => "esp32c5",
+            Self::Esp32C6 => "esp32c6",
+            Self::Esp32H2 => "esp32h2",
+            Self::Esp32P4 => "esp32p4",
+        }
+    }
+
+    /// Returns the Rust target triple for this chip.
+    #[must_use]
+    pub const fn target_triple(self) -> &'static str {
+        match self {
+            Self::Esp32 => "xtensa-esp32-none-elf",
+            Self::Esp32S2 => "xtensa-esp32s2-none-elf",
+            Self::Esp32S3 => "xtensa-esp32s3-none-elf",
+            Self::Esp32C2 | Self::Esp32C3 => "riscv32imc-unknown-none-elf",
+            Self::Esp32C5 | Self::Esp32C6 | Self::Esp32H2 | Self::Esp32P4 => {
+                "riscv32imac-unknown-none-elf"
+            }
+        }
+    }
+
+    /// Returns `true` for RISC-V targets.
+    #[must_use]
+    pub const fn is_riscv(self) -> bool {
+        !matches!(self, Self::Esp32 | Self::Esp32S2 | Self::Esp32S3)
+    }
+
+    /// Returns the expected ELF `e_machine`.
+    #[must_use]
+    pub const fn elf_machine(self) -> u16 {
+        if self.is_riscv() {
+            EM_RISCV
+        } else {
+            EM_XTENSA
+        }
+    }
+
+    /// Returns the ESP-IDF `chip_id` header value.
+    #[must_use]
+    pub const fn chip_id(self) -> u16 {
+        match self {
+            Self::Esp32 => 0x0000,
+            Self::Esp32S2 => 0x0002,
+            Self::Esp32S3 => 0x0009,
+            Self::Esp32C2 => 0x000C,
+            Self::Esp32C3 => 0x0005,
+            Self::Esp32C5 => 0x0017,
+            Self::Esp32C6 => 0x000D,
+            Self::Esp32H2 => 0x0010,
+            Self::Esp32P4 => 0x0012,
+        }
+    }
+
+    /// Returns the bootloader SPI flash offset.
+    #[must_use]
+    pub const fn bootloader_flash_offset(self) -> u32 {
+        match self {
+            Self::Esp32 | Self::Esp32S2 => 0x1000,
+            Self::Esp32S3 | Self::Esp32C2 | Self::Esp32C3 | Self::Esp32C6 | Self::Esp32H2 => 0x0000,
+            Self::Esp32C5 | Self::Esp32P4 => 0x2000,
+        }
+    }
+
+    /// Returns the bootloader IRAM range.
+    #[must_use]
+    pub const fn iram_range(self) -> std::ops::Range<u32> {
+        match self {
+            Self::Esp32 => 0x4007_8000..0x4008_0000,
+            Self::Esp32S2 => 0x4004_A000..0x4005_5000,
+            Self::Esp32S3 => 0x403C_8700..0x403D_2700,
+            Self::Esp32C2 => 0x403A_8370..0x403B_1B70,
+            Self::Esp32C3 => 0x403C_BF10..0x403D_5710,
+            Self::Esp32C5 => 0x4084_BBA0..0x4085_55A0,
+            Self::Esp32C6 => 0x4086_B910..0x4087_5610,
+            Self::Esp32H2 => 0x4083_D2D0..0x4084_6FD0,
+            Self::Esp32P4 => 0x4FFA_B2C0..0x4FFB_5FC0,
+        }
+    }
+
+    /// Returns the bootloader DRAM range.
+    #[must_use]
+    pub const fn dram_range(self) -> std::ops::Range<u32> {
+        match self {
+            Self::Esp32 => 0x3FFF_0030..0x3FFF_5FF0,
+            Self::Esp32S2 => 0x3FFE_5000..0x3FFE_AB00,
+            Self::Esp32S3 => 0x3FCE_2700..0x3FCE_7700,
+            Self::Esp32C2 => 0x3FCD_5B70..0x3FCD_AB70,
+            Self::Esp32C3 => 0x3FCD_5710..0x3FCD_A710,
+            Self::Esp32C5 => 0x4085_55A0..0x4085_A5A0,
+            Self::Esp32C6 => 0x4087_5610..0x4087_A610,
+            Self::Esp32H2 => 0x4084_6FD0..0x4084_BFD0,
+            Self::Esp32P4 => 0x4FFB_5FC0..0x4FFB_AFC0,
+        }
+    }
+
+    /// Returns the 16-byte-aligned stack top address.
+    #[must_use]
+    pub const fn stack_top(self) -> u32 {
+        match self {
+            Self::Esp32 => 0x3FFF_7FF0,
+            Self::Esp32S2 => 0x3FFE_CB00,
+            Self::Esp32S3 => 0x3FCE_9700,
+            Self::Esp32C2 => 0x3FCD_CB70,
+            Self::Esp32C3 => 0x3FCD_C710,
+            Self::Esp32C5 => 0x4085_C5A0,
+            Self::Esp32C6 => 0x4087_C610,
+            Self::Esp32H2 => 0x4084_DFD0,
+            Self::Esp32P4 => 0x4FFB_CFC0,
+        }
+    }
+}
+
+/// Verified RISC-V `_start` reset-prologue evidence.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RiscvStartEvidence {
+    /// `csrw mie, zero` was decoded in `_start`.
+    pub masked_mie: bool,
+    /// `csrci mstatus, 8` was decoded in `_start`.
+    pub cleared_mstatus_mie: bool,
+    /// Value written to `sp` (`x2`), if resolved.
+    pub sp_value: Option<u32>,
+}
 /// ELF object file type for an executable (`ET_EXEC`).
 pub const ET_EXEC: u16 = 2;
 /// ELF class for 32-bit architecture (`ELFCLASS32`).
@@ -2180,7 +2359,10 @@ fn padded_len(len: usize) -> Result<usize, String> {
     Ok(aligned)
 }
 
-fn validate_segment_window(seg: &PtLoad<'_>) -> Result<(u64, u64, usize), String> {
+fn validate_segment_window_for_chip(
+    seg: &PtLoad<'_>,
+    chip: ChipTarget,
+) -> Result<(u64, u64, usize), String> {
     let idx = seg.index;
     ensure(
         seg.vaddr.is_multiple_of(4),
@@ -2195,23 +2377,25 @@ fn validate_segment_window(seg: &PtLoad<'_>) -> Result<(u64, u64, usize), String
     let end = start
         .checked_add(span)
         .ok_or_else(|| format!("PT_LOAD[{idx}] virtual address span overflow"))?;
+    let iram = chip.iram_range();
+    let dram = chip.dram_range();
     let inside = |r: &std::ops::Range<u32>| start >= u64::from(r.start) && end <= u64::from(r.end);
     if seg.flags & PF_X != 0 {
         ensure(
-            inside(&BOOTLOADER_IRAM),
+            inside(&iram),
             format!(
                 "Executable (PF_X) PT_LOAD[{idx}] [{start:#010x}..{end:#010x}) lies outside \
                  bootloader IRAM [{:#010x}..{:#010x})",
-                BOOTLOADER_IRAM.start, BOOTLOADER_IRAM.end,
+                iram.start, iram.end,
             ),
         )?;
     } else {
         ensure(
-            inside(&BOOTLOADER_DRAM),
+            inside(&dram),
             format!(
                 "Non-executable (!PF_X) PT_LOAD[{idx}] [{start:#010x}..{end:#010x}) lies outside \
                  bootloader DRAM [{:#010x}..{:#010x})",
-                BOOTLOADER_DRAM.start, BOOTLOADER_DRAM.end,
+                dram.start, dram.end,
             ),
         )?;
     }
@@ -2248,18 +2432,23 @@ fn validate_non_overlapping_spans(spans: &mut [(u64, u64, usize)]) -> Result<(),
 ///
 /// Each segment's span is `max(filesz rounded up to 4, memsz)`: the ROM writes
 /// the padded payload, and the program owns `memsz` bytes at run time.
-fn validate_bootloader_layout(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<(), String> {
+fn validate_bootloader_layout_for_chip(
+    e_entry: u32,
+    segments: &[PtLoad<'_>],
+    chip: ChipTarget,
+) -> Result<(), String> {
     ensure(!segments.is_empty(), "No PT_LOAD segments to validate")?;
     let mut spans: Vec<(u64, u64, usize)> = Vec::with_capacity(segments.len());
     for seg in segments {
-        spans.push(validate_segment_window(seg)?);
+        spans.push(validate_segment_window_for_chip(seg, chip)?);
     }
     ensure(spans.len() == segments.len(), "Segment span count mismatch")?;
     validate_non_overlapping_spans(&mut spans)?;
 
+    let iram = chip.iram_range();
     let entry_ok = segments.iter().any(|s| {
         s.flags & PF_X != 0
-            && BOOTLOADER_IRAM.contains(&e_entry)
+            && iram.contains(&e_entry)
             && u64::from(e_entry) >= u64::from(s.vaddr)
             && u64::from(e_entry) < u64::from(s.vaddr) + s.data.len() as u64
     });
@@ -2305,9 +2494,15 @@ fn append_esp_segments(out: &mut Vec<u8>, emitted: &[&PtLoad<'_>]) -> Result<u8,
     Ok(xor_chk)
 }
 
-fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Vec<u8>, String> {
+fn emit_esp_bootloader_image_for_chip(
+    e_entry: u32,
+    segments: &[PtLoad<'_>],
+    chip: ChipTarget,
+    flash_mode: u8,
+    flash_freq_size: u8,
+) -> Result<Vec<u8>, String> {
     ensure(
-        BOOTLOADER_IRAM.contains(&e_entry),
+        chip.iram_range().contains(&e_entry),
         "Bootloader entry outside IRAM",
     )?;
     let emitted: Vec<&PtLoad<'_>> = segments.iter().filter(|s| !s.data.is_empty()).collect();
@@ -2324,13 +2519,13 @@ fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Ve
     let mut out = vec![
         ESP_IMAGE_HEADER_MAGIC,
         seg_count_u8,
-        ESP_FLASH_MODE_DIO,
-        ESP_FLASH_SPI_40MHZ_4MB,
+        flash_mode,
+        flash_freq_size,
     ];
     out.extend_from_slice(&e_entry.to_le_bytes());
     out.push(ESP_WP_PIN_DISABLED);
     out.extend_from_slice(&[0u8; 3]); // spi_pin_drv
-    out.extend_from_slice(&0u16.to_le_bytes()); // chip_id = 0
+    out.extend_from_slice(&chip.chip_id().to_le_bytes());
     out.push(0); // min_chip_rev = 0
     out.extend_from_slice(&0u16.to_le_bytes()); // min_chip_rev_full = 0
     out.extend_from_slice(&ESP_MAX_CHIP_REV_V3_99.to_le_bytes()); // max_chip_rev_full
@@ -2356,23 +2551,27 @@ fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Ve
     Ok(out)
 }
 
-/// Packs an `EM_XTENSA` ELF32 executable into an ESP32 `0xE9` image.
+/// Packs an `EM_XTENSA` or `EM_RISCV` ELF32 executable into a `0xE9` image
+/// for the specified [`ChipTarget`].
 ///
 /// # Errors
-/// Returns an error if the ELF header, program headers, or section headers
-/// are malformed, `e_machine != EM_XTENSA`, any `PT_LOAD` segment has corrupt
-/// or out-of-bounds slices, the segment count is not in `1..=16`, a segment is
-/// unaligned, outside the bootloader IRAM/DRAM windows, or overlaps another
-/// (after 4-byte padding), or the entry point is not in an executable IRAM
-/// segment.
-pub fn pack_esp_bootloader_bin(elf_bytes: &[u8]) -> Result<Vec<u8>, String> {
+/// Returns an error if the ELF header, machine type, segments, or entry point
+/// fail validation for `chip`.
+pub fn pack_esp_bootloader_bin_for_chip(
+    elf_bytes: &[u8],
+    chip: ChipTarget,
+    flash_mode: u8,
+    flash_freq_size: u8,
+) -> Result<Vec<u8>, String> {
     ensure(!elf_bytes.is_empty(), "Bootloader ELF input is empty")?;
     let hdr = parse_elf32_header(elf_bytes)?;
+    let expected_machine = chip.elf_machine();
     ensure(
-        hdr.machine == EM_XTENSA,
+        hdr.machine == expected_machine,
         format!(
-            "Unsupported ELF machine {} (expected EM_XTENSA={EM_XTENSA})",
-            hdr.machine
+            "Unsupported ELF machine {} for {} (expected {expected_machine})",
+            hdr.machine,
+            chip.name()
         ),
     )?;
     validate_phdr_table(&hdr, elf_bytes.len())?;
@@ -2388,8 +2587,26 @@ pub fn pack_esp_bootloader_bin(elf_bytes: &[u8]) -> Result<Vec<u8>, String> {
         emitted_count != 0 && emitted_count <= 16,
         format!("Invalid PT_LOAD segment count {emitted_count} (must be 1..=16)"),
     )?;
-    validate_bootloader_layout(hdr.entry, &segments)?;
-    emit_esp_bootloader_image(hdr.entry, &segments)
+    validate_bootloader_layout_for_chip(hdr.entry, &segments, chip)?;
+    emit_esp_bootloader_image_for_chip(hdr.entry, &segments, chip, flash_mode, flash_freq_size)
+}
+
+/// Packs an `EM_XTENSA` ELF32 executable into an ESP32 `0xE9` image.
+///
+/// # Errors
+/// Returns an error if the ELF header, program headers, or section headers
+/// are malformed, `e_machine != EM_XTENSA`, any `PT_LOAD` segment has corrupt
+/// or out-of-bounds slices, the segment count is not in `1..=16`, a segment is
+/// unaligned, outside the bootloader IRAM/DRAM windows, or overlaps another
+/// (after 4-byte padding), or the entry point is not in an executable IRAM
+/// segment.
+pub fn pack_esp_bootloader_bin(elf_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    pack_esp_bootloader_bin_for_chip(
+        elf_bytes,
+        ChipTarget::Esp32,
+        ESP_FLASH_MODE_DIO,
+        ESP_FLASH_SPI_40MHZ_4MB,
+    )
 }
 
 fn cstr_at(table: &[u8], off: usize) -> Result<&[u8], String> {
@@ -2670,9 +2887,69 @@ fn workspace_root() -> Result<PathBuf, String> {
 }
 
 struct BuildBootloaderArgs {
+    chip: ChipTarget,
+    flash_mode: u8,
+    flash_freq_nibble: u8,
+    flash_size_nibble: u8,
     elf_override: Option<PathBuf>,
     out_override: Option<PathBuf>,
     partition_offset: u32,
+}
+
+fn parse_flash_mode_arg(raw: &OsString) -> Result<u8, String> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "Invalid non-UTF-8 --flash-mode value".to_string())?;
+    ensure(!text.is_empty(), "Empty --flash-mode")?;
+    ensure(text.len() <= 8, "Invalid --flash-mode length")?;
+    match text {
+        "qio" => Ok(0),
+        "qout" => Ok(1),
+        "dio" => Ok(2),
+        "dout" => Ok(3),
+        _ => Err(format!("Unsupported --flash-mode '{text}'")),
+    }
+}
+
+fn parse_flash_freq_arg(raw: &OsString) -> Result<u8, String> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "Invalid non-UTF-8 --flash-freq value".to_string())?;
+    ensure(!text.is_empty(), "Empty --flash-freq")?;
+    ensure(text.len() <= 8, "Invalid --flash-freq length")?;
+    match text {
+        "80m" => Ok(0x0F),
+        "40m" => Ok(0x00),
+        "26m" => Ok(0x01),
+        "20m" => Ok(0x02),
+        _ => Err(format!("Unsupported --flash-freq '{text}'")),
+    }
+}
+
+fn parse_flash_size_arg(raw: &OsString) -> Result<u8, String> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "Invalid non-UTF-8 --flash-size value".to_string())?;
+    ensure(!text.is_empty(), "Empty --flash-size")?;
+    ensure(text.len() <= 8, "Invalid --flash-size length")?;
+    match text {
+        "1m" => Ok(0x00),
+        "2m" => Ok(0x10),
+        "4m" => Ok(0x20),
+        "8m" => Ok(0x30),
+        "16m" => Ok(0x40),
+        "32m" => Ok(0x50),
+        "64m" => Ok(0x60),
+        "128m" => Ok(0x70),
+        _ => Err(format!("Unsupported --flash-size '{text}'")),
+    }
+}
+
+fn parse_chip_arg(raw: &OsString) -> Result<ChipTarget, String> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "Invalid non-UTF-8 --chip value".to_string())?;
+    ChipTarget::from_name(text)
 }
 
 fn parse_partition_offset_hex(raw: &OsString) -> Result<u32, String> {
@@ -2692,60 +2969,55 @@ fn parse_partition_offset_hex(raw: &OsString) -> Result<u32, String> {
     Ok(val)
 }
 
+fn print_build_bootloader_help() {
+    println!(
+        "Usage: cargo xtask build-bootloader [--chip <SOC>] [--flash-mode <MODE>] \
+         [--flash-freq <FREQ>] [--flash-size <SIZE>] [--partition-offset <HEX>] \
+         [--elf <PATH>] [--out <PATH>]"
+    );
+}
+
 fn parse_build_bootloader_args(args: &[OsString]) -> Result<Option<BuildBootloaderArgs>, String> {
+    let mut chip = ChipTarget::Esp32;
+    let mut flash_mode: u8 = ESP_FLASH_MODE_DIO;
+    let mut flash_freq_nibble: u8 = 0x00;
+    let mut flash_size_nibble: u8 = 0x20;
     let mut elf_override: Option<PathBuf> = None;
     let mut out_override: Option<PathBuf> = None;
     let mut partition_offset: u32 = 0x8000;
     let mut i = 0;
-    ensure(args.len() <= 10, "Too many arguments for build-bootloader")?;
+    ensure(args.len() <= 18, "Too many arguments for build-bootloader")?;
 
     while let Some(arg) = args.get(i) {
-        let Some(flag) = arg.to_str() else {
-            return Err(format!(
-                "Invalid non-UTF-8 option '{}' for build-bootloader",
-                arg.to_string_lossy()
-            ));
-        };
+        let flag = arg
+            .to_str()
+            .ok_or_else(|| "Invalid non-UTF-8 option for build-bootloader".to_string())?;
+        if matches!(flag, "--help" | "-h") {
+            print_build_bootloader_help();
+            return Ok(None);
+        }
+        i += 1;
+        let val = args
+            .get(i)
+            .ok_or_else(|| format!("Missing argument for {flag}"))?;
         match flag {
-            "--elf" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "Missing argument for --elf".to_string())?;
-                elf_override = Some(PathBuf::from(val));
-            }
-            "--out" | "-o" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "Missing argument for --out".to_string())?;
-                out_override = Some(PathBuf::from(val));
-            }
-            "--partition-offset" => {
-                i += 1;
-                let val = args
-                    .get(i)
-                    .ok_or_else(|| "Missing argument for --partition-offset".to_string())?;
-                partition_offset = parse_partition_offset_hex(val)?;
-            }
-            "--help" | "-h" => {
-                println!(
-                    "Usage: cargo xtask build-bootloader [--elf <PATH>] [--out <PATH>] \
-                     [--partition-offset <HEX>]\n\
-                     \x20 --elf <PATH>               pack and verify a prebuilt ELF\n\
-                     \x20 --out <PATH>               output .bin (default: next to ELF)\n\
-                     \x20 --partition-offset <HEX>   partition table offset (default: 0x8000)"
-                );
-                return Ok(None);
-            }
-            other => {
-                return Err(format!("Unknown option '{other}' for build-bootloader"));
-            }
+            "--chip" => chip = parse_chip_arg(val)?,
+            "--flash-mode" => flash_mode = parse_flash_mode_arg(val)?,
+            "--flash-freq" => flash_freq_nibble = parse_flash_freq_arg(val)?,
+            "--flash-size" => flash_size_nibble = parse_flash_size_arg(val)?,
+            "--elf" => elf_override = Some(PathBuf::from(val)),
+            "--out" | "-o" => out_override = Some(PathBuf::from(val)),
+            "--partition-offset" => partition_offset = parse_partition_offset_hex(val)?,
+            other => return Err(format!("Unknown option '{other}' for build-bootloader")),
         }
         i += 1;
     }
 
     Ok(Some(BuildBootloaderArgs {
+        chip,
+        flash_mode,
+        flash_freq_nibble,
+        flash_size_nibble,
         elf_override,
         out_override,
         partition_offset,
@@ -2781,25 +3053,36 @@ const CLEARED_BUILD_ENV: [&str; 12] = [
     "CARGO_TARGET_XTENSA_ESP32_NONE_ELF_RUSTFLAGS",
 ];
 
-fn bootloader_build_command(root: &Path) -> Command {
+fn bootloader_build_command_for_chip(root: &Path, chip: ChipTarget) -> Command {
     let mut cmd = Command::new("cargo");
-    let _ = cmd.current_dir(root).args([
-        "+esp",
+    let _ = cmd.current_dir(root);
+    if !chip.is_riscv() {
+        let _ = cmd.arg("+esp");
+    }
+    let _ = cmd.args([
         "build",
         "--target",
-        "xtensa-esp32-none-elf",
-        "-Zbuild-std=core,alloc",
+        chip.target_triple(),
         "-p",
         BOOTLOADER_PACKAGE,
-        "--release",
-        "--message-format=json-render-diagnostics",
-    ]); // Command builder methods return &mut Command for chaining.
-    for key in CLEARED_BUILD_ENV {
-        let _ = cmd.env_remove(key); // Command::env_remove returns &mut Command.
+        "--no-default-features",
+        "--features",
+    ]);
+    let _ = cmd.arg(format!("log-none,{}", chip.name()));
+    if !chip.is_riscv() {
+        let _ = cmd.arg("-Zbuild-std=core,alloc");
     }
-    // Command::stderr returns &mut Command.
+    let _ = cmd.args(["--release", "--message-format=json-render-diagnostics"]);
+    for key in CLEARED_BUILD_ENV {
+        let _ = cmd.env_remove(key);
+    }
     let _ = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
     cmd
+}
+
+#[cfg(test)]
+fn bootloader_build_command(root: &Path) -> Command {
+    bootloader_build_command_for_chip(root, ChipTarget::Esp32)
 }
 
 /// The bootloader executable reported by Cargo for one build invocation.
@@ -2901,11 +3184,17 @@ fn check_artifact_freshness(
     Ok(())
 }
 
-fn build_bootloader_elf() -> Result<(PathBuf, bool), String> {
+fn build_bootloader_elf_for_chip(
+    chip: ChipTarget,
+    part_offset: u32,
+) -> Result<(PathBuf, bool), String> {
     let root = workspace_root()?;
-    let mut cmd = bootloader_build_command(&root);
-    if let Some(child_path) = build_xtensa_child_path() {
-        let _ = cmd.env("PATH", child_path); // Command::env returns &mut Command.
+    let mut cmd = bootloader_build_command_for_chip(&root, chip);
+    let _ = cmd.env("ESP_BOOT_PART_OFFSET", format!("0x{part_offset:X}"));
+    if !chip.is_riscv() {
+        if let Some(child_path) = build_xtensa_child_path() {
+            let _ = cmd.env("PATH", child_path);
+        }
     }
     for key in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
         if std::env::var_os(key).is_some() {
@@ -3045,7 +3334,7 @@ fn resolve_elf_and_out(
         );
         (elf, "prebuilt ELF (cargo build skipped)")
     } else {
-        let (path, fresh) = build_bootloader_elf()?;
+        let (path, fresh) = build_bootloader_elf_for_chip(parsed.chip, parsed.partition_offset)?;
         let source = if fresh {
             "cargo build (artifact up to date)"
         } else {
@@ -3067,7 +3356,11 @@ fn resolve_elf_and_out(
     Ok((elf_path, source, out_path))
 }
 
-fn validate_boot_cfg_note(elf_bytes: &[u8], expected_part_offset: u32) -> Result<usize, String> {
+fn validate_boot_cfg_note_for_chip(
+    elf_bytes: &[u8],
+    expected_part_offset: u32,
+    expected_chip_id: Option<u16>,
+) -> Result<usize, String> {
     let hdr = parse_elf32_header(elf_bytes)?;
     let shdrs = read_section_headers(elf_bytes, &hdr)?;
     let shstr_hdr = shdrs
@@ -3081,6 +3374,15 @@ fn validate_boot_cfg_note(elf_bytes: &[u8], expected_part_offset: u32) -> Result
             ensure(note.len() == 16, "Invalid .note.esp_boot_cfg length")?;
             let magic = read_u32_le(note, 0)?;
             ensure(magic == 0x4553_5042, "Invalid .note.esp_boot_cfg magic")?;
+            if let Some(exp_id) = expected_chip_id {
+                let chip_id = read_u16_le(note, 4)?;
+                ensure(
+                    chip_id == exp_id,
+                    format!(
+                        "ELF .note.esp_boot_cfg chip_id 0x{chip_id:04X} != expected 0x{exp_id:04X}"
+                    ),
+                )?;
+            }
             let boot_offset = read_u32_le(note, 6)?;
             let part_offset = read_u32_le(note, 10)?;
             let journal_sectors = u32::from(note.get(14).copied().unwrap_or(0));
@@ -3099,6 +3401,121 @@ fn validate_boot_cfg_note(elf_bytes: &[u8], expected_part_offset: u32) -> Result
         }
     }
     Ok(BOOTLOADER_MAX_BYTES)
+}
+
+#[cfg(test)]
+fn validate_boot_cfg_note(elf_bytes: &[u8], expected_part_offset: u32) -> Result<usize, String> {
+    validate_boot_cfg_note_for_chip(elf_bytes, expected_part_offset, None)
+}
+
+fn step_riscv_insn(
+    bytes: &[u8],
+    pc_off: usize,
+    regs: &mut [Option<u32>; 32],
+    ev: &mut RiscvStartEvidence,
+) -> Result<usize, String> {
+    let lo = read_u16_le(bytes, pc_off)?;
+    if (lo & 0x3) != 0x3 {
+        if (lo & 0xE003) == 0x8002 && ((lo >> 7) & 0x1F) != 0 && ((lo >> 2) & 0x1F) != 0 {
+            let rd = usize::from((lo >> 7) & 0x1F);
+            let rs2 = usize::from((lo >> 2) & 0x1F);
+            if (lo & 0x1000) == 0 {
+                let val = regs.get(rs2).copied().flatten();
+                if let Some(slot) = regs.get_mut(rd) {
+                    *slot = val;
+                }
+            }
+        }
+        return Ok(2);
+    }
+    let insn = read_u32_le(bytes, pc_off)?;
+    if insn == 0x3040_1073 {
+        ev.masked_mie = true;
+    } else if insn == 0x3004_7073 {
+        ev.cleared_mstatus_mie = true;
+    } else {
+        let opcode = insn & 0x7F;
+        let rd = usize::try_from((insn >> 7) & 0x1F).unwrap_or(0);
+        let rs1 = usize::try_from((insn >> 15) & 0x1F).unwrap_or(0);
+        if opcode == 0x37 && rd != 0 {
+            if let Some(slot) = regs.get_mut(rd) {
+                *slot = Some(insn & 0xFFFF_F000);
+            }
+        } else if opcode == 0x13 && ((insn >> 12) & 0x7) == 0 && rd != 0 {
+            let imm = ((insn as i32) >> 20) as u32;
+            let val = regs
+                .get(rs1)
+                .copied()
+                .flatten()
+                .map(|v| v.wrapping_add(imm));
+            if let Some(slot) = regs.get_mut(rd) {
+                *slot = val;
+            }
+        }
+    }
+    Ok(4)
+}
+
+/// Decodes the RISC-V `_start` machine code in an `EM_RISCV` ELF32 image and
+/// verifies `csrw mie, zero`, `csrci mstatus, 8`, and `sp` initialization.
+///
+/// # Errors
+/// Returns an error if the ELF is not `EM_RISCV`, `_start` cannot be located,
+/// or any required prologue invariant is missing.
+pub fn verify_riscv_start_invariants_in_elf(
+    elf_bytes: &[u8],
+    expected_stack_top: u32,
+) -> Result<RiscvStartEvidence, String> {
+    let hdr = parse_elf32_header(elf_bytes)?;
+    ensure(
+        hdr.machine == EM_RISCV,
+        format!("Expected EM_RISCV={EM_RISCV}, found {}", hdr.machine),
+    )?;
+    let segments = collect_pt_load_segments(elf_bytes, &hdr)?;
+    let entry_seg = segments
+        .iter()
+        .find(|s| {
+            (s.flags & PF_X) != 0
+                && hdr.entry >= s.vaddr
+                && u64::from(hdr.entry) < u64::from(s.vaddr) + s.data.len() as u64
+        })
+        .ok_or_else(|| "RISC-V entry point not in executable PT_LOAD".to_string())?;
+    let start_off = usize::try_from(hdr.entry - entry_seg.vaddr)
+        .map_err(|_| "RISC-V entry offset overflow".to_string())?;
+    let mut regs: [Option<u32>; 32] = [None; 32];
+    regs[0] = Some(0);
+    let mut ev = RiscvStartEvidence {
+        masked_mie: false,
+        cleared_mstatus_mie: false,
+        sp_value: None,
+    };
+    let mut cursor = start_off;
+    for _ in 0..32 {
+        if cursor + 2 > entry_seg.data.len() {
+            break;
+        }
+        let step = step_riscv_insn(entry_seg.data, cursor, &mut regs, &mut ev)?;
+        cursor += step;
+        if let Some(sp) = regs[2] {
+            ev.sp_value = Some(sp);
+            if ev.masked_mie && ev.cleared_mstatus_mie && sp == expected_stack_top {
+                break;
+            }
+        }
+    }
+    ensure(ev.masked_mie, "RISC-V _start missing `csrw mie, zero`")?;
+    ensure(
+        ev.cleared_mstatus_mie,
+        "RISC-V _start missing `csrci mstatus, 8`",
+    )?;
+    ensure(
+        ev.sp_value == Some(expected_stack_top),
+        format!(
+            "RISC-V _start sp={:?}, expected 0x{expected_stack_top:08X}",
+            ev.sp_value
+        ),
+    )?;
+    Ok(ev)
 }
 
 fn write_verified_bootloader(
@@ -3146,6 +3563,9 @@ pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
     let Some(parsed) = parse_build_bootloader_args(args)? else {
         return Ok(());
     };
+    let chip = parsed.chip;
+    let flash_mode = parsed.flash_mode;
+    let flash_freq_size = parsed.flash_freq_nibble | parsed.flash_size_nibble;
     let expected_part_offset = parsed.partition_offset;
     let (elf_path, source, out_path) = resolve_elf_and_out(parsed)?;
     ensure(!source.is_empty(), "Missing ELF source description")?;
@@ -3154,29 +3574,25 @@ pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
         .map_err(|e| format!("Failed to read {source} '{}': {e}", elf_path.display()))?;
     ensure(!elf_bytes.is_empty(), "Bootloader ELF file is empty")?;
     verify_elf_no_gcc_comment(&elf_bytes)?;
-    let max_bytes = validate_boot_cfg_note(&elf_bytes, expected_part_offset)?;
-    let gpio16 = verify_gpio16_pullup_in_elf(&elf_bytes)?;
-    let bin_bytes = pack_esp_bootloader_bin(&elf_bytes)?;
+    let max_bytes =
+        validate_boot_cfg_note_for_chip(&elf_bytes, expected_part_offset, Some(chip.chip_id()))?;
+    if chip.is_riscv() {
+        let _ = verify_riscv_start_invariants_in_elf(&elf_bytes, chip.stack_top())?;
+    } else if chip == ChipTarget::Esp32 {
+        let _ = verify_gpio16_pullup_in_elf(&elf_bytes)?;
+    }
+    let bin_bytes =
+        pack_esp_bootloader_bin_for_chip(&elf_bytes, chip, flash_mode, flash_freq_size)?;
     write_verified_bootloader(&out_path, &bin_bytes, max_bytes)?;
 
-    let where_found = if gpio16.named_symbol {
-        "named init function"
-    } else {
-        "init symbol not present (inlined); found in another function"
-    };
     println!(
-        "Packed pure-Rust bootloader: {} <- {} [{source}] ({} B ELF -> {} B / \
-         {max_bytes} B max)\n\
-         \x20 0 'GCC:' tags in ELF; segments within IRAM/DRAM windows, aligned, non-overlapping\n\
-         \x20 GPIO16: s32i of {GPIO16_PULLUP_CFG_VALUE:#06x} to {IO_MUX_GPIO16_REG_ADDR:#010x} \
-         found in code at {:#010x} in '{}' ({where_found}).\n\
-         \x20 Note: static check only; it does not prove this code is reached on the boot path.",
+        "Packed pure-Rust {} bootloader: {} <- {} [{source}] \
+         ({} B ELF -> {} B / {max_bytes} B max)",
+        chip.name(),
         out_path.display(),
         elf_path.display(),
         elf_bytes.len(),
         bin_bytes.len(),
-        gpio16.store_pc,
-        gpio16.function,
     );
     Ok(())
 }
@@ -5524,5 +5940,96 @@ mod tests {
         let mismatch = validate_boot_cfg_note(&bytes, 0x8000)
             .expect_err("mismatched partition offset must fail");
         assert!(mismatch.contains("0xD000"), "{mismatch}");
+    }
+
+    #[test]
+    fn nine_chip_cli_and_riscv_start_invariants() {
+        assert_eq!(EM_RISCV, 243);
+        let chips = [
+            ("esp32", 0x0000u16, 28_672usize),
+            ("esp32s2", 0x0002, 28_672),
+            ("esp32s3", 0x0009, 32_768),
+            ("esp32c2", 0x000C, 32_768),
+            ("esp32c3", 0x0005, 32_768),
+            ("esp32c5", 0x0017, 24_576),
+            ("esp32c6", 0x000D, 32_768),
+            ("esp32h2", 0x0010, 32_768),
+            ("esp32p4", 0x0012, 24_576),
+        ];
+        for (name, expected_id, expected_max) in chips {
+            let parsed = parse_build_bootloader_args(&[
+                OsString::from("--chip"),
+                OsString::from(name),
+                OsString::from("--flash-mode"),
+                OsString::from("qio"),
+                OsString::from("--flash-freq"),
+                OsString::from("80m"),
+                OsString::from("--flash-size"),
+                OsString::from("16m"),
+            ])
+            .expect("valid chip args")
+            .expect("args");
+            assert_eq!(parsed.chip.chip_id(), expected_id);
+            assert_eq!(
+                0x8000 - parsed.chip.bootloader_flash_offset() as usize,
+                expected_max
+            );
+        }
+
+        // Build a minimal EM_RISCV ELF for esp32c5 (stack_top = 0x4085_C5A0).
+        // csrw mie, zero (0x3040_1073)
+        // csrci mstatus, 8 (0x3004_7073)
+        // lui a0, 0x4085D (0x4085_D537) -> 0x4085_D000
+        // addi a0, a0, -0xA60 (0x5A05_0513) -> 0x4085_C5A0
+        // mv sp, a0 (0x0005_0113)
+        let mut rv_code = Vec::new();
+        for insn in [
+            0x3040_1073u32,
+            0x3004_7073,
+            0x4085_C537,
+            0x5A05_0513,
+            0x0005_0113,
+        ] {
+            rv_code.extend_from_slice(&insn.to_le_bytes());
+        }
+        let c5 = ChipTarget::Esp32C5;
+        let mut elf = ElfFixture::new(c5.iram_range().start);
+        elf.segs.push(FixtureSeg {
+            vaddr: c5.iram_range().start,
+            flags: PF_X | PF_R,
+            data: rv_code,
+        });
+        elf.segs.push(FixtureSeg {
+            vaddr: c5.dram_range().start,
+            flags: PF_R | PF_W,
+            data: vec![0u8; 4],
+        });
+        let mut bytes = elf.build();
+        bytes[18..20].copy_from_slice(&EM_RISCV.to_le_bytes());
+
+        let ev = verify_riscv_start_invariants_in_elf(&bytes, c5.stack_top())
+            .expect("valid riscv _start");
+        assert!(ev.masked_mie);
+        assert!(ev.cleared_mstatus_mie);
+        assert_eq!(ev.sp_value, Some(c5.stack_top()));
+
+        let packed = pack_esp_bootloader_bin_for_chip(&bytes, c5, 0, 0x4F).expect("pack EM_RISCV");
+        assert_eq!(u16::from_le_bytes([packed[12], packed[13]]), 0x0017);
+
+        // Missing csrw mie, zero must fail.
+        let mut bad_elf = ElfFixture::new(c5.iram_range().start);
+        bad_elf.segs.push(FixtureSeg {
+            vaddr: c5.iram_range().start,
+            flags: PF_X | PF_R,
+            data: 0x0005_0113u32.to_le_bytes().to_vec(),
+        });
+        bad_elf.segs.push(FixtureSeg {
+            vaddr: c5.dram_range().start,
+            flags: PF_R | PF_W,
+            data: vec![0u8; 4],
+        });
+        let mut bad_bytes = bad_elf.build();
+        bad_bytes[18..20].copy_from_slice(&EM_RISCV.to_le_bytes());
+        assert!(verify_riscv_start_invariants_in_elf(&bad_bytes, c5.stack_top()).is_err());
     }
 }

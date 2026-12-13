@@ -1718,20 +1718,11 @@ pub fn enable_quad_flash_mmio<M: ClockMmio>(
     Ok(true)
 }
 
-// DEVIATION R8-8: Target architecture cfg gate for bare-metal GPIO16 MMIO
-// import.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::gpio16::XtensaGpioMmio;
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal ROM boundary
 // imports.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::rom_boundary::{RomCache, RomFlash};
-// DEVIATION R8-8: Target architecture cfg gate for bare-metal WDT MMIO import.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::wdt::XtensaWdtMmio;
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal PhantomData
 // import.
 // Approved by Jose Molina on 2026-12-12.
@@ -1792,7 +1783,10 @@ extern "C" {
 /// reset or repeated call), switches `RTC_SOC_CLK_SEL` back to 40 MHz XTAL
 /// and updates Mask ROM frequency tracking before modifying BBPLL I2C
 /// registers.
-pub fn configure_bbpll_240m_apb_80m(mmio: &mut XtensaClockMmio, wdt: &mut XtensaWdtMmio) {
+pub fn configure_bbpll_240m_apb_80m<C: ClockMmio, W: crate::wdt::WdtMmio>(
+    mmio: &mut C,
+    wdt: &mut W,
+) {
     let xtal_switch = switch_cpu_to_xtal_if_pll_mmio(mmio);
     if xtal_switch.switched_from_pll {
         // DEVIATION R9-1: Mask ROM FFI call ets_update_cpu_frequency_rom
@@ -1839,7 +1833,7 @@ pub fn configure_bbpll_240m_apb_80m(mmio: &mut XtensaClockMmio, wdt: &mut Xtensa
 // Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Mask ROM eFuse and GPIO matrix FFI requires unsafe calls.
 // SAFETY: Caller holds exclusive `XtensaClockMmio` and `RomCache` lock.
-unsafe fn attach_flash_gpio_routing(mmio: &mut XtensaClockMmio) -> bool {
+unsafe fn attach_flash_gpio_routing<C: ClockMmio>(mmio: &mut C) -> bool {
     // DEVIATION R9-1: Mask ROM ets_efuse_get_spiconfig FFI call requires
     // unsafe.
     // Approved by Jose Molina on 2026-12-12.
@@ -1877,8 +1871,8 @@ unsafe fn attach_flash_gpio_routing(mmio: &mut XtensaClockMmio) -> bool {
 // JUSTIFICATION: Mask ROM SPI1 clock and read FFI requires unsafe calls.
 // SAFETY: PRO cache is disabled and ROM SPI1 routines are exclusively
 // borrowed.
-unsafe fn probe_flash_id_and_header(
-    mmio: &mut XtensaClockMmio,
+unsafe fn probe_flash_id_and_header<C: ClockMmio>(
+    mmio: &mut C,
 ) -> Result<(u32, u32, SpiFlashHeaderConfig), ClockSpiError> {
     // DEVIATION R9-1: Mask ROM esp_rom_spiflash_config_clk FFI call requires
     // unsafe.
@@ -1924,8 +1918,8 @@ unsafe fn probe_flash_id_and_header(
 // JUSTIFICATION: Mask ROM SPI config and dummy global writes require unsafe.
 // SAFETY: PRO cache is disabled; ROM globals and SPI0/SPI1 are exclusively
 // borrowed.
-unsafe fn apply_flash_mode_and_params(
-    mmio: &mut XtensaClockMmio,
+unsafe fn apply_flash_mode_and_params<C: ClockMmio>(
+    mmio: &mut C,
     chip_ptr: *mut RomSpiflashChip,
     device_id: u32,
     chip_size: u32,
@@ -1991,13 +1985,15 @@ unsafe fn apply_flash_mode_and_params(
 /// JEDEC capacity check, idle wait, or cache-lock acquisition fails. PRO cache
 /// is disabled via [`RomCache`] before touching SPI0/SPI1 and flushed before
 /// returning on every exit path.
-pub fn attach_flash_4mb_dio(
-    gpio: &mut XtensaGpioMmio,
-    mmio: &mut XtensaClockMmio,
+pub fn attach_flash_4mb_dio<G: crate::gpio16::GpioMmio, C: ClockMmio>(
+    gpio: &mut G,
+    mmio: &mut C,
     _flash: &mut RomFlash,
     cache: &mut RomCache,
 ) -> Result<(), ClockSpiError> {
-    crate::gpio16::init_gpio16_xtensa(gpio);
+    if matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+        crate::gpio16::init_gpio16_psram_cs(gpio);
+    }
     cache
         .with_pro_cache_disabled(|| {
             // DEVIATION R9-1: Mask ROM SPI flash attach sequence requires
@@ -2049,13 +2045,6 @@ pub struct XtensaClockMmio {
     _private: (),
     _not_send_sync: PhantomData<*mut ()>,
 }
-
-/// Target hardware Clock/SPI MMIO type alias for Xtensa and RISC-V builds.
-// DEVIATION R8-8: Target architecture cfg gate for bare-metal TargetClockMmio
-// alias.
-// Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub type TargetClockMmio = XtensaClockMmio;
 
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaClockMmio
 // impl.

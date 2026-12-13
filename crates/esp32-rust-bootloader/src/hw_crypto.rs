@@ -337,8 +337,11 @@ impl ShaMmioOps for TargetShaMmio {
 fn sha_base_addr() -> u32 {
     match ACTIVE_SOC.family {
         SocFamily::Esp32 => 0x3FF0_3000,
-        SocFamily::Esp32S2 | SocFamily::Esp32S3 | SocFamily::Esp32C3 => 0x6003_B000,
-        SocFamily::Esp32C6 => 0x6008_9000,
+        SocFamily::Esp32S2 | SocFamily::Esp32S3 | SocFamily::Esp32C2 | SocFamily::Esp32C3 => {
+            0x6003_B000
+        }
+        SocFamily::Esp32C5 | SocFamily::Esp32C6 | SocFamily::Esp32H2 => 0x6008_9000,
+        SocFamily::Esp32P4 => 0x5009_1000,
     }
 }
 
@@ -383,7 +386,14 @@ impl EccPointVerifier for HwEcc {
         )?;
         ensure(sig.len() == coord_len, CryptoHwError::InvalidInputLength)?;
         ensure(
-            ACTIVE_SOC.family == SocFamily::Esp32C6,
+            matches!(
+                ACTIVE_SOC.family,
+                SocFamily::Esp32C2
+                    | SocFamily::Esp32C5
+                    | SocFamily::Esp32C6
+                    | SocFamily::Esp32H2
+                    | SocFamily::Esp32P4
+            ),
             CryptoHwError::UnsupportedOnSoc,
         )?;
         Ok(false)

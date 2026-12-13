@@ -73,14 +73,10 @@ use crate::clock_spi_psram::ClockMmio;
 // DEVIATION R8-8: Bare-metal clock/SPI/PSRAM drivers are target-arch gated.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, XtensaClockMmio};
+use crate::clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m};
 use crate::config::BootCompileConfig;
 use crate::gpio16::init_gpio16_psram_cs;
 use crate::gpio16::GpioMmio;
-// DEVIATION R8-8: Bare-metal GPIO16 driver is target-arch gated. Approved by
-// Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 use crate::image_verify::verify_app_image;
 use crate::mmu_jump::evaluate_wake_stub;
 use crate::mmu_jump::load_ram_and_map_mmu;
@@ -92,9 +88,7 @@ use crate::mmu_jump::WakeStubSource;
 // DEVIATION R8-8: Bare-metal MMU/entry handoff symbols are target-arch gated.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::mmu_jump::{
-    jump_to_entry, jump_to_wake_stub, XtensaDportMask, XtensaRamSink, XtensaWakeStubSource,
-};
+use crate::mmu_jump::{jump_to_entry, jump_to_wake_stub, XtensaWakeStubSource};
 use crate::otadata::commit_pending_verify_with_encryption;
 use crate::otadata::select_otadata_with_encryption;
 use crate::otadata::BootCandidate;
@@ -122,12 +116,19 @@ use crate::rom_boundary::EFUSE_FLASH_CRYPT_CONFIG_MAX;
 // DEVIATION R8-8: Bare-metal Mask ROM wrappers are target-arch gated. Approved
 // by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::rom_boundary::{RomCache, RomEfuse, RomFlash};
+use crate::rom_boundary::RomFlash;
+// DEVIATION R8-8: Bare-metal Target HAL aliases are target-arch gated.
+// Approved by Jose Molina on 2026-12-13.
 use crate::secure_boot::enforce_anti_rollback;
 use crate::secure_boot::read_app_secure_version;
 use crate::secure_boot::verify_image_secure_boot;
 use crate::secure_boot::EcdsaP256Verifier;
 use crate::secure_boot::RejectEcdsaP256;
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use crate::soc::{
+    TargetCache, TargetCacheMask, TargetClockMmio, TargetEfuse, TargetGpioMmio, TargetRamSink,
+    TargetWdtMmio,
+};
 // DEVIATION R8-8: Bare-metal hardware RSA driver is target-arch gated. Approved
 // by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
@@ -148,7 +149,7 @@ use crate::wdt::{
 // DEVIATION R8-8: Bare-metal WDT/brownout MMIO helpers are target-arch gated.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-use crate::wdt::{configure_brownout_and_isolation, hold_app_cpu_in_reset, XtensaWdtMmio};
+use crate::wdt::{configure_brownout_and_isolation, hold_app_cpu_in_reset};
 
 /// Breadcrumb recorded in `BOOT_BREADCRUMB_REG` (`RTC_CNTL_STORE0`) after early
 /// hardware setup.
@@ -1478,7 +1479,7 @@ extern "C" {
 // DEVIATION R8-8: Bare-metal fatal reset path is target-arch gated. Approved by
 // Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-fn fatal_reset_xtensa(wdt: &mut XtensaWdtMmio) -> ! {
+fn fatal_reset_xtensa(wdt: &mut TargetWdtMmio) -> ! {
     fatal_reset_with_backoff(wdt, |us| {
         // JUSTIFICATION: Bounded Mask ROM delay throttles persistent fatal
         // boot-reset storms without requiring a `RomCache` handle.
@@ -1554,13 +1555,13 @@ pub fn run_bootloader() -> ! {
 // gated. Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 type HardwareBundle = (
-    XtensaGpioMmio,
-    XtensaWdtMmio,
-    XtensaClockMmio,
+    TargetGpioMmio,
+    TargetWdtMmio,
+    TargetClockMmio,
     RomFlash,
-    RomCache,
-    XtensaRamSink,
-    XtensaDportMask,
+    TargetCache,
+    TargetRamSink,
+    TargetCacheMask,
 );
 
 // DEVIATION R8-8: Bare-metal hardware singleton acquisition is target-arch
@@ -1571,18 +1572,20 @@ fn acquire_hardware_singletons() -> HardwareBundle {
     // ownership claim. Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Park GPIO16 high before SPI/DPORT initialization.
     // SAFETY: Single-core PRO CPU with interrupts masked in `_start`.
-    let mut gpio_opt = unsafe { XtensaGpioMmio::take() };
-    if let Some(gpio) = gpio_opt.as_mut() {
-        init_gpio16_xtensa(gpio);
+    let mut gpio_opt = unsafe { TargetGpioMmio::take() };
+    if matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32) {
+        if let Some(gpio) = gpio_opt.as_mut() {
+            init_gpio16_psram_cs(gpio);
+        }
     }
-    let (mut wdt, wdt_ok) = match XtensaWdtMmio::take() {
+    let (mut wdt, wdt_ok) = match TargetWdtMmio::take() {
         Some(wdt) => (wdt, true),
         None => (
             // DEVIATION R9-1: Stealing WDT MMIO on fault-reset path requires
             // unsafe hardware access. Approved by Jose Molina on 2026-12-12.
             // JUSTIFICATION: Fault-reset path needs WDT to record breadcrumb.
             // SAFETY: Single-core PRO CPU; immediately diverges on reset.
-            unsafe { XtensaWdtMmio::steal() },
+            unsafe { TargetWdtMmio::steal() },
             false,
         ),
     };
@@ -1594,20 +1597,20 @@ fn acquire_hardware_singletons() -> HardwareBundle {
     // ownership claim. Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Configure BBPLL and SPI flash clock dividers.
     // SAFETY: Single-core PRO CPU with APP CPU held in reset.
-    let clk_opt = unsafe { XtensaClockMmio::take() };
+    let clk_opt = unsafe { TargetClockMmio::take() };
     // DEVIATION R9-1: Taking RamSink singleton requires unsafe hardware
     // ownership claim. Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Load verified application RAM/RTC segments.
     // SAFETY: Bootloader link region is disjoint from app SRAM allowlist.
-    let ram_opt = unsafe { XtensaRamSink::take() };
+    let ram_opt = unsafe { TargetRamSink::take() };
     let (true, Some(gpio), Some(clk), Some(flash), Some(cache), Some(ram), Some(dport)) = (
         wdt_ok,
         gpio_opt,
         clk_opt,
         RomFlash::take(),
-        RomCache::take(),
+        TargetCache::take(),
         ram_opt,
-        XtensaDportMask::take(),
+        TargetCacheMask::take(),
     ) else {
         record_boot_stage(&mut wdt, BOOT_FAIL_HW_INIT);
         let mut log = RomBootLog;
@@ -1623,13 +1626,13 @@ fn acquire_hardware_singletons() -> HardwareBundle {
 fn prepare_boot_image_for_entry(
     hw: &mut BootHw<
         '_,
-        XtensaGpioMmio,
-        XtensaWdtMmio,
-        XtensaClockMmio,
+        TargetGpioMmio,
+        TargetWdtMmio,
+        TargetClockMmio,
         RomFlash,
-        RomCache,
-        XtensaRamSink,
-        XtensaDportMask,
+        TargetCache,
+        TargetRamSink,
+        TargetCacheMask,
     >,
     log: &mut RomBootLog,
 ) -> Result<u32, BootError> {
@@ -1641,7 +1644,7 @@ fn prepare_boot_image_for_entry(
         record_boot_stage(hw.wdt, BOOT_FAIL_HW_INIT);
         return Err(BootError::HardwareInit);
     }
-    let (mut efuse, mut rsa, mut ecdsa) = (RomEfuse::new(), RomRsa, RejectEcdsaP256);
+    let (mut efuse, mut rsa, mut ecdsa) = (TargetEfuse::new(), RomRsa, RejectEcdsaP256);
     if let Err(err) = check_efuse_profile_compatibility(&mut efuse, cfg) {
         let code = match err {
             BootError::FlashEncryptionFailed => BOOT_FAIL_FLASH_ENCRYPTION,
@@ -3532,11 +3535,11 @@ mod tests {
             .find("configure_brownout_and_isolation(&mut wdt)")
             .expect("configure_brownout_and_isolation must run in run_xtensa_boot");
         let gpio_take_pos = xtensa_boot
-            .find("XtensaGpioMmio::take()")
-            .expect("XtensaGpioMmio::take must exist");
+            .find("TargetGpioMmio::take()")
+            .expect("TargetGpioMmio::take must exist");
         let clk_take_pos = xtensa_boot
-            .find("XtensaClockMmio::take()")
-            .expect("XtensaClockMmio::take must exist");
+            .find("TargetClockMmio::take()")
+            .expect("TargetClockMmio::take must exist");
         let rom_flash_pos = xtensa_boot
             .find("RomFlash::take()")
             .expect("RomFlash::take must exist");
@@ -3551,8 +3554,8 @@ mod tests {
         assert!(app_reset_pos < rom_flash_pos);
         assert!(brownout_pos < bbpll_pos);
         assert!(bbpll_pos < attach_pos);
-        assert!(!xtensa_boot.contains("XtensaGpioMmio;"));
-        assert!(!xtensa_boot.contains("XtensaClockMmio;"));
+        assert!(!xtensa_boot.contains("TargetGpioMmio;"));
+        assert!(!xtensa_boot.contains("TargetClockMmio;"));
     }
 
     struct CaptureBootLog {

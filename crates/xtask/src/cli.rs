@@ -7,9 +7,9 @@ use crate::elf_wrap;
 const USAGE: &str = concat!(
     "Usage: cargo xtask <subcommand> [args...]\n\n",
     "Subcommands:\n",
-    "  build-bootloader [--out <PATH>] [--partition-offset <HEX>]         ",
-    "Build, pack, and verify esp32-rust-bootloader.bin\n",
-    "  build-bootloader --elf <PATH> [--out <PATH>]                       ",
+    "  build-bootloader [--chip <SOC>] [--flash-mode <M>] [--flash-freq <F>] ",
+    "[--flash-size <S>] [--partition-offset <HEX>] [--out <PATH>]\n",
+    "  build-bootloader --elf <PATH> [--chip <SOC>] [--out <PATH>]         ",
     "Pack and verify a prebuilt ELF (no cargo build)\n",
     "  wrap-esp-image-elf --input <BIN> --output <ELF> [--entry <HEX>]    ",
     "Wrap a 0xE9 ESP32 image into an EM_XTENSA ELF32",

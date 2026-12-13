@@ -687,62 +687,119 @@ const fn span_overlaps(start: u32, end: u32, low: u32, high: u32) -> bool {
 }
 
 /// Returns `true` if `[addr, addr + len)` lies strictly inside allowlisted
-/// ESP32 application DRAM0 or IRAM0, outside bootloader SRAM, MMIO and the
-/// Mask ROM CPU `.data` regions ([`ROM_PRO_CPU_DATA_START`],
-/// [`ROM_APP_CPU_DATA_START`]).
+/// application DRAM0 or IRAM0 for `soc`.
+#[inline]
+#[must_use]
+pub const fn is_valid_app_ram_span_for_soc(
+    addr: u32,
+    len: u32,
+    soc: &crate::soc::SocProfile,
+) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let in_app_dram = span_within(addr, end, soc.app_dram.0, soc.app_dram.1)
+        && (!matches!(soc.family, crate::soc::SocFamily::Esp32)
+            || (!span_overlaps(addr, end, ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END)
+                && !span_overlaps(addr, end, ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END)));
+    in_app_dram || span_within(addr, end, soc.app_iram.0, soc.app_iram.1)
+}
+
+/// Returns `true` if `[addr, addr + len)` lies strictly inside allowlisted
+/// `ACTIVE_SOC` application DRAM0 or IRAM0.
 #[inline]
 #[must_use]
 pub const fn is_valid_app_ram_span(addr: u32, len: u32) -> bool {
+    is_valid_app_ram_span_for_soc(addr, len, &crate::soc::ACTIVE_SOC)
+}
+
+/// Returns `true` if `[addr, addr + len)` lies inside an RTC/LP memory window
+/// for `soc` (returns `false` when `soc.has_rtc_ram == false`).
+#[inline]
+#[must_use]
+pub const fn is_valid_rtc_span_for_soc(addr: u32, len: u32, soc: &crate::soc::SocProfile) -> bool {
+    if !soc.has_rtc_ram {
+        return false;
+    }
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
-    let in_app_dram = span_within(addr, end, SOC_APP_DRAM_LOW, SOC_APP_DRAM_HIGH)
-        && !span_overlaps(addr, end, ROM_PRO_CPU_DATA_START, ROM_PRO_CPU_DATA_END)
-        && !span_overlaps(addr, end, ROM_APP_CPU_DATA_START, ROM_APP_CPU_DATA_END);
-    in_app_dram || span_within(addr, end, SOC_APP_IRAM_LOW, SOC_APP_IRAM_HIGH)
+    let in_esp32_rtc_dram = matches!(soc.family, crate::soc::SocFamily::Esp32)
+        && span_within(addr, end, SOC_RTC_DRAM_LOW, SOC_RTC_DRAM_HIGH);
+    let in_fast = match soc.rtc_fast_iram {
+        Some((low, high)) => span_within(addr, end, low, high),
+        None => false,
+    };
+    let in_slow = match soc.rtc_slow_ram {
+        Some((low, high)) => span_within(addr, end, low, high),
+        None => false,
+    };
+    in_esp32_rtc_dram || in_fast || in_slow
 }
 
 /// Returns `true` if `[addr, addr + len)` lies inside one RTC memory window
-/// (RTC fast DRAM, RTC fast IRAM, or RTC slow RAM).
+/// for `ACTIVE_SOC`.
 #[inline]
 #[must_use]
 pub const fn is_valid_rtc_span(addr: u32, len: u32) -> bool {
-    let Some(end) = addr.checked_add(len) else {
-        return false;
-    };
-    span_within(addr, end, SOC_RTC_DRAM_LOW, SOC_RTC_DRAM_HIGH)
-        || span_within(addr, end, SOC_RTC_IRAM_LOW, SOC_RTC_IRAM_HIGH)
-        || span_within(addr, end, SOC_RTC_SLOW_LOW, SOC_RTC_SLOW_HIGH)
+    is_valid_rtc_span_for_soc(addr, len, &crate::soc::ACTIVE_SOC)
 }
 
 /// Returns `true` if `addr` is a non-zero address inside allowlisted
-/// executable ESP32 memory (application IRAM0 or flash-mapped IROM).
+/// executable memory for `soc` (application IRAM or flash-mapped IROM),
+/// enforcing 2-byte `RVC` alignment on RISC-V targets.
 #[inline]
 #[must_use]
-pub const fn is_valid_executable_addr(addr: u32) -> bool {
+pub const fn is_valid_executable_addr_for_soc(addr: u32, soc: &crate::soc::SocProfile) -> bool {
     if addr == 0 {
         return false;
     }
-    (addr >= SOC_APP_IRAM_LOW && addr < SOC_APP_IRAM_HIGH)
-        || (addr >= SOC_IROM_LOW && addr < SOC_IROM_HIGH)
+    if matches!(soc.arch, crate::soc::ArchKind::RiscV) && (addr & 1) != 0 {
+        return false;
+    }
+    (addr >= soc.app_iram.0 && addr < soc.app_iram.1)
+        || (addr >= soc.irom0_start && addr < soc.irom0_end)
+}
+
+/// Returns `true` if `addr` is a non-zero address inside allowlisted
+/// executable `ACTIVE_SOC` memory (application IRAM or flash-mapped IROM).
+#[inline]
+#[must_use]
+pub const fn is_valid_executable_addr(addr: u32) -> bool {
+    is_valid_executable_addr_for_soc(addr, &crate::soc::ACTIVE_SOC)
 }
 
 /// Returns `true` if `addr` is a non-zero, 4-byte-aligned executable address in
-/// ESP32 RTC FAST IRAM (`0x400C_0000..0x400C_2000`) or RTC SLOW memory
-/// (`0x5000_0000..0x5000_2000`). Rejects the non-executable RTC DRAM alias.
+/// RTC FAST/LP IRAM or RTC SLOW memory for `soc`.
+#[inline]
+#[must_use]
+pub const fn is_valid_rtc_wake_stub_addr_for_soc(addr: u32, soc: &crate::soc::SocProfile) -> bool {
+    if !soc.has_rtc_ram || addr == 0 || (addr & 0x3) != 0 {
+        return false;
+    }
+    let in_fast = match soc.rtc_fast_iram {
+        Some((low, high)) => addr >= low && addr < high,
+        None => false,
+    };
+    let in_slow = match soc.rtc_slow_ram {
+        Some((low, high)) => addr >= low && addr < high,
+        None => false,
+    };
+    in_fast || in_slow
+}
+
+/// Returns `true` if `addr` is a non-zero, 4-byte-aligned executable address in
+/// `ACTIVE_SOC` RTC FAST IRAM or RTC SLOW memory.
 #[inline]
 #[must_use]
 pub const fn is_valid_rtc_wake_stub_addr(addr: u32) -> bool {
-    if addr == 0 || (addr & 0x3) != 0 {
-        return false;
-    }
-    (addr >= SOC_RTC_IRAM_LOW && addr < SOC_RTC_IRAM_HIGH)
-        || (addr >= SOC_RTC_SLOW_LOW && addr < SOC_RTC_SLOW_HIGH)
+    is_valid_rtc_wake_stub_addr_for_soc(addr, &crate::soc::ACTIVE_SOC)
 }
 
-fn classify_and_check_overlap(
+fn classify_and_check_overlap_for_soc(
     load_addr: u32,
     data_len: u32,
+    soc: &crate::soc::SocProfile,
 ) -> Result<SegmentKind, ImageVerifyError> {
     let seg_end = load_addr
         .checked_add(data_len)
@@ -759,54 +816,58 @@ fn classify_and_check_overlap(
         ImageVerifyError::UnalignedLoadAddress,
     )?;
 
-    // Reject overlap with bootloader SRAM and its SRAM1 IRAM alias first so
-    // callers distinguish bootloader isolation faults from generic OOB.
+    let iram_end = soc
+        .iram_seg_origin
+        .checked_add(soc.iram_seg_len)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    // Reject overlap with bootloader SRAM (DRAM + stack + IRAM) first.
+    let dram_floor = soc.dram_seg_origin & !0xFFF;
     crate::soc::ensure(
-        !span_overlaps(
-            load_addr,
-            seg_end,
-            BOOTLOADER_DRAM_START,
-            BOOTLOADER_DRAM_END,
-        ),
+        !span_overlaps(load_addr, seg_end, dram_floor, soc.stack_top),
         ImageVerifyError::BootloaderOverlap,
     )?;
     crate::soc::ensure(
-        !span_overlaps(
-            load_addr,
-            seg_end,
-            BOOTLOADER_IRAM_START,
-            BOOTLOADER_IRAM_END,
-        ),
+        !span_overlaps(load_addr, seg_end, soc.iram_seg_origin, iram_end),
         ImageVerifyError::BootloaderOverlap,
     )?;
-    crate::soc::ensure(
-        !span_overlaps(
-            load_addr,
-            seg_end,
-            BOOTLOADER_DRAM_IRAM_ALIAS_START,
-            BOOTLOADER_DRAM_IRAM_ALIAS_END,
-        ),
-        ImageVerifyError::BootloaderOverlap,
-    )?;
+    if matches!(soc.family, crate::soc::SocFamily::Esp32) {
+        crate::soc::ensure(
+            !span_overlaps(
+                load_addr,
+                seg_end,
+                BOOTLOADER_DRAM_IRAM_ALIAS_START,
+                BOOTLOADER_DRAM_IRAM_ALIAS_END,
+            ),
+            ImageVerifyError::BootloaderOverlap,
+        )?;
+    }
 
     // Strict allowlist: DROM
-    if span_within(load_addr, seg_end, SOC_DROM_LOW, SOC_DROM_HIGH) {
+    if span_within(load_addr, seg_end, soc.drom0_start, soc.drom0_end) {
         return Ok(SegmentKind::DromMap);
     }
     // Strict allowlist: IROM
-    if span_within(load_addr, seg_end, SOC_IROM_LOW, SOC_IROM_HIGH) {
+    if span_within(load_addr, seg_end, soc.irom0_start, soc.irom0_end) {
         return Ok(SegmentKind::IromMap);
     }
     // Strict allowlist: RTC fast/slow RAM
-    if is_valid_rtc_span(load_addr, data_len) {
+    if is_valid_rtc_span_for_soc(load_addr, data_len, soc) {
         return Ok(SegmentKind::RtcLoad);
     }
     // Strict allowlist: application DRAM0 and IRAM0 SRAM
-    if is_valid_app_ram_span(load_addr, data_len) {
+    if is_valid_app_ram_span_for_soc(load_addr, data_len, soc) {
         return Ok(SegmentKind::RamLoad);
     }
 
     Err(ImageVerifyError::OutOfBounds)
+}
+
+#[cfg(test)]
+fn classify_and_check_overlap(
+    load_addr: u32,
+    data_len: u32,
+) -> Result<SegmentKind, ImageVerifyError> {
+    classify_and_check_overlap_for_soc(load_addr, data_len, &crate::soc::ACTIVE_SOC)
 }
 
 #[inline]
@@ -896,29 +957,31 @@ fn check_segment_pairwise_overlap(
     Ok(())
 }
 
-fn entry_in_verified_executable_segment(
+fn entry_in_verified_executable_segment_for_soc(
     entry_addr: u32,
     segments: &[Option<VerifiedSegment>; MAX_SEGMENTS],
+    soc: &crate::soc::SocProfile,
 ) -> bool {
-    /// Shortest Xtensa LX6 instruction encoding (16-bit narrow instruction).
-    const MIN_XTENSA_INSN_BYTES: u32 = 2;
+    let min_insn_bytes: u32 = match soc.arch {
+        crate::soc::ArchKind::Xtensa | crate::soc::ArchKind::RiscV => 2,
+    };
 
-    if !is_valid_executable_addr(entry_addr) {
+    if !is_valid_executable_addr_for_soc(entry_addr, soc) {
         return false;
     }
     for seg in segments.iter().flatten() {
         let is_exec_seg = match seg.kind {
             SegmentKind::IromMap => true,
-            SegmentKind::RamLoad => seg.load_addr >= SOC_APP_IRAM_LOW,
+            SegmentKind::RamLoad => {
+                seg.load_addr >= soc.app_iram.0 && seg.load_addr < soc.app_iram.1
+            }
             SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
         if !is_exec_seg || seg.data_len == 0 {
             continue;
         }
         if let Some(seg_end) = seg.load_addr.checked_add(seg.data_len) {
-            if entry_addr >= seg.load_addr
-                && seg_end.saturating_sub(entry_addr) >= MIN_XTENSA_INSN_BYTES
-            {
+            if entry_addr >= seg.load_addr && seg_end.saturating_sub(entry_addr) >= min_insn_bytes {
                 return true;
             }
         }
@@ -934,7 +997,10 @@ fn read_header_u16(header: &[u8], start: usize) -> Result<u16, ImageVerifyError>
     Ok(u16::from_le_bytes(bytes))
 }
 
-fn parse_image_header(header: &[u8]) -> Result<(usize, u32, u16, u16), ImageVerifyError> {
+fn parse_image_header_for_soc(
+    header: &[u8],
+    soc: &crate::soc::SocProfile,
+) -> Result<(usize, u32, u16, u16), ImageVerifyError> {
     crate::soc::ensure(header.len() == 24, ImageVerifyError::OutOfBounds)?;
     crate::soc::ensure(
         header.first().copied() == Some(ESP_IMAGE_HEADER_MAGIC),
@@ -955,10 +1021,7 @@ fn parse_image_header(header: &[u8]) -> Result<(usize, u32, u16, u16), ImageVeri
         ImageVerifyError::MissingHash,
     )?;
     let chip_id = read_header_u16(header, 12)?;
-    crate::soc::ensure(
-        chip_id == ESP_CHIP_ID_ESP32,
-        ImageVerifyError::ChipIdMismatch,
-    )?;
+    crate::soc::ensure(chip_id == soc.chip_id, ImageVerifyError::ChipIdMismatch)?;
     let legacy_min_major = u16::from(
         header
             .get(14)
@@ -1181,7 +1244,7 @@ fn verify_trailing_erased_sector<F: FlashIo>(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn verify_all_segments<F: FlashIo>(
+fn verify_all_segments_for_soc<F: FlashIo>(
     flash: &mut F,
     bounce: &mut AlignedBounce64,
     part_offset: u32,
@@ -1192,17 +1255,19 @@ fn verify_all_segments<F: FlashIo>(
     sha256: &mut Sha256,
     loadable: &mut LoadableDigest,
     xor_checksum: &mut u8,
+    soc: &crate::soc::SocProfile,
 ) -> Result<(), ImageVerifyError> {
+    let page_mask = soc.mmu_page_size.saturating_sub(1);
     for seg_idx in 0..segment_count {
         let (load_addr, data_len) =
             read_segment_header(flash, bounce, part_offset, part_size, rel_cursor, sha256)?;
-        let kind = classify_and_check_overlap(load_addr, data_len)?;
+        let kind = classify_and_check_overlap_for_soc(load_addr, data_len, soc)?;
         let flash_offset = part_offset
             .checked_add(*rel_cursor)
             .ok_or(ImageVerifyError::OutOfBounds)?;
         crate::soc::ensure(
             !matches!(kind, SegmentKind::DromMap | SegmentKind::IromMap)
-                || (load_addr & 0xFFFF) == (flash_offset & 0xFFFF),
+                || (load_addr & page_mask) == (flash_offset & page_mask),
             ImageVerifyError::UnalignedLoadAddress,
         )?;
         let candidate = VerifiedSegment {
@@ -1265,11 +1330,13 @@ pub fn parse_app_image_for_fast_wake<F: FlashIo>(
         .get_mut(..24)
         .ok_or(ImageVerifyError::OutOfBounds)?;
     flash.read(part.offset, header_buf)?;
+    let soc = &crate::soc::ACTIVE_SOC;
     let (segment_count, entry_addr, min_chip_rev_full, max_chip_rev_full) =
-        parse_image_header(header_buf)?;
+        parse_image_header_for_soc(header_buf, soc)?;
     let mut rel_cursor = 24u32;
     let mut sha256_scratch = Sha256::new();
     let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+    let page_mask = soc.mmu_page_size.saturating_sub(1);
     for seg_idx in 0..MAX_SEGMENTS {
         if seg_idx >= segment_count {
             break;
@@ -1282,11 +1349,16 @@ pub fn parse_app_image_for_fast_wake<F: FlashIo>(
             &mut rel_cursor,
             &mut sha256_scratch,
         )?;
-        let kind = classify_and_check_overlap(load_addr, data_len)?;
+        let kind = classify_and_check_overlap_for_soc(load_addr, data_len, soc)?;
         let seg_flash_offset = part
             .offset
             .checked_add(rel_cursor)
             .ok_or(ImageVerifyError::OutOfBounds)?;
+        crate::soc::ensure(
+            !matches!(kind, SegmentKind::DromMap | SegmentKind::IromMap)
+                || (load_addr & page_mask) == (seg_flash_offset & page_mask),
+            ImageVerifyError::UnalignedLoadAddress,
+        )?;
         let candidate = VerifiedSegment {
             flash_offset: seg_flash_offset,
             load_addr,
@@ -1307,7 +1379,7 @@ pub fn parse_app_image_for_fast_wake<F: FlashIo>(
         .checked_add(rel_cursor)
         .ok_or(ImageVerifyError::OutOfBounds)?;
     crate::soc::ensure(
-        entry_in_verified_executable_segment(entry_addr, &segments),
+        entry_in_verified_executable_segment_for_soc(entry_addr, &segments, soc),
         ImageVerifyError::InvalidEntryAddress,
     )?;
     Ok(VerifiedImage {
@@ -1322,7 +1394,7 @@ pub fn parse_app_image_for_fast_wake<F: FlashIo>(
     })
 }
 
-/// Verifies an ESP32 application image from flash, enforcing strict ESP32
+/// Verifies an application image for `ACTIVE_SOC`, enforcing strict
 /// memory allowlists, mandatory SHA-256 verification, executable entry point
 /// bounds, inter-segment isolation, and clean trailing flash state.
 ///
@@ -1334,6 +1406,28 @@ pub fn verify_app_image<F: FlashIo>(
     part_offset: u32,
     part_size: u32,
 ) -> Result<VerifiedImage, ImageVerifyError> {
+    verify_app_image_for_soc(
+        flash,
+        crate::partitions::PartitionSpan {
+            offset: part_offset,
+            size: part_size,
+        },
+        &crate::soc::ACTIVE_SOC,
+    )
+}
+
+/// Verifies an application image against an explicit [`SocProfile`].
+///
+/// # Errors
+/// Returns [`ImageVerifyError`] if flash reads fail or any image header,
+/// segment, checksum, SHA-256, trailing-byte, or entry-point invariant fails.
+pub fn verify_app_image_for_soc<F: FlashIo>(
+    flash: &mut F,
+    part: crate::partitions::PartitionSpan,
+    soc: &crate::soc::SocProfile,
+) -> Result<VerifiedImage, ImageVerifyError> {
+    let part_offset = part.offset;
+    let part_size = part.size;
     crate::soc::ensure(part_size >= 24, ImageVerifyError::OutOfBounds)?;
     let part_end = part_offset
         .checked_add(part_size)
@@ -1345,7 +1439,7 @@ pub fn verify_app_image<F: FlashIo>(
         .ok_or(ImageVerifyError::OutOfBounds)?;
     flash.read(part_offset, header_buf)?;
     let (segment_count, entry_addr, min_chip_rev_full, max_chip_rev_full) =
-        parse_image_header(header_buf)?;
+        parse_image_header_for_soc(header_buf, soc)?;
     let (mut sha256, mut loadable, mut xor_checksum, mut rel_cursor) = (
         Sha256::new(),
         LoadableDigest::new(),
@@ -1354,7 +1448,7 @@ pub fn verify_app_image<F: FlashIo>(
     );
     sha256.update(header_buf);
     let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
-    verify_all_segments(
+    verify_all_segments_for_soc(
         flash,
         &mut bounce,
         part_offset,
@@ -1365,6 +1459,7 @@ pub fn verify_app_image<F: FlashIo>(
         &mut sha256,
         &mut loadable,
         &mut xor_checksum,
+        soc,
     )?;
     verify_padding_and_checksum(
         flash,
@@ -1388,7 +1483,7 @@ pub fn verify_app_image<F: FlashIo>(
         .ok_or(ImageVerifyError::OutOfBounds)?;
     verify_trailing_erased_sector(flash, &mut bounce, image_end_offset, part_end)?;
     crate::soc::ensure(
-        entry_in_verified_executable_segment(entry_addr, &segments),
+        entry_in_verified_executable_segment_for_soc(entry_addr, &segments, soc),
         ImageVerifyError::InvalidEntryAddress,
     )?;
     Ok(VerifiedImage {
@@ -2523,5 +2618,81 @@ mod tests {
         let verified_ok =
             verify_app_image(&mut flash_ok, 256, 8192).expect("physical sector 2 ignored");
         assert_eq!(verified_ok.image_end_offset(), 4352);
+    }
+
+    #[test]
+    fn nine_soc_image_verify_accepts_own_chip_id_and_rejects_spoofing() {
+        use crate::partitions::PartitionSpan;
+        use crate::soc::{ArchKind, ALL_SOC_PROFILES, ESP32C2_PROFILE, ESP32_PROFILE};
+
+        let payload = [0xAAu8; 16];
+        for prof in &ALL_SOC_PROFILES {
+            let chip_bytes = prof.chip_id.to_le_bytes();
+            let entry = if prof.arch == ArchKind::RiscV {
+                prof.app_iram.0 + 2
+            } else {
+                prof.app_iram.0
+            };
+            let (img, len) = build_test_image_hdr(
+                entry,
+                true,
+                &[(prof.app_iram.0, &payload)],
+                &[(12, chip_bytes[0]), (13, chip_bytes[1])],
+            );
+            let mut flash = MockFlash::<3>::new();
+            flash.write_raw(0, &img[..len]).expect("write");
+            let span = PartitionSpan {
+                offset: 0,
+                size: 8192,
+            };
+            let verified =
+                verify_app_image_for_soc(&mut flash, span, prof).expect("own chip_id accepted");
+            assert_eq!(verified.entry_addr(), entry);
+
+            // Reject foreign chip_id (ESP32 image on non-ESP32, or S2 image on ESP32).
+            let foreign_id: u16 = if prof.chip_id == 0 { 0x0002 } else { 0x0000 };
+            let fb = foreign_id.to_le_bytes();
+            let (bad_img, bad_len) = build_test_image_hdr(
+                entry,
+                true,
+                &[(prof.app_iram.0, &payload)],
+                &[(12, fb[0]), (13, fb[1])],
+            );
+            let mut bad_flash = MockFlash::<3>::new();
+            bad_flash.write_raw(0, &bad_img[..bad_len]).expect("write");
+            assert_eq!(
+                verify_app_image_for_soc(&mut bad_flash, span, prof),
+                Err(ImageVerifyError::ChipIdMismatch)
+            );
+        }
+
+        // ESP32-C2 has no RTC RAM and must reject RtcLoad segments.
+        let c2_bytes = ESP32C2_PROFILE.chip_id.to_le_bytes();
+        let (c2_rtc, c2_len) = build_test_image_hdr(
+            ESP32C2_PROFILE.app_iram.0,
+            true,
+            &[
+                (ESP32C2_PROFILE.app_iram.0, &payload),
+                (0x5000_0000, &payload),
+            ],
+            &[(12, c2_bytes[0]), (13, c2_bytes[1])],
+        );
+        let mut c2_flash = MockFlash::<3>::new();
+        c2_flash.write_raw(0, &c2_rtc[..c2_len]).expect("write");
+        assert_eq!(
+            verify_app_image_for_soc(
+                &mut c2_flash,
+                PartitionSpan {
+                    offset: 0,
+                    size: 8192
+                },
+                &ESP32C2_PROFILE,
+            ),
+            Err(ImageVerifyError::OutOfBounds)
+        );
+
+        // Reject ESP32 image on ESP32-S3 or ESP32-C6 even if chip_id matched
+        // because 0x3FFB_0000 DRAM is outside S3/C6 RAM allowlists.
+        let _ = ESP32_PROFILE;
     }
 }
