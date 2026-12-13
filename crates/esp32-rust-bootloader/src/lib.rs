@@ -15,17 +15,17 @@ pub mod secure_boot;
 pub mod soc;
 pub mod wdt;
 
+pub use boot::{
+    ensure_flash_encryption, prepare_boot_image, prepare_boot_image_with_config,
+    prepare_boot_image_with_encryption, prepare_boot_image_with_hooks, prepare_boot_image_with_log,
+    prepare_boot_image_with_security, BoardInitHooks, BootEncryptionPolicy, BootError, BootHw,
+    BootLogSink, BootSecureConfig, BootSecurityCtx, BootStrapConfig, FlashEncryptionStatus,
+    NoopBoardHooks, BOOT_FAIL_PANIC,
+};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use boot::{run_bootloader, run_bootloader_with_hooks};
 #[cfg(target_arch = "xtensa")]
 pub use boot::{run_xtensa_boot, run_xtensa_boot_with_hooks};
-pub use boot::{
-    ensure_flash_encryption, prepare_boot_image, prepare_boot_image_with_config,
-    prepare_boot_image_with_encryption, prepare_boot_image_with_hooks,
-    prepare_boot_image_with_log, prepare_boot_image_with_security, BoardInitHooks,
-    BootEncryptionPolicy, BootError, BootHw, BootLogSink, BootSecureConfig, BootSecurityCtx,
-    BootStrapConfig, FlashEncryptionStatus, NoopBoardHooks, BOOT_FAIL_PANIC,
-};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use clock_spi_psram::{
     attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, TargetClockMmio, XtensaClockMmio,
@@ -59,9 +59,16 @@ pub use rom_boundary::{
     CacheControl, CpuId, EfuseControl, FlashError, FlashIo, NoopEfuse, SecureBootMode,
     FLASH_SECTOR_SIZE,
 };
+#[cfg(test)]
+pub use rom_boundary::{MockCache, MockFlash};
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub use rom_boundary::{RomCache, RomFlash};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use secure_boot::RomRsa;
-#[cfg(any(not(any(target_arch = "xtensa", target_arch = "riscv32")), feature = "secboot-v1"))]
+#[cfg(any(
+    not(any(target_arch = "xtensa", target_arch = "riscv32")),
+    feature = "secboot-v1"
+))]
 pub use secure_boot::SoftwareEcdsaP256;
 pub use secure_boot::{
     enforce_anti_rollback, parse_v2_sig_block, read_app_secure_version, verify_image_secure_boot,
@@ -69,14 +76,10 @@ pub use secure_boot::{
     verify_v2_signature_sector, EcdsaP256Verifier, RejectEcdsaP256, Rsa3072PubKey, RsaModExp,
     SecureBootError, SecureBootImageParams, SecureBootV2Block, SoftwareRsa,
 };
-#[cfg(test)]
-pub use rom_boundary::{MockCache, MockFlash};
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub use rom_boundary::{RomCache, RomFlash};
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub use wdt::{TargetWdtMmio, XtensaWdtMmio};
 pub use wdt::{
     configure_brownout_and_isolation, configure_watchdogs, configure_watchdogs_and_isolation,
     hold_app_cpu_in_reset, record_boot_stage, rtc_wdt_feed, sw_reset_and_halt, trigger_sw_reset,
     WdtMmio, WdtReg, BOOT_BREADCRUMB_REG,
 };
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub use wdt::{TargetWdtMmio, XtensaWdtMmio};

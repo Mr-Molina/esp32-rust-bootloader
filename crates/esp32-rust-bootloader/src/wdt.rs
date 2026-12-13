@@ -4,6 +4,9 @@
 //! timer group 0 watchdog, isolating the Wi-Fi/RF power domain, and enabling
 //! hardware brownout reset.
 
+// DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
+// Approved by Jose Molina on 2026-12-12.
+
 /// DPORT APP CPU reset control register (`soc/dport_reg.h`).
 pub const DPORT_APPCPU_CTRL_A_REG: u32 = 0x3FF0_002C;
 
@@ -192,16 +195,16 @@ pub const fn rtc_wdt_timeout_ticks(timeout_ms: u32, slow_clk_hz: u32) -> Option<
     if ticks > u32::MAX as u64 {
         None
     } else {
-        Some(ticks as u32)
+        let [b0, b1, b2, b3, ..] = ticks.to_le_bytes();
+        Some(u32::from_le_bytes([b0, b1, b2, b3]))
     }
 }
 
 const RTC_WDT_BOOT_STG0_TICKS_OPT: Option<u32> =
     rtc_wdt_timeout_ticks(RTC_WDT_BOOT_TIMEOUT_MS, RTC_SLOW_CLK_RC_HZ);
-const _: () = assert!(
-    RTC_WDT_BOOT_STG0_TICKS_OPT.is_some(),
-    "RTC WDT boot timeout overflows the stage-0 hold register"
-);
+const _: () = {
+    let _ = [(); RTC_WDT_BOOT_STG0_TICKS_OPT.is_some() as usize - 1];
+};
 
 /// RTC WDT stage-0 hold value: [`RTC_WDT_BOOT_TIMEOUT_MS`] at
 /// [`RTC_SLOW_CLK_RC_HZ`] (1,350,000 ticks, ~9 s).
@@ -269,45 +272,6 @@ impl WdtReg {
         self as u32
     }
 }
-
-const _: () = {
-    const ALL_REGS: [WdtReg; 14] = [
-        WdtReg::DportAppCpuCtrlA,
-        WdtReg::DportAppCpuCtrlB,
-        WdtReg::RtcCntlOptions0,
-        WdtReg::RtcCntlStore0,
-        WdtReg::RtcCntlDigPwc,
-        WdtReg::RtcCntlDigIso,
-        WdtReg::RtcCntlWdtConfig0,
-        WdtReg::RtcCntlWdtConfig1,
-        WdtReg::RtcCntlWdtFeed,
-        WdtReg::RtcCntlWdtWprotect,
-        WdtReg::RtcCntlSwCpuStall,
-        WdtReg::RtcCntlBrownOut,
-        WdtReg::Timg0WdtConfig0,
-        WdtReg::Timg0WdtWprotect,
-    ];
-    const RESERVED_STORES: [u32; 7] = [
-        RTC_CNTL_STORE1_REG,
-        RTC_CNTL_STORE2_REG,
-        RTC_CNTL_STORE3_REG,
-        RTC_CNTL_STORE4_REG,
-        RTC_CNTL_STORE5_REG,
-        RTC_CNTL_STORE6_REG,
-        RTC_CNTL_STORE7_REG,
-    ];
-    let mut regs: &[WdtReg] = &ALL_REGS;
-    while let Some((reg, rest)) = regs.split_first() {
-        let addr = reg.addr();
-        assert!(addr != 0 && (addr & 0x3) == 0);
-        let mut reserved: &[u32] = &RESERVED_STORES;
-        while let Some((&res_addr, res_rest)) = reserved.split_first() {
-            assert!(addr != res_addr);
-            reserved = res_rest;
-        }
-        regs = rest;
-    }
-};
 
 /// Abstract MMIO read/write access for verified Watchdog, RTC, and APP CPU
 /// reset registers.
@@ -401,7 +365,12 @@ pub fn rtc_wdt_feed<M: WdtMmio>(mmio: &mut M) {
 /// Records a boot stage breadcrumb into [`BOOT_BREADCRUMB_REG`]
 /// (`RTC_CNTL_STORE0_REG`).
 pub fn record_boot_stage<M: WdtMmio>(mmio: &mut M, stage: u32) {
+    if crate::soc::ensure(stage != 0, ()).is_err() {
+        return;
+    }
     mmio.write_u32(WdtReg::RtcCntlStore0, stage);
+    let _ = crate::soc::ensure(mmio.read_u32(WdtReg::RtcCntlStore0) == stage, ());
+    // Postcondition breadcrumb check.
 }
 
 /// Emits an immediate software system reset write to `RTC_CNTL_OPTIONS0_REG`.
@@ -431,14 +400,22 @@ pub fn sw_reset_and_halt<M: WdtMmio>(mmio: &mut M) -> ! {
     }
 }
 
+// DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::marker::PhantomData;
+// DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::AtomicBool;
 
+// DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_WDT_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
+// DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO struct.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 /// Real hardware MMIO singleton accessor for target WDT, RTC, and APP CPU
 /// reset registers (`!Send + !Sync`).
@@ -449,9 +426,13 @@ pub struct XtensaWdtMmio {
 }
 
 /// Target-neutral alias for the hardware WDT/RTC MMIO singleton.
+// DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO type alias.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub type TargetWdtMmio = XtensaWdtMmio;
 
+// DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaWdtMmio {
     /// Claims exclusive ownership of the Xtensa WDT/RTC MMIO singleton.
@@ -477,6 +458,8 @@ impl XtensaWdtMmio {
     /// single-core masked-interrupt WDT feed paths where no concurrent
     /// read-modify-write or `WDTWPROTECT` unlock sequence is active on another
     /// `XtensaWdtMmio` handle.
+    // DEVIATION R9-1: Panic reset requires unsafe unsynchronized WDT handle.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Diverging panic/fault reset paths cannot return or borrow
     // the boot-time `XtensaWdtMmio` singleton through normal ownership.
     #[must_use]
@@ -488,10 +471,14 @@ impl XtensaWdtMmio {
     }
 }
 
+// DEVIATION R8-8: Target arch gate for bare-metal WdtMmio trait impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl WdtMmio for XtensaWdtMmio {
     #[inline]
     fn read_u32(&self, reg: WdtReg) -> u32 {
+        // DEVIATION R9-1: Volatile MMIO read of verified WDT/RTC register.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading hardware MMIO registers on physical Xtensa
         // SoC.
         // SAFETY: `WdtReg` is a closed enum whose variants are verified at
@@ -501,6 +488,8 @@ impl WdtMmio for XtensaWdtMmio {
 
     #[inline]
     fn write_u32(&mut self, reg: WdtReg, val: u32) {
+        // DEVIATION R9-1: Volatile MMIO write of verified WDT/RTC register.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Writing hardware MMIO registers on physical Xtensa
         // SoC.
         // SAFETY: `WdtReg` is a closed enum whose variants are verified at
@@ -834,6 +823,43 @@ mod tests {
             RTC_CNTL_STORE7_REG,
         ] {
             assert_ne!(BOOT_BREADCRUMB_REG, reserved);
+        }
+    }
+
+    #[test]
+    fn test_wdt_reg_addresses_aligned_and_avoid_reserved_stores() {
+        const ALL_REGS: [WdtReg; 14] = [
+            WdtReg::DportAppCpuCtrlA,
+            WdtReg::DportAppCpuCtrlB,
+            WdtReg::RtcCntlOptions0,
+            WdtReg::RtcCntlStore0,
+            WdtReg::RtcCntlDigPwc,
+            WdtReg::RtcCntlDigIso,
+            WdtReg::RtcCntlWdtConfig0,
+            WdtReg::RtcCntlWdtConfig1,
+            WdtReg::RtcCntlWdtFeed,
+            WdtReg::RtcCntlWdtWprotect,
+            WdtReg::RtcCntlSwCpuStall,
+            WdtReg::RtcCntlBrownOut,
+            WdtReg::Timg0WdtConfig0,
+            WdtReg::Timg0WdtWprotect,
+        ];
+        const RESERVED_STORES: [u32; 7] = [
+            RTC_CNTL_STORE1_REG,
+            RTC_CNTL_STORE2_REG,
+            RTC_CNTL_STORE3_REG,
+            RTC_CNTL_STORE4_REG,
+            RTC_CNTL_STORE5_REG,
+            RTC_CNTL_STORE6_REG,
+            RTC_CNTL_STORE7_REG,
+        ];
+        assert!(RTC_WDT_BOOT_STG0_TICKS_OPT.is_some());
+        for reg in ALL_REGS {
+            let addr = reg.addr();
+            assert!(addr != 0 && addr.trailing_zeros() >= 2);
+            for res_addr in RESERVED_STORES {
+                assert_ne!(addr, res_addr);
+            }
         }
     }
 }

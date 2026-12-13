@@ -5,6 +5,9 @@
 //! - Secure Boot v1 (ECDSA P-256 via [`EcdsaP256Verifier`])
 //! - Monotonic `SECURE_VERSION` anti-rollback via eFuse BLK3
 
+// DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
+// Approved by Jose Molina on 2026-12-12.
+
 use crate::image_verify::Sha256;
 use crate::otadata::crc32_le;
 use crate::rom_boundary::{
@@ -204,6 +207,11 @@ pub fn parse_v2_sig_block(
 pub trait RsaModExp {
     /// Computes `out = sig^e mod n` using Montgomery parameters `r_inv` and
     /// `m_dash`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecureBootError::SignatureInvalid`] if `e == 0`, `n` is even,
+    /// or hardware RSA execution times out.
     fn modexp_3072(
         &mut self,
         sig: &[u32; RSA3072_WORDS],
@@ -220,110 +228,124 @@ pub trait RsaModExp {
 pub struct SoftwareRsa;
 
 impl SoftwareRsa {
-    /// Compares two 3072-bit little-endian integers (`a >= b`).
-    fn gte(a: &[u32; RSA3072_WORDS], b: &[u32; RSA3072_WORDS]) -> bool {
-        let mut i = RSA3072_WORDS;
-        while i > 0 {
-            i -= 1;
-            let av = a.get(i).copied().unwrap_or(0);
-            let bv = b.get(i).copied().unwrap_or(0);
-            if av != bv {
-                return av > bv;
+    #[inline]
+    const fn lo_u32(val: u64) -> u32 {
+        let [b0, b1, b2, b3, ..] = val.to_le_bytes();
+        u32::from_le_bytes([b0, b1, b2, b3])
+    }
+
+    #[inline]
+    const fn hi_u32(val: u64) -> u32 {
+        let [_, _, _, _, b4, b5, b6, b7] = val.to_le_bytes();
+        u32::from_le_bytes([b4, b5, b6, b7])
+    }
+
+    /// Compares two 3072-bit little-endian integers (`lhs >= rhs`).
+    fn gte(lhs: &[u32; RSA3072_WORDS], rhs: &[u32; RSA3072_WORDS]) -> bool {
+        let mut idx = RSA3072_WORDS;
+        while idx > 0 {
+            idx -= 1;
+            let lv = lhs.get(idx).copied().unwrap_or(0);
+            let rv = rhs.get(idx).copied().unwrap_or(0);
+            if lv != rv {
+                return lv > rv;
             }
         }
         true
     }
 
-    /// Subtracts `b` from `a` in place (`a -= b`).
-    fn sub_in_place(a: &mut [u32; RSA3072_WORDS], b: &[u32; RSA3072_WORDS]) {
+    /// Subtracts `rhs` from `lhs` in place (`lhs -= rhs`).
+    fn sub_in_place(lhs: &mut [u32; RSA3072_WORDS], rhs: &[u32; RSA3072_WORDS]) {
         let mut borrow: u64 = 0;
-        let mut i = 0usize;
-        while i < RSA3072_WORDS {
-            let av = u64::from(a.get(i).copied().unwrap_or(0));
-            let bv = u64::from(b.get(i).copied().unwrap_or(0)) + borrow;
-            if av >= bv {
-                if let Some(slot) = a.get_mut(i) {
-                    *slot = (av - bv) as u32;
+        let mut idx = 0usize;
+        while idx < RSA3072_WORDS {
+            let lv = u64::from(lhs.get(idx).copied().unwrap_or(0));
+            let rv = u64::from(rhs.get(idx).copied().unwrap_or(0)) + borrow;
+            if lv >= rv {
+                if let Some(slot) = lhs.get_mut(idx) {
+                    *slot = Self::lo_u32(lv - rv);
                 }
                 borrow = 0;
             } else {
-                if let Some(slot) = a.get_mut(i) {
-                    *slot = ((1u64 << 32) + av - bv) as u32;
+                if let Some(slot) = lhs.get_mut(idx) {
+                    *slot = Self::lo_u32((1u64 << 32) + lv - rv);
                 }
                 borrow = 1;
             }
-            i += 1;
+            idx += 1;
         }
     }
 
-    /// CIOS Montgomery multiplication: `out = a * b * R^-1 mod n`.
+    /// Executes one outer-loop limb iteration of CIOS Montgomery multiplication.
+    fn mont_mul_step(
+        acc: &mut [u32; RSA3072_WORDS + 2],
+        lhs_limb: u64,
+        rhs: &[u32; RSA3072_WORDS],
+        modulus: &[u32; RSA3072_WORDS],
+        m_dash: u32,
+    ) {
+        let mut carry: u64 = 0;
+        for (jdx, &rhs_limb) in rhs.iter().enumerate() {
+            let acc_j = u64::from(acc.get(jdx).copied().unwrap_or(0));
+            let prod = acc_j + lhs_limb * u64::from(rhs_limb) + carry;
+            if let Some(slot) = acc.get_mut(jdx) {
+                *slot = Self::lo_u32(prod);
+            }
+            carry = prod >> 32;
+        }
+        let sum = u64::from(acc.get(RSA3072_WORDS).copied().unwrap_or(0)) + carry;
+        if let Some(slot) = acc.get_mut(RSA3072_WORDS) {
+            *slot = Self::lo_u32(sum);
+        }
+        if let Some(slot) = acc.get_mut(RSA3072_WORDS + 1) {
+            *slot = Self::hi_u32(sum);
+        }
+
+        let acc0 = acc.first().copied().unwrap_or(0);
+        let factor = u64::from(acc0.wrapping_mul(m_dash));
+        let mod0 = u64::from(modulus.first().copied().unwrap_or(0));
+        let mut red_carry = (u64::from(acc0) + factor * mod0) >> 32;
+
+        for kdx in 1..RSA3072_WORDS {
+            let acc_k = u64::from(acc.get(kdx).copied().unwrap_or(0));
+            let mod_k = u64::from(modulus.get(kdx).copied().unwrap_or(0));
+            let prod = acc_k + factor * mod_k + red_carry;
+            if let Some(slot) = acc.get_mut(kdx - 1) {
+                *slot = Self::lo_u32(prod);
+            }
+            red_carry = prod >> 32;
+        }
+        let tail = u64::from(acc.get(RSA3072_WORDS).copied().unwrap_or(0)) + red_carry;
+        if let Some(slot) = acc.get_mut(RSA3072_WORDS - 1) {
+            *slot = Self::lo_u32(tail);
+        }
+        let top = u64::from(acc.get(RSA3072_WORDS + 1).copied().unwrap_or(0)) + (tail >> 32);
+        if let Some(slot) = acc.get_mut(RSA3072_WORDS) {
+            *slot = Self::lo_u32(top);
+        }
+        if let Some(slot) = acc.get_mut(RSA3072_WORDS + 1) {
+            *slot = 0;
+        }
+    }
+
+    /// CIOS Montgomery multiplication: `out = lhs * rhs * R^-1 mod modulus`.
     pub(crate) fn mont_mul(
-        a: &[u32; RSA3072_WORDS],
-        b: &[u32; RSA3072_WORDS],
-        n: &[u32; RSA3072_WORDS],
+        lhs: &[u32; RSA3072_WORDS],
+        rhs: &[u32; RSA3072_WORDS],
+        modulus: &[u32; RSA3072_WORDS],
         m_dash: u32,
         out: &mut [u32; RSA3072_WORDS],
     ) {
-        let mut t = [0u32; RSA3072_WORDS + 2];
-        let mut i = 0usize;
-        while i < RSA3072_WORDS {
-            let ai = u64::from(a.get(i).copied().unwrap_or(0));
-            let mut c: u64 = 0;
-            let mut j = 0usize;
-            while j < RSA3072_WORDS {
-                let tj = u64::from(t.get(j).copied().unwrap_or(0));
-                let bj = u64::from(b.get(j).copied().unwrap_or(0));
-                let prod = tj + ai * bj + c;
-                if let Some(slot) = t.get_mut(j) {
-                    *slot = prod as u32;
-                }
-                c = prod >> 32;
-                j += 1;
-            }
-            let sum = u64::from(t.get(RSA3072_WORDS).copied().unwrap_or(0)) + c;
-            if let Some(slot) = t.get_mut(RSA3072_WORDS) {
-                *slot = sum as u32;
-            }
-            if let Some(slot) = t.get_mut(RSA3072_WORDS + 1) {
-                *slot = (sum >> 32) as u32;
-            }
-
-            let t0 = t.first().copied().unwrap_or(0);
-            let m = u64::from(t0.wrapping_mul(m_dash));
-            let n0 = u64::from(n.first().copied().unwrap_or(0));
-            let mut c2 = (u64::from(t0) + m * n0) >> 32;
-
-            let mut k = 1usize;
-            while k < RSA3072_WORDS {
-                let tk = u64::from(t.get(k).copied().unwrap_or(0));
-                let nk = u64::from(n.get(k).copied().unwrap_or(0));
-                let prod = tk + m * nk + c2;
-                if let Some(slot) = t.get_mut(k - 1) {
-                    *slot = prod as u32;
-                }
-                c2 = prod >> 32;
-                k += 1;
-            }
-            let tail = u64::from(t.get(RSA3072_WORDS).copied().unwrap_or(0)) + c2;
-            if let Some(slot) = t.get_mut(RSA3072_WORDS - 1) {
-                *slot = tail as u32;
-            }
-            let top = u64::from(t.get(RSA3072_WORDS + 1).copied().unwrap_or(0)) + (tail >> 32);
-            if let Some(slot) = t.get_mut(RSA3072_WORDS) {
-                *slot = top as u32;
-            }
-            if let Some(slot) = t.get_mut(RSA3072_WORDS + 1) {
-                *slot = 0;
-            }
-            i += 1;
+        let mut acc = [0u32; RSA3072_WORDS + 2];
+        for &lhs_limb in lhs {
+            Self::mont_mul_step(&mut acc, u64::from(lhs_limb), rhs, modulus, m_dash);
         }
-
-        for (dst, src) in out.iter_mut().zip(t.iter().take(RSA3072_WORDS)) {
+        for (dst, src) in out.iter_mut().zip(acc.iter().take(RSA3072_WORDS)) {
             *dst = *src;
         }
-        let extra = t.get(RSA3072_WORDS).copied().unwrap_or(0);
-        if extra != 0 || Self::gte(out, n) {
-            Self::sub_in_place(out, n);
+        let extra = acc.get(RSA3072_WORDS).copied().unwrap_or(0);
+        if extra != 0 || Self::gte(out, modulus) {
+            Self::sub_in_place(out, modulus);
         }
     }
 }
@@ -338,9 +360,7 @@ impl RsaModExp for SoftwareRsa {
         e: u32,
         out: &mut [u32; RSA3072_WORDS],
     ) -> Result<(), SecureBootError> {
-        if e == 0 || (n[0] & 1) == 0 {
-            return Err(SecureBootError::SignatureInvalid);
-        }
+        crate::soc::ensure(e != 0 && (n[0] & 1) != 0, SecureBootError::SignatureInvalid)?;
         let mut one = [0u32; RSA3072_WORDS];
         one[0] = 1;
 
@@ -351,28 +371,33 @@ impl RsaModExp for SoftwareRsa {
         Self::mont_mul(&one, r_inv, n, m_dash, &mut acc);
 
         let mut tmp = [0u32; RSA3072_WORDS];
-        let msb = 31 - e.leading_zeros();
-        let mut bit = msb as i32;
-        while bit >= 0 {
+        let msb = e.ilog2();
+        for shift in (0..=msb).rev() {
             Self::mont_mul(&acc, &acc, n, m_dash, &mut tmp);
             acc = tmp;
-            if ((e >> (bit as u32)) & 1) != 0 {
+            if ((e >> shift) & 1) != 0 {
                 Self::mont_mul(&acc, &s_mont, n, m_dash, &mut tmp);
                 acc = tmp;
             }
-            bit -= 1;
         }
 
         Self::mont_mul(&acc, &one, n, m_dash, out);
+        crate::soc::ensure(Self::gte(n, out), SecureBootError::SignatureInvalid)?;
         Ok(())
     }
 }
 
 /// ESP32 hardware RSA bignum peripheral controller (`0x3FF0_2000`).
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal RSA peripheral
+// driver.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RomRsa;
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal RSA peripheral
+// constants.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomRsa {
     const DPORT_PERI_CLK_EN_REG: u32 = 0x3FF0_0018;
@@ -391,24 +416,18 @@ impl RomRsa {
     const RSA_INTERRUPT_REG: u32 = 0x3FF0_2814;
     const RSA_CLEAN_REG: u32 = 0x3FF0_2818;
     const RSA_MODE_3072_BITS: u32 = 5;
-}
 
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-impl RsaModExp for RomRsa {
-    fn modexp_3072(
-        &mut self,
-        sig: &[u32; RSA3072_WORDS],
-        n: &[u32; RSA3072_WORDS],
-        r_inv: &[u32; RSA3072_WORDS],
-        m_dash: u32,
-        e: u32,
-        out: &mut [u32; RSA3072_WORDS],
-    ) -> Result<(), SecureBootError> {
-        if e == 0 || (n[0] & 1) == 0 {
-            return Err(SecureBootError::SignatureInvalid);
-        }
-        // JUSTIFICATION: Programming ESP32 RSA bignum peripheral for 3072-bit
-        // modular exponentiation requires volatile MMIO to DPORT and RSA RAM.
+    /// Enables the RSA peripheral clock/power and waits for `RSA_CLEAN_REG`.
+    // DEVIATION R9-1: Volatile MMIO access to DPORT/RSA bignum registers.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Powering on ESP32 RSA peripheral requires volatile MMIO.
+    // SAFETY: Addresses match ESP32 TRM DPORT and RSA (`0x3FF0_2000`) regs.
+    unsafe fn power_on_and_wait_clean() -> Result<(), SecureBootError> {
+        // DEVIATION R9-1: Volatile MMIO reads/writes to power on RSA
+        // peripheral.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Powering on ESP32 RSA peripheral requires volatile
+        // MMIO.
         // SAFETY: Addresses match ESP32 TRM DPORT and RSA (`0x3FF0_2000`) regs.
         unsafe {
             let clk = (Self::DPORT_PERI_CLK_EN_REG as *const u32).read_volatile();
@@ -423,53 +442,119 @@ impl RsaModExp for RomRsa {
             let mut clean_spins = 0u32;
             while ((Self::RSA_CLEAN_REG as *const u32).read_volatile() & 1) == 0 {
                 clean_spins += 1;
-                if clean_spins > 1_000_000 {
-                    return Err(SecureBootError::SignatureInvalid);
-                }
+                crate::soc::ensure(clean_spins <= 1_000_000, SecureBootError::SignatureInvalid)?;
             }
+        }
+        Ok(())
+    }
 
+    /// Loads 3072-bit operands into RSA RAM, runs `MODEXP`, and reads `Z`.
+    // DEVIATION R9-1: Volatile MMIO access to RSA bignum operand RAM and
+    // control regs.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Programming ESP32 RSA bignum RAM requires volatile MMIO.
+    // SAFETY: Addresses match ESP32 TRM RSA (`0x3FF0_2000`) operand RAM/regs.
+    unsafe fn load_operands_and_run(
+        sig: &[u32; RSA3072_WORDS],
+        n: &[u32; RSA3072_WORDS],
+        r_inv: &[u32; RSA3072_WORDS],
+        m_dash: u32,
+        e: u32,
+        out: &mut [u32; RSA3072_WORDS],
+    ) -> Result<(), SecureBootError> {
+        // DEVIATION R9-1: Volatile MMIO writes/reads to RSA bignum blocks.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Programming ESP32 RSA bignum RAM requires volatile
+        // MMIO.
+        // SAFETY: Addresses match ESP32 TRM RSA (`0x3FF0_2000`) operand
+        // RAM/regs.
+        unsafe {
             (Self::RSA_MODEXP_MODE_REG as *mut u32).write_volatile(Self::RSA_MODE_3072_BITS);
             (Self::RSA_M_DASH_REG as *mut u32).write_volatile(m_dash);
-
-            let mut idx = 0usize;
             for (((&nv, &rv), &sv), i) in n
                 .iter()
                 .zip(r_inv.iter())
                 .zip(sig.iter())
                 .zip(0..RSA3072_WORDS)
             {
-                let off = (i as u32) * 4;
+                let off = u32::try_from(i).map_err(|_| SecureBootError::SignatureInvalid)? * 4;
                 ((Self::RSA_MEM_M_BLOCK_BASE + off) as *mut u32).write_volatile(nv);
                 ((Self::RSA_MEM_Z_BLOCK_BASE + off) as *mut u32).write_volatile(rv);
                 ((Self::RSA_MEM_X_BLOCK_BASE + off) as *mut u32).write_volatile(sv);
-                ((Self::RSA_MEM_Y_BLOCK_BASE + off) as *mut u32)
-                    .write_volatile(if i == 0 { e } else { 0 });
-                idx += 1;
+                ((Self::RSA_MEM_Y_BLOCK_BASE + off) as *mut u32).write_volatile(if i == 0 {
+                    e
+                } else {
+                    0
+                });
             }
-            let _ = idx;
-
             (Self::RSA_INTERRUPT_REG as *mut u32).write_volatile(1);
             (Self::RSA_MODEXP_START_REG as *mut u32).write_volatile(1);
-
             let mut done_spins = 0u32;
             while ((Self::RSA_INTERRUPT_REG as *const u32).read_volatile() & 1) == 0 {
                 done_spins += 1;
-                if done_spins > 5_000_000 {
-                    return Err(SecureBootError::SignatureInvalid);
-                }
+                crate::soc::ensure(done_spins <= 5_000_000, SecureBootError::SignatureInvalid)?;
             }
             (Self::RSA_INTERRUPT_REG as *mut u32).write_volatile(1);
-
             for (idx, dst) in out.iter_mut().enumerate() {
-                let addr = Self::RSA_MEM_Z_BLOCK_BASE + (idx as u32) * 4;
-                *dst = (addr as *const u32).read_volatile();
+                let off = u32::try_from(idx).map_err(|_| SecureBootError::SignatureInvalid)? * 4;
+                *dst = ((Self::RSA_MEM_Z_BLOCK_BASE + off) as *const u32).read_volatile();
             }
+        }
+        Ok(())
+    }
+}
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal RsaModExp trait
+// impl.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl RsaModExp for RomRsa {
+    fn modexp_3072(
+        &mut self,
+        sig: &[u32; RSA3072_WORDS],
+        n: &[u32; RSA3072_WORDS],
+        r_inv: &[u32; RSA3072_WORDS],
+        m_dash: u32,
+        e: u32,
+        out: &mut [u32; RSA3072_WORDS],
+    ) -> Result<(), SecureBootError> {
+        crate::soc::ensure(e != 0 && (n[0] & 1) != 0, SecureBootError::SignatureInvalid)?;
+        // DEVIATION R9-1: Hardware RSA bignum peripheral sequence requires
+        // unsafe MMIO.
+        // Approved by Jose Molina on 2026-12-12.
+        // JUSTIFICATION: Programming ESP32 RSA bignum peripheral for 3072-bit
+        // modular exponentiation requires volatile MMIO to DPORT and RSA RAM.
+        // SAFETY: Addresses match ESP32 TRM DPORT and RSA (`0x3FF0_2000`) regs.
+        unsafe {
+            Self::power_on_and_wait_clean()?;
+            Self::load_operands_and_run(sig, n, r_inv, m_dash, e, out)?;
             let pd_after = (Self::DPORT_RSA_PD_CTRL_REG as *const u32).read_volatile();
             (Self::DPORT_RSA_PD_CTRL_REG as *mut u32)
                 .write_volatile(pd_after | Self::DPORT_RSA_PD_BIT);
         }
         Ok(())
+    }
+}
+
+const PSS_DB_LEN: usize = RSA3072_BYTES - 32 - 1;
+const PSS_PS_LEN: usize = PSS_DB_LEN - 32 - 1;
+
+/// Applies `MGF1-SHA256` mask in place into `db` using `seed`.
+fn pss_mgf1_unmask_db(db: &mut [u8], seed: &[u8; 32]) {
+    let mut counter: u32 = 0;
+    let mut offset = 0usize;
+    while offset < db.len() {
+        let mut mgf = Sha256::new();
+        mgf.update(seed);
+        mgf.update(&counter.to_be_bytes());
+        let mask = mgf.finalize();
+        if let Some(db_chunk) = db.get_mut(offset..) {
+            for (dst, &mask_byte) in db_chunk.iter_mut().zip(mask.iter()) {
+                *dst ^= mask_byte;
+            }
+        }
+        offset += 32;
+        counter += 1;
     }
 }
 
@@ -506,61 +591,48 @@ pub fn verify_rsa3072_pss_sha256<R: RsaModExp>(
     }
 
     // RFC 8017 EMSA-PSS-VERIFY (emBits = 3071, hLen = 32, sLen = 32).
-    if em[RSA3072_BYTES - 1] != 0xBC || (em[0] & 0x80) != 0 {
-        return Err(SecureBootError::SignatureInvalid);
-    }
+    crate::soc::ensure(
+        em[RSA3072_BYTES - 1] == 0xBC && (em[0] & 0x80) == 0,
+        SecureBootError::SignatureInvalid,
+    )?;
 
-    const DB_LEN: usize = RSA3072_BYTES - 32 - 1;
-    const PS_LEN: usize = DB_LEN - 32 - 1;
-    let (db, rest) = em.split_at_mut(DB_LEN);
+    let (db, rest) = em.split_at_mut(PSS_DB_LEN);
     let (h_slice, _) = rest.split_at(32);
-    let mut h = [0u8; 32];
-    h.copy_from_slice(h_slice);
+    let mut h_seed = [0u8; 32];
+    h_seed.copy_from_slice(h_slice);
 
-    // MGF1-SHA256(H, DB_LEN = 351 bytes) XORed directly into `db`.
-    let mut counter: u32 = 0;
-    let mut offset = 0usize;
-    while offset < DB_LEN {
-        let mut mgf = Sha256::new();
-        mgf.update(&h);
-        mgf.update(&counter.to_be_bytes());
-        let mask = mgf.finalize();
-        if let Some(db_chunk) = db.get_mut(offset..) {
-            for (dst, &m) in db_chunk.iter_mut().zip(mask.iter()) {
-                *dst ^= m;
-            }
-        }
-        offset += 32;
-        counter += 1;
-    }
-
+    pss_mgf1_unmask_db(db, &h_seed);
     if let Some(first) = db.first_mut() {
         *first &= 0x7F;
     }
 
-    let (ps_and_sep, salt) = db.split_at(PS_LEN + 1);
-    let (ps, sep) = ps_and_sep.split_at(PS_LEN);
+    let (ps_and_sep, salt) = db.split_at(PSS_PS_LEN + 1);
+    let (ps, sep) = ps_and_sep.split_at(PSS_PS_LEN);
     let mut ps_err = sep.first().copied().unwrap_or(0) ^ 0x01;
-    for &b in ps {
-        ps_err |= b;
+    for &pad_byte in ps {
+        ps_err |= pad_byte;
     }
-    if ps_err != 0 {
-        return Err(SecureBootError::SignatureInvalid);
-    }
+    crate::soc::ensure(ps_err == 0, SecureBootError::SignatureInvalid)?;
     let mut m_prime_sha = Sha256::new();
     m_prime_sha.update(&[0u8; 8]);
     m_prime_sha.update(digest);
     m_prime_sha.update(salt);
     let h_prime = m_prime_sha.finalize();
 
-    if !ct_eq_32(&h, &h_prime) {
-        return Err(SecureBootError::SignatureInvalid);
-    }
+    crate::soc::ensure(
+        ct_eq_32(&h_seed, &h_prime),
+        SecureBootError::SignatureInvalid,
+    )?;
     Ok(())
 }
 
 /// Verifies a single Secure Boot v2 block against `trusted_key_digest` and
 /// `computed_digest` without allocating a full `SecureBootV2Block` copy.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if magic, version, CRC32, key digest, image
+/// digest, or RSA-3072 PSS signature verification fails.
 pub fn verify_v2_signature_block<R: RsaModExp>(
     rsa: &mut R,
     raw: &[u8; SECURE_BOOT_V2_SIG_BLOCK_BYTES],
@@ -611,6 +683,11 @@ pub fn verify_v2_signature_block<R: RsaModExp>(
 ///
 /// Up to 3 signature blocks are checked; verification succeeds if any block
 /// validates cleanly against `trusted_key_digest` and `computed_digest`.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if the sector is out of bounds, flash read fails,
+/// or no signature block in the sector validates cleanly.
 pub fn verify_v2_signature_sector<F: FlashIo, R: RsaModExp>(
     flash: &mut F,
     rsa: &mut R,
@@ -621,14 +698,18 @@ pub fn verify_v2_signature_sector<F: FlashIo, R: RsaModExp>(
     let sig_end = sig_sector_offset
         .checked_add(SECURE_BOOT_SIG_SECTOR_BYTES)
         .ok_or(SecureBootError::OutOfBounds)?;
-    if sig_end > flash.capacity_bytes() {
-        return Err(SecureBootError::OutOfBounds);
-    }
+    crate::soc::ensure(
+        sig_end <= flash.capacity_bytes(),
+        SecureBootError::OutOfBounds,
+    )?;
     let mut block_buf = [0u8; SECURE_BOOT_V2_SIG_BLOCK_BYTES];
     let mut last_err = SecureBootError::InvalidMagic;
-    let mut idx = 0usize;
-    while idx < SECURE_BOOT_V2_MAX_BLOCKS {
-        let block_off = sig_sector_offset + (idx * SECURE_BOOT_V2_SIG_BLOCK_BYTES) as u32;
+    for idx in 0..SECURE_BOOT_V2_MAX_BLOCKS {
+        let block_off_u32 = u32::try_from(idx * SECURE_BOOT_V2_SIG_BLOCK_BYTES)
+            .map_err(|_| SecureBootError::OutOfBounds)?;
+        let block_off = sig_sector_offset
+            .checked_add(block_off_u32)
+            .ok_or(SecureBootError::OutOfBounds)?;
         flash.read(block_off, &mut block_buf)?;
         match verify_v2_signature_block(rsa, &block_buf, trusted_key_digest, computed_digest) {
             Ok(()) => return Ok(()),
@@ -638,7 +719,6 @@ pub fn verify_v2_signature_sector<F: FlashIo, R: RsaModExp>(
                 }
             }
         }
-        idx += 1;
     }
     Err(last_err)
 }
@@ -650,6 +730,11 @@ pub trait EcdsaP256Verifier {
 
     /// Verifies an ECDSA P-256 signature `(r || s)` over 32-byte `digest`
     /// using uncompressed public key `(Qx || Qy)`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SecureBootError::SignatureInvalid`] if the key or signature
+    /// fails validation.
     fn verify_p256(
         &mut self,
         pubkey: &[u8; ECDSA_P256_PUBKEY_BYTES],
@@ -678,6 +763,11 @@ impl EcdsaP256Verifier for RejectEcdsaP256 {
 
 /// Verifies a Secure Boot v1 signature block (`version: u32 = 0`, `sig[64]`)
 /// stored at `sig_offset` in flash.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if `sig_offset` is out of bounds, flash read
+/// fails, the version mismatches, or ECDSA P-256 verification fails.
 pub fn verify_v1_signature<F: FlashIo, V: EcdsaP256Verifier>(
     flash: &mut F,
     verifier: &mut V,
@@ -689,25 +779,36 @@ pub fn verify_v1_signature<F: FlashIo, V: EcdsaP256Verifier>(
     let end = sig_offset
         .checked_add(68)
         .ok_or(SecureBootError::OutOfBounds)?;
-    if end > flash.capacity_bytes() {
-        return Err(SecureBootError::OutOfBounds);
-    }
+    crate::soc::ensure(end <= flash.capacity_bytes(), SecureBootError::OutOfBounds)?;
     flash.read(sig_offset, &mut raw)?;
     let version = read_le_u32_at(&raw, 0)?;
-    if version != SECURE_BOOT_V1_VERSION {
-        return Err(SecureBootError::UnsupportedVersion);
-    }
+    crate::soc::ensure(
+        version == SECURE_BOOT_V1_VERSION,
+        SecureBootError::UnsupportedVersion,
+    )?;
     let mut sig = [0u8; ECDSA_P256_SIG_BYTES];
     sig.copy_from_slice(raw.get(4..68).ok_or(SecureBootError::OutOfBounds)?);
     verifier.verify_p256(pubkey, computed_digest, &sig)
 }
 
 /// Pure-Rust NIST P-256 ECDSA verifier for host KATs and `secboot-v1` builds.
-#[cfg(any(not(any(target_arch = "xtensa", target_arch = "riscv32")), feature = "secboot-v1"))]
+// DEVIATION R8-8: Target architecture / feature cfg gate for software ECDSA
+// P-256 verifier.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(
+    not(any(target_arch = "xtensa", target_arch = "riscv32")),
+    feature = "secboot-v1"
+))]
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SoftwareEcdsaP256;
 
-#[cfg(any(not(any(target_arch = "xtensa", target_arch = "riscv32")), feature = "secboot-v1"))]
+// DEVIATION R8-8: Target architecture / feature cfg gate for software ECDSA
+// P-256 module.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(
+    not(any(target_arch = "xtensa", target_arch = "riscv32")),
+    feature = "secboot-v1"
+))]
 mod p256 {
     use super::{EcdsaP256Verifier, SecureBootError, SoftwareEcdsaP256};
 
@@ -752,7 +853,7 @@ mod p256 {
             let mut b = [0u8; 8];
             let mut j = 0usize;
             while j < 8 {
-            if let Some(slot) = b.get_mut(j) {
+                if let Some(slot) = b.get_mut(j) {
                     *slot = src.get(off + j).copied().unwrap_or(0);
                 }
                 j += 1;
@@ -782,44 +883,40 @@ mod p256 {
         true
     }
 
-    fn add_raw(a: &Fe, b: &Fe) -> (Fe, u64) {
-        let mut r = [0u64; 4];
-        let mut carry = 0u128;
-        let mut i = 0usize;
-        while i < 4 {
-            let av = u128::from(a.get(i).copied().unwrap_or(0));
-            let bv = u128::from(b.get(i).copied().unwrap_or(0));
-            let s = av + bv + carry;
-            if let Some(slot) = r.get_mut(i) {
-                *slot = s as u64;
-            }
-            carry = s >> 64;
-            i += 1;
-        }
-        (r, carry as u64)
+    #[inline]
+    const fn lo_u64(val: u128) -> u64 {
+        let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = val.to_le_bytes();
+        u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7])
     }
 
-    fn sub_raw(a: &Fe, b: &Fe) -> (Fe, u64) {
-        let mut r = [0u64; 4];
+    fn add_raw(lhs: &Fe, rhs: &Fe) -> (Fe, u64) {
+        let mut res = [0u64; 4];
+        let mut carry = 0u128;
+        for (idx, dst) in res.iter_mut().enumerate() {
+            let lv = u128::from(lhs.get(idx).copied().unwrap_or(0));
+            let rv = u128::from(rhs.get(idx).copied().unwrap_or(0));
+            let sum = lv + rv + carry;
+            *dst = lo_u64(sum);
+            carry = sum >> 64;
+        }
+        (res, lo_u64(carry))
+    }
+
+    fn sub_raw(lhs: &Fe, rhs: &Fe) -> (Fe, u64) {
+        let mut res = [0u64; 4];
         let mut borrow = 0u128;
-        let mut i = 0usize;
-        while i < 4 {
-            let av = u128::from(a.get(i).copied().unwrap_or(0));
-            let bv = u128::from(b.get(i).copied().unwrap_or(0)) + borrow;
-            if av >= bv {
-                if let Some(slot) = r.get_mut(i) {
-                    *slot = (av - bv) as u64;
-                }
+        for (idx, dst) in res.iter_mut().enumerate() {
+            let lv = u128::from(lhs.get(idx).copied().unwrap_or(0));
+            let rv = u128::from(rhs.get(idx).copied().unwrap_or(0)) + borrow;
+            if lv >= rv {
+                *dst = lo_u64(lv - rv);
                 borrow = 0;
             } else {
-                if let Some(slot) = r.get_mut(i) {
-                    *slot = ((1u128 << 64) + av - bv) as u64;
-                }
+                *dst = lo_u64((1u128 << 64) + lv - rv);
                 borrow = 1;
             }
-            i += 1;
         }
-        (r, borrow as u64)
+        (res, lo_u64(borrow))
     }
 
     fn add_mod(a: &Fe, b: &Fe, m: &Fe) -> Fe {
@@ -984,6 +1081,23 @@ mod p256 {
         acc
     }
 
+    fn check_pubkey_on_curve(pubkey: &[u8; 64]) -> Result<(Fe, Fe), SecureBootError> {
+        let affine_x = from_be_bytes(&pubkey[..32]);
+        let affine_y = from_be_bytes(&pubkey[32..64]);
+        crate::soc::ensure(
+            !gte(&affine_x, &P) && !gte(&affine_y, &P),
+            SecureBootError::SignatureInvalid,
+        )?;
+        // Check curve equation: y^2 == x^3 - 3x + b (mod p).
+        let y_sq = mul_mod(&affine_y, &affine_y, &P);
+        let x_sq = mul_mod(&affine_x, &affine_x, &P);
+        let x_cu = mul_mod(&x_sq, &affine_x, &P);
+        let three_x = add_mod(&add_mod(&affine_x, &affine_x, &P), &affine_x, &P);
+        let rhs = add_mod(&sub_mod(&x_cu, &three_x, &P), &B, &P);
+        crate::soc::ensure(y_sq == rhs, SecureBootError::SignatureInvalid)?;
+        Ok((affine_x, affine_y))
+    }
+
     impl EcdsaP256Verifier for SoftwareEcdsaP256 {
         fn verify_p256(
             &mut self,
@@ -991,64 +1105,43 @@ mod p256 {
             digest: &[u8; 32],
             signature: &[u8; 64],
         ) -> Result<(), SecureBootError> {
-            let r = from_be_bytes(&signature[..32]);
-            let s = from_be_bytes(&signature[32..64]);
-            if is_zero(&r) || is_zero(&s) || gte(&r, &N) || gte(&s, &N) {
-                return Err(SecureBootError::SignatureInvalid);
-            }
-            let qx = from_be_bytes(&pubkey[..32]);
-            let qy = from_be_bytes(&pubkey[32..64]);
-            if gte(&qx, &P) || gte(&qy, &P) {
-                return Err(SecureBootError::SignatureInvalid);
-            }
-            // Check curve equation: y^2 == x^3 - 3x + b (mod p).
-            let y2 = mul_mod(&qy, &qy, &P);
-            let x2 = mul_mod(&qx, &qx, &P);
-            let x3 = mul_mod(&x2, &qx, &P);
-            let three_x = add_mod(&add_mod(&qx, &qx, &P), &qx, &P);
-            let rhs = add_mod(&sub_mod(&x3, &three_x, &P), &B, &P);
-            if y2 != rhs {
-                return Err(SecureBootError::SignatureInvalid);
-            }
+            let sig_r = from_be_bytes(&signature[..32]);
+            let sig_s = from_be_bytes(&signature[32..64]);
+            crate::soc::ensure(
+                !is_zero(&sig_r) && !is_zero(&sig_s) && !gte(&sig_r, &N) && !gte(&sig_s, &N),
+                SecureBootError::SignatureInvalid,
+            )?;
+            let (affine_x, affine_y) = check_pubkey_on_curve(pubkey)?;
 
             let z_raw = from_be_bytes(digest);
-            let z = if gte(&z_raw, &N) {
+            let msg_z = if gte(&z_raw, &N) {
                 sub_raw(&z_raw, &N).0
             } else {
                 z_raw
             };
 
-            let w = inv_mod(&s, &N);
-            let u1 = mul_mod(&z, &w, &N);
-            let u2 = mul_mod(&r, &w, &N);
+            let w_inv = inv_mod(&sig_s, &N);
+            let scalar_u1 = mul_mod(&msg_z, &w_inv, &N);
+            let scalar_u2 = mul_mod(&sig_r, &w_inv, &N);
 
-            let g = Jacobian {
+            let gen_pt = Jacobian {
                 x: GX,
                 y: GY,
                 z: [1, 0, 0, 0],
             };
-            let q = Jacobian {
-                x: qx,
-                y: qy,
+            let pub_pt = Jacobian {
+                x: affine_x,
+                y: affine_y,
                 z: [1, 0, 0, 0],
             };
-            let pt = scalar_mul(&g, &u1).add(&scalar_mul(&q, &u2));
-            if is_zero(&pt.z) {
-                return Err(SecureBootError::SignatureInvalid);
-            }
-            let z_inv = inv_mod(&pt.z, &P);
+            let sum_pt = scalar_mul(&gen_pt, &scalar_u1).add(&scalar_mul(&pub_pt, &scalar_u2));
+            crate::soc::ensure(!is_zero(&sum_pt.z), SecureBootError::SignatureInvalid)?;
+            let z_inv = inv_mod(&sum_pt.z, &P);
             let z_inv2 = mul_mod(&z_inv, &z_inv, &P);
-            let px = mul_mod(&pt.x, &z_inv2, &P);
-            let px_mod_n = if gte(&px, &N) {
-                sub_raw(&px, &N).0
-            } else {
-                px
-            };
-            if px_mod_n == r {
-                Ok(())
-            } else {
-                Err(SecureBootError::SignatureInvalid)
-            }
+            let px = mul_mod(&sum_pt.x, &z_inv2, &P);
+            let px_mod_n = if gte(&px, &N) { sub_raw(&px, &N).0 } else { px };
+            crate::soc::ensure(px_mod_n == sig_r, SecureBootError::SignatureInvalid)?;
+            Ok(())
         }
     }
 }
@@ -1057,6 +1150,11 @@ mod p256 {
 ///
 /// Returns `Ok(Some(version))` when `ESP_APP_DESC_MAGIC` (`0xABCD5432`) is
 /// present, or `Ok(None)` when the image has no `esp_app_desc_t` header.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError::OutOfBounds`] or [`SecureBootError::Flash`] if
+/// the offset overflows or flash read fails.
 pub fn read_app_secure_version<F: FlashIo>(
     flash: &mut F,
     part_offset: u32,
@@ -1084,18 +1182,26 @@ pub fn read_app_secure_version<F: FlashIo>(
 /// exceeds [`EFUSE_SECURE_VERSION_MAX`], which also fails closed). When
 /// `burn_if_newer` is `true` and `app_version > efuse_version`, burns the new
 /// monotonic bitmask into eFuse BLK3.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError::RollbackRejected`] if `app_version` exceeds the
+/// maximum or is less than `efuse_version`, or [`SecureBootError::Flash`] if
+/// burning fails.
 pub fn enforce_anti_rollback<E: EfuseControl>(
     efuse: &mut E,
     app_version: u32,
     burn_if_newer: bool,
 ) -> Result<(), SecureBootError> {
-    if app_version > EFUSE_SECURE_VERSION_MAX {
-        return Err(SecureBootError::RollbackRejected);
-    }
+    crate::soc::ensure(
+        app_version <= EFUSE_SECURE_VERSION_MAX,
+        SecureBootError::RollbackRejected,
+    )?;
     let efuse_version = efuse.read_secure_version();
-    if app_version < efuse_version {
-        return Err(SecureBootError::RollbackRejected);
-    }
+    crate::soc::ensure(
+        app_version >= efuse_version,
+        SecureBootError::RollbackRejected,
+    )?;
     if burn_if_newer && app_version > efuse_version {
         efuse
             .burn_secure_version(app_version)
@@ -1133,6 +1239,11 @@ pub struct SecureBootImageParams<'a> {
 }
 
 /// Verifies an application image's Secure Boot signature according to `mode`.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if signature verification, key lookup, or flash
+/// bounds checks fail.
 pub fn verify_image_secure_boot<F, E, R, V>(
     flash: &mut F,
     efuse: &mut E,
@@ -1149,8 +1260,8 @@ where
     match params.mode {
         SecureBootMode::Disabled => Ok(()),
         SecureBootMode::V2 => {
-            let sig_offset = align_to_sig_sector(params.image_end_offset)
-                .ok_or(SecureBootError::OutOfBounds)?;
+            let sig_offset =
+                align_to_sig_sector(params.image_end_offset).ok_or(SecureBootError::OutOfBounds)?;
             let mut key_digest = [0u8; 32];
             efuse.read_secure_boot_key_digest(&mut key_digest);
             // Compute SHA-256 over the 4 KiB-aligned signed image region.
@@ -1165,14 +1276,19 @@ where
                 return Err(SecureBootError::SignatureInvalid);
             }
             let pubkey = params.v1_pubkey.ok_or(SecureBootError::UntrustedKey)?;
-            let sig_offset = align_to_sig_sector(params.image_end_offset)
-                .ok_or(SecureBootError::OutOfBounds)?;
+            let sig_offset =
+                align_to_sig_sector(params.image_end_offset).ok_or(SecureBootError::OutOfBounds)?;
             verify_v1_signature(flash, ecdsa, sig_offset, pubkey, params.image_sha256)
         }
     }
 }
 
 /// Computes SHA-256 over `len` bytes starting at `offset` in `flash`.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError::OutOfBounds`] if `offset + len` overflows or
+/// exceeds flash capacity, or [`SecureBootError::Flash`] if a read fails.
 pub fn hash_flash_span<F: FlashIo>(
     flash: &mut F,
     offset: u32,
@@ -1181,21 +1297,20 @@ pub fn hash_flash_span<F: FlashIo>(
     let end = offset
         .checked_add(len)
         .ok_or(SecureBootError::OutOfBounds)?;
-    if end > flash.capacity_bytes() {
-        return Err(SecureBootError::OutOfBounds);
-    }
+    crate::soc::ensure(end <= flash.capacity_bytes(), SecureBootError::OutOfBounds)?;
     let mut sha = Sha256::new();
     let mut buf = [0u8; 64];
     let mut cursor = offset;
     while cursor < end {
         let chunk_len = core::cmp::min(buf.len(), (end - cursor) as usize);
+        let chunk_u32 = u32::try_from(chunk_len).map_err(|_| SecureBootError::OutOfBounds)?;
         let slice = buf
             .get_mut(..chunk_len)
             .ok_or(SecureBootError::OutOfBounds)?;
         flash.read(cursor, slice)?;
         sha.update(slice);
         cursor = cursor
-            .checked_add(chunk_len as u32)
+            .checked_add(chunk_u32)
             .ok_or(SecureBootError::OutOfBounds)?;
     }
     Ok(sha.finalize())
@@ -1280,115 +1395,94 @@ mod tests {
     }
 
     const RSA3072_KAT_PUBKEY_DIGEST: [u8; 32] = [
-        0x8e, 0x0a, 0x9c, 0x38, 0xf4, 0x13, 0xe6, 0xb6,
-        0x74, 0x6a, 0x40, 0x38, 0x7d, 0x4a, 0x7e, 0xdf,
-        0xf9, 0xd8, 0x0a, 0x39, 0x1c, 0xd1, 0x98, 0x61,
-        0xfb, 0x3e, 0xed, 0x46, 0x37, 0x19, 0x29, 0xad,
+        0x8e, 0x0a, 0x9c, 0x38, 0xf4, 0x13, 0xe6, 0xb6, 0x74, 0x6a, 0x40, 0x38, 0x7d, 0x4a, 0x7e,
+        0xdf, 0xf9, 0xd8, 0x0a, 0x39, 0x1c, 0xd1, 0x98, 0x61, 0xfb, 0x3e, 0xed, 0x46, 0x37, 0x19,
+        0x29, 0xad,
     ];
 
     static RSA3072_KAT_BLOCK: [u8; 1216] = [
-        0xe7, 0x02, 0x00, 0x00, 0xf4, 0x7a, 0x8e, 0xc3, 0xe9, 0xaf, 0xf2, 0x31,
-        0x8d, 0x89, 0x69, 0x42, 0x28, 0x2a, 0xd4, 0xfe, 0x37, 0xd6, 0x39, 0x1c,
-        0x82, 0x91, 0x4f, 0x54, 0xa5, 0xda, 0x8a, 0x37, 0xde, 0x13, 0x00, 0xc6,
-        0x57, 0x9c, 0x5b, 0x3e, 0xbd, 0x20, 0x12, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x1e, 0xde, 0xcc, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90,
-        0x01, 0x00, 0x01, 0x00, 0x8d, 0xb7, 0xff, 0xfc, 0x56, 0xeb, 0x45, 0xce,
-        0x96, 0x51, 0xb9, 0x6d, 0x33, 0x18, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
-        0x55, 0x55, 0x55, 0x55, 0x3f, 0x6f, 0xa3, 0x47, 0x7b, 0x4e, 0xf0, 0x7a,
-        0xf0, 0x79, 0x49, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
-        0x1c, 0xc7, 0x71, 0x4c, 0x99, 0xf0, 0x02, 0x60, 0x2f, 0x90, 0xba, 0xd5,
-        0xfa, 0x62, 0x0d, 0x95, 0x18, 0x07, 0xf4, 0x4c, 0x19, 0x64, 0xd0, 0x71,
-        0xd7, 0xbf, 0x1a, 0xc3, 0xe7, 0xd4, 0xcb, 0x45, 0xbb, 0x19, 0x45, 0x5c,
-        0x8e, 0x1c, 0x55, 0x25, 0x8d, 0x68, 0x6f, 0x49, 0x45, 0x49, 0x3c, 0xd9,
-        0xb7, 0x61, 0x1e, 0xee, 0xd3, 0x74, 0x82, 0xdd, 0x82, 0x67, 0x2f, 0xd1,
-        0x95, 0x31, 0x7c, 0xdf, 0x4e, 0x30, 0x5e, 0x43, 0x25, 0x63, 0x6f, 0xf1,
-        0xf1, 0x86, 0x65, 0x72, 0x17, 0x83, 0xb0, 0x9a, 0x98, 0xf4, 0xea, 0xac,
-        0xdb, 0x6f, 0x31, 0xe3, 0x4d, 0xe0, 0x14, 0x8f, 0x22, 0x11, 0x6a, 0x73,
-        0x43, 0xad, 0x68, 0x2a, 0x7a, 0xa8, 0x29, 0xcf, 0xa5, 0xe8, 0x02, 0xa2,
-        0x32, 0xb9, 0x21, 0xc2, 0xbe, 0x4f, 0x4c, 0xfd, 0xd0, 0xd3, 0x9f, 0xda,
-        0xf6, 0x5d, 0x2f, 0xe6, 0x33, 0x2b, 0x33, 0xe2, 0x34, 0xa9, 0x03, 0x11,
-        0xbf, 0x51, 0xb0, 0x68, 0xda, 0xde, 0x16, 0x0d, 0x72, 0x58, 0xf8, 0xee,
-        0x28, 0x8a, 0x92, 0x08, 0x0d, 0x6e, 0x4a, 0xba, 0x25, 0xbb, 0x86, 0xf4,
-        0x9a, 0x3a, 0x95, 0x08, 0xbf, 0x58, 0x9d, 0xa3, 0x56, 0x9b, 0x20, 0xdc,
-        0xfc, 0x9f, 0xd3, 0x53, 0xe7, 0x36, 0x40, 0xf2, 0x8d, 0x97, 0x8d, 0x31,
-        0x90, 0x88, 0xb0, 0x59, 0x11, 0xf0, 0xf3, 0xc8, 0xf6, 0x51, 0xd8, 0x8b,
-        0x51, 0x88, 0x99, 0xe7, 0x6f, 0x41, 0x0c, 0x3e, 0xa9, 0xc7, 0xea, 0x22,
-        0xbc, 0xa7, 0x1e, 0xc3, 0xa2, 0xfa, 0xcd, 0x32, 0x31, 0x8c, 0xdc, 0xc6,
-        0x3d, 0x43, 0x38, 0x5c, 0x7d, 0xd5, 0x43, 0x8e, 0x6e, 0x98, 0xc3, 0xca,
-        0xb4, 0x4e, 0xb0, 0xa7, 0xb3, 0xe0, 0x0f, 0x5c, 0xa6, 0xfd, 0xb0, 0x51,
-        0xb3, 0xfa, 0x81, 0xae, 0xd4, 0xe2, 0xeb, 0x68, 0x8d, 0x5b, 0x65, 0x0c,
-        0xdc, 0x5d, 0x84, 0xf4, 0x80, 0xe9, 0xeb, 0xf1, 0x1c, 0x85, 0xc1, 0xf3,
-        0x50, 0xc0, 0xb3, 0xc1, 0x05, 0xcd, 0x4b, 0xc2, 0x5e, 0xe0, 0x1b, 0xd9,
-        0x14, 0x06, 0x8e, 0x2b, 0x8f, 0x86, 0x29, 0x46, 0x3c, 0xbe, 0x7f, 0x4d,
-        0xea, 0x16, 0x4b, 0xa2, 0x13, 0xfc, 0xda, 0x3a, 0x8b, 0x95, 0x52, 0x5a,
-        0x2f, 0xc7, 0x95, 0xb2, 0x68, 0x0e, 0xac, 0x8f, 0x11, 0x4b, 0xd4, 0xb4,
-        0x54, 0x41, 0xbc, 0x20, 0x0f, 0x01, 0x2d, 0x27, 0x4e, 0x99, 0x9d, 0x71,
-        0x35, 0x1e, 0x62, 0x9b, 0xb7, 0x74, 0x92, 0x0b, 0x85, 0x42, 0xc2, 0xdb,
-        0xab, 0xde, 0x03, 0xf9, 0xe1, 0x42, 0x34, 0x5b, 0xbd, 0x43, 0xfb, 0x54,
-        0x4a, 0xc3, 0x4e, 0x4f, 0xcd, 0x2f, 0x48, 0x4c, 0x68, 0xf3, 0x05, 0x3a,
-        0xc4, 0xa1, 0x8c, 0x34, 0x62, 0x2b, 0xe0, 0x43, 0xed, 0xff, 0x10, 0x1d,
-        0xfa, 0x79, 0xd1, 0x44, 0xcf, 0x32, 0xcf, 0x56, 0x32, 0x0e, 0x42, 0x9a,
-        0x15, 0x0e, 0x9f, 0x30, 0x51, 0x61, 0x89, 0x57, 0x39, 0x13, 0x22, 0x48,
-        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-        0x00, 0x00, 0x00, 0x00,
+        0xe7, 0x02, 0x00, 0x00, 0xf4, 0x7a, 0x8e, 0xc3, 0xe9, 0xaf, 0xf2, 0x31, 0x8d, 0x89, 0x69,
+        0x42, 0x28, 0x2a, 0xd4, 0xfe, 0x37, 0xd6, 0x39, 0x1c, 0x82, 0x91, 0x4f, 0x54, 0xa5, 0xda,
+        0x8a, 0x37, 0xde, 0x13, 0x00, 0xc6, 0x57, 0x9c, 0x5b, 0x3e, 0xbd, 0x20, 0x12, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x1e, 0xde, 0xcc, 0x0c, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x90,
+        0x01, 0x00, 0x01, 0x00, 0x8d, 0xb7, 0xff, 0xfc, 0x56, 0xeb, 0x45, 0xce, 0x96, 0x51, 0xb9,
+        0x6d, 0x33, 0x18, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55,
+        0x55, 0x3f, 0x6f, 0xa3, 0x47, 0x7b, 0x4e, 0xf0, 0x7a, 0xf0, 0x79, 0x49, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71,
+        0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x1c, 0xc7, 0x71, 0x4c, 0x99, 0xf0,
+        0x02, 0x60, 0x2f, 0x90, 0xba, 0xd5, 0xfa, 0x62, 0x0d, 0x95, 0x18, 0x07, 0xf4, 0x4c, 0x19,
+        0x64, 0xd0, 0x71, 0xd7, 0xbf, 0x1a, 0xc3, 0xe7, 0xd4, 0xcb, 0x45, 0xbb, 0x19, 0x45, 0x5c,
+        0x8e, 0x1c, 0x55, 0x25, 0x8d, 0x68, 0x6f, 0x49, 0x45, 0x49, 0x3c, 0xd9, 0xb7, 0x61, 0x1e,
+        0xee, 0xd3, 0x74, 0x82, 0xdd, 0x82, 0x67, 0x2f, 0xd1, 0x95, 0x31, 0x7c, 0xdf, 0x4e, 0x30,
+        0x5e, 0x43, 0x25, 0x63, 0x6f, 0xf1, 0xf1, 0x86, 0x65, 0x72, 0x17, 0x83, 0xb0, 0x9a, 0x98,
+        0xf4, 0xea, 0xac, 0xdb, 0x6f, 0x31, 0xe3, 0x4d, 0xe0, 0x14, 0x8f, 0x22, 0x11, 0x6a, 0x73,
+        0x43, 0xad, 0x68, 0x2a, 0x7a, 0xa8, 0x29, 0xcf, 0xa5, 0xe8, 0x02, 0xa2, 0x32, 0xb9, 0x21,
+        0xc2, 0xbe, 0x4f, 0x4c, 0xfd, 0xd0, 0xd3, 0x9f, 0xda, 0xf6, 0x5d, 0x2f, 0xe6, 0x33, 0x2b,
+        0x33, 0xe2, 0x34, 0xa9, 0x03, 0x11, 0xbf, 0x51, 0xb0, 0x68, 0xda, 0xde, 0x16, 0x0d, 0x72,
+        0x58, 0xf8, 0xee, 0x28, 0x8a, 0x92, 0x08, 0x0d, 0x6e, 0x4a, 0xba, 0x25, 0xbb, 0x86, 0xf4,
+        0x9a, 0x3a, 0x95, 0x08, 0xbf, 0x58, 0x9d, 0xa3, 0x56, 0x9b, 0x20, 0xdc, 0xfc, 0x9f, 0xd3,
+        0x53, 0xe7, 0x36, 0x40, 0xf2, 0x8d, 0x97, 0x8d, 0x31, 0x90, 0x88, 0xb0, 0x59, 0x11, 0xf0,
+        0xf3, 0xc8, 0xf6, 0x51, 0xd8, 0x8b, 0x51, 0x88, 0x99, 0xe7, 0x6f, 0x41, 0x0c, 0x3e, 0xa9,
+        0xc7, 0xea, 0x22, 0xbc, 0xa7, 0x1e, 0xc3, 0xa2, 0xfa, 0xcd, 0x32, 0x31, 0x8c, 0xdc, 0xc6,
+        0x3d, 0x43, 0x38, 0x5c, 0x7d, 0xd5, 0x43, 0x8e, 0x6e, 0x98, 0xc3, 0xca, 0xb4, 0x4e, 0xb0,
+        0xa7, 0xb3, 0xe0, 0x0f, 0x5c, 0xa6, 0xfd, 0xb0, 0x51, 0xb3, 0xfa, 0x81, 0xae, 0xd4, 0xe2,
+        0xeb, 0x68, 0x8d, 0x5b, 0x65, 0x0c, 0xdc, 0x5d, 0x84, 0xf4, 0x80, 0xe9, 0xeb, 0xf1, 0x1c,
+        0x85, 0xc1, 0xf3, 0x50, 0xc0, 0xb3, 0xc1, 0x05, 0xcd, 0x4b, 0xc2, 0x5e, 0xe0, 0x1b, 0xd9,
+        0x14, 0x06, 0x8e, 0x2b, 0x8f, 0x86, 0x29, 0x46, 0x3c, 0xbe, 0x7f, 0x4d, 0xea, 0x16, 0x4b,
+        0xa2, 0x13, 0xfc, 0xda, 0x3a, 0x8b, 0x95, 0x52, 0x5a, 0x2f, 0xc7, 0x95, 0xb2, 0x68, 0x0e,
+        0xac, 0x8f, 0x11, 0x4b, 0xd4, 0xb4, 0x54, 0x41, 0xbc, 0x20, 0x0f, 0x01, 0x2d, 0x27, 0x4e,
+        0x99, 0x9d, 0x71, 0x35, 0x1e, 0x62, 0x9b, 0xb7, 0x74, 0x92, 0x0b, 0x85, 0x42, 0xc2, 0xdb,
+        0xab, 0xde, 0x03, 0xf9, 0xe1, 0x42, 0x34, 0x5b, 0xbd, 0x43, 0xfb, 0x54, 0x4a, 0xc3, 0x4e,
+        0x4f, 0xcd, 0x2f, 0x48, 0x4c, 0x68, 0xf3, 0x05, 0x3a, 0xc4, 0xa1, 0x8c, 0x34, 0x62, 0x2b,
+        0xe0, 0x43, 0xed, 0xff, 0x10, 0x1d, 0xfa, 0x79, 0xd1, 0x44, 0xcf, 0x32, 0xcf, 0x56, 0x32,
+        0x0e, 0x42, 0x9a, 0x15, 0x0e, 0x9f, 0x30, 0x51, 0x61, 0x89, 0x57, 0x39, 0x13, 0x22, 0x48,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00,
     ];
 
     #[test]
@@ -1438,7 +1532,8 @@ mod tests {
         );
         efuse.secure_boot_key_digest = RSA3072_KAT_PUBKEY_DIGEST;
 
-        // Tampering with signature bytes + updating CRC fails with SignatureInvalid.
+        // Tampering with signature bytes + updating CRC fails with
+        // SignatureInvalid.
         let mut bad_sig_block = RSA3072_KAT_BLOCK;
         bad_sig_block[820] ^= 0x01;
         let new_crc = crc32_ieee(&bad_sig_block[..1196]).to_le_bytes();

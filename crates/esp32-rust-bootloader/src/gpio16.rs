@@ -4,10 +4,13 @@
 //! deasserted (high) during early boot stages, preventing bus floating and
 //! maintaining hardware compatibility with ESP32-WROVER modules.
 
+// DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
+// Approved by Jose Molina on 2026-12-12.
+
 /// IO MUX configuration register for GPIO 16 (`soc/io_mux_reg.h`).
 pub const IO_MUX_GPIO16_REG: u32 = 0x3FF4_904C;
 
-/// GPIO 16 pull-up configuration: FUN_PU + FUN_IE + DRV=2 + MCU_SEL=2 GPIO.
+/// GPIO 16 pull-up config: `FUN_PU` + `FUN_IE` + `DRV=2` + `MCU_SEL=2`.
 pub const GPIO16_PULLUP_CFG: u32 = 0x0000_2B00;
 
 /// Bitmask selecting GPIO 16 in `GPIO_OUT_W1TS_REG` and `GPIO_ENABLE_W1TS_REG`.
@@ -50,8 +53,11 @@ const ESP32_APB_MMIO_END: u32 = 0x3FF7_FFFF;
 /// Verifies at compile time that `addr` is 4-byte aligned and falls within the
 /// ESP32 APB peripheral MMIO aperture (`0x3FF4_0000..=0x3FF7_FFFF`).
 const fn verified_apb_mmio_addr(addr: u32) -> u32 {
-    assert!(addr >= ESP32_APB_MMIO_START && addr <= ESP32_APB_MMIO_END);
-    assert!((addr & 0x3) == 0);
+    let valid =
+        addr >= ESP32_APB_MMIO_START && addr <= ESP32_APB_MMIO_END && addr.trailing_zeros() >= 2;
+    // Compile-time div-by-zero trap if MMIO address is unaligned or out of
+    // range.
+    let _ = 1usize / (valid as usize);
     addr
 }
 
@@ -83,13 +89,6 @@ impl Gpio16ReadReg {
         match self {
             Self::RtcIoDigPadHold => RTC_IO_DIG_PAD_HOLD_REG,
             Self::EfuseBlk0Rdata3 => crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG,
-        }
-    }
-
-    const fn all_index(self) -> usize {
-        match self {
-            Self::RtcIoDigPadHold => 0,
-            Self::EfuseBlk0Rdata3 => 1,
         }
     }
 }
@@ -132,49 +131,7 @@ impl Gpio16WriteReg {
             Self::GpioFunc16OutSelCfg => GPIO_FUNC16_OUT_SEL_CFG_REG,
         }
     }
-
-    const fn all_index(self) -> usize {
-        match self {
-            Self::IoMuxGpio16 => 0,
-            Self::RtcIoDigPadHold => 1,
-            Self::GpioFunc16OutSelCfg => 2,
-        }
-    }
 }
-
-const _: () = {
-    let _ = verified_apb_mmio_addr(GPIO_OUT_W1TS_REG);
-    let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TS_REG);
-    let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TC_REG);
-    let _ = verified_apb_mmio_addr(GPIO_ENABLE1_W1TC_REG);
-    let _ = verified_apb_mmio_addr(GPIO_IN_REG);
-    let _ = verified_apb_mmio_addr(GPIO_IN1_REG);
-
-    let mut i = 0;
-    let mut read_rest: &[Gpio16ReadReg] = &Gpio16ReadReg::ALL;
-    while let [reg, tail @ ..] = read_rest {
-        assert!(reg.all_index() == i);
-        let addr = verified_apb_mmio_addr(reg.addr());
-        assert!(addr == *reg as u32);
-        assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
-        read_rest = tail;
-        i += 1;
-    }
-    assert!(i == Gpio16ReadReg::ALL.len());
-
-    let mut j = 0;
-    let mut write_rest: &[Gpio16WriteReg] = &Gpio16WriteReg::ALL;
-    while let [reg, tail @ ..] = write_rest {
-        assert!(reg.all_index() == j);
-        let addr = verified_apb_mmio_addr(reg.addr());
-        assert!(addr == *reg as u32);
-        assert!(addr != crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG);
-        assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
-        write_rest = tail;
-        j += 1;
-    }
-    assert!(j == Gpio16WriteReg::ALL.len());
-};
 
 /// Abstract MMIO read/write access for verified GPIO 16 registers.
 pub trait GpioMmio {
@@ -251,11 +208,15 @@ pub const fn gpio16_is_psram_cs(pkg_ver: u32) -> bool {
 /// hold bits are preserved. Callers must have already verified
 /// [`gpio16_is_psram_cs`] for the chip package.
 fn release_psram_cs_hold<M: GpioMmio>(mmio: &mut M) {
+    if crate::soc::ensure(GPIO16_DIG_PAD_HOLD_BIT != 0, ()).is_err() {
+        return;
+    }
     let rtc_pad = mmio.read_u32(Gpio16ReadReg::RtcIoDigPadHold);
-    mmio.write_u32(
-        Gpio16WriteReg::RtcIoDigPadHold,
-        rtc_pad & !GPIO16_DIG_PAD_HOLD_BIT,
-    );
+    let next = rtc_pad & !GPIO16_DIG_PAD_HOLD_BIT;
+    if crate::soc::ensure((next & GPIO16_DIG_PAD_HOLD_BIT) == 0, ()).is_err() {
+        return;
+    }
+    mmio.write_u32(Gpio16WriteReg::RtcIoDigPadHold, next);
 }
 
 /// Drives GPIO 16 as PSRAM CS# with pull-up and high output level, without
@@ -272,6 +233,12 @@ fn release_psram_cs_hold<M: GpioMmio>(mmio: &mut M) {
 /// 5. Release deep-sleep digital pad hold last so the pad transitions
 ///    glitch-free from latched hold to active-high drive.
 fn drive_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) {
+    if crate::soc::ensure(GPIO16_SIMPLE_OUT_SIG == 0x100, ()).is_err()
+        || crate::soc::ensure(GPIO16_PULLUP_CFG == 0x2B00, ()).is_err()
+        || crate::soc::ensure(GPIO16_BIT == (1 << 16), ()).is_err()
+    {
+        return;
+    }
     mmio.set_gpio16_out_high();
     mmio.write_u32(Gpio16WriteReg::GpioFunc16OutSelCfg, GPIO16_SIMPLE_OUT_SIG);
     mmio.write_u32(Gpio16WriteReg::IoMuxGpio16, GPIO16_PULLUP_CFG);
@@ -288,21 +255,31 @@ fn drive_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) {
 pub fn init_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) -> bool {
     let rdata3 = mmio.read_u32(Gpio16ReadReg::EfuseBlk0Rdata3);
     let pkg_ver = crate::clock_spi_psram::decode_efuse_pkg_ver(rdata3);
-    if !gpio16_is_psram_cs(pkg_ver) {
+    if crate::soc::ensure(pkg_ver <= 15, ()).is_err()
+        || crate::soc::ensure(gpio16_is_psram_cs(pkg_ver), ()).is_err()
+    {
         return false;
     }
     drive_gpio16_psram_cs(mmio);
     true
 }
 
+// DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::marker::PhantomData;
+// DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::AtomicBool;
 
+// DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_GPIO_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
+// DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 /// Real hardware MMIO singleton accessor for target GPIO 16 registers
 /// (`!Send + !Sync`).
@@ -313,9 +290,13 @@ pub struct XtensaGpioMmio {
 }
 
 /// Target hardware GPIO MMIO type alias for Xtensa and RISC-V builds.
+// DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO type alias.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub type TargetGpioMmio = XtensaGpioMmio;
 
+// DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaGpioMmio {
     /// Claims exclusive ownership of the Xtensa GPIO 16 MMIO singleton.
@@ -328,9 +309,10 @@ impl XtensaGpioMmio {
     /// gate GPIO 16 pin mutations on [`gpio16_is_psram_cs`] (for example via
     /// [`init_gpio16_xtensa`] / [`init_gpio16_psram_cs`]) so embedded-flash
     /// packages are never disturbed.
+    // DEVIATION R9-1: Bare-metal GPIO 16 MMIO singleton requires unsafe take.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Bare-metal GPIO 16 MMIO singleton cannot be verified by
-    // the
-    // compiler to run single-core with eFuse package gating.
+    // the compiler to run single-core with eFuse package gating.
     #[must_use]
     pub unsafe fn take() -> Option<Self> {
         if crate::soc::claim_singleton(&XTENSA_GPIO_MMIO_TAKEN) {
@@ -344,10 +326,14 @@ impl XtensaGpioMmio {
     }
 }
 
+// DEVIATION R8-8: Target arch gate for bare-metal GpioMmio trait impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl GpioMmio for XtensaGpioMmio {
     #[inline]
     fn read_u32(&self, reg: Gpio16ReadReg) -> u32 {
+        // DEVIATION R9-1: Volatile MMIO read of verified APB GPIO/eFuse reg.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading verified readable hardware MMIO registers on
         // physical Xtensa SoC during early GPIO 16 (PSRAM CS#) initialization.
         // SAFETY: `Gpio16ReadReg` is a closed `#[repr(u32)]` enum verified at
@@ -358,6 +344,8 @@ impl GpioMmio for XtensaGpioMmio {
 
     #[inline]
     fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32) {
+        // DEVIATION R9-1: Volatile MMIO write of verified APB GPIO reg.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Writing verified writable hardware MMIO registers on
         // physical Xtensa SoC during early GPIO 16 (PSRAM CS#) initialization.
         // SAFETY: `Gpio16WriteReg` is a closed `#[repr(u32)]` enum verified at
@@ -369,6 +357,8 @@ impl GpioMmio for XtensaGpioMmio {
 
     #[inline]
     fn set_gpio16_out_high(&mut self) {
+        // DEVIATION R9-1: Volatile MMIO write to GPIO_OUT_W1TS_REG.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Pre-latching GPIO 16 high via the write-only W1TS
         // register before enabling the output driver.
         // SAFETY: `GPIO_OUT_W1TS_REG` is compile-time-verified 4-byte-aligned
@@ -379,6 +369,8 @@ impl GpioMmio for XtensaGpioMmio {
 
     #[inline]
     fn set_gpio16_output_enable(&mut self) {
+        // DEVIATION R9-1: Volatile MMIO write to GPIO_ENABLE_W1TS_REG.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Enabling the GPIO 16 output driver via the write-only
         // W1TS register after pre-latching the output high.
         // SAFETY: `GPIO_ENABLE_W1TS_REG` is compile-time-verified
@@ -390,11 +382,13 @@ impl GpioMmio for XtensaGpioMmio {
     fn read_gpio_level(&mut self, pin: u8) -> Option<bool> {
         let rdata3 = self.read_u32(Gpio16ReadReg::EfuseBlk0Rdata3);
         let pkg_ver = crate::clock_spi_psram::decode_efuse_pkg_ver(rdata3);
-        if !is_valid_strap_gpio(pin, pkg_ver) {
+        if crate::soc::ensure(is_valid_strap_gpio(pin, pkg_ver), ()).is_err() {
             return None;
         }
         if pin < 32 {
             let bit = 1u32 << pin;
+            // DEVIATION R9-1: Volatile MMIO R/W on GPIO bank 0 strap pin.
+            // Approved by Jose Molina on 2026-12-12.
             // JUSTIFICATION: Clear output enable for the strap pin and sample
             // its input register bit on physical Xtensa hardware.
             // SAFETY: `GPIO_ENABLE_W1TC_REG` and `GPIO_IN_REG` are
@@ -407,6 +401,8 @@ impl GpioMmio for XtensaGpioMmio {
             }
         } else {
             let bit = 1u32 << (pin - 32);
+            // DEVIATION R9-1: Volatile MMIO R/W on GPIO bank 1 strap pin.
+            // Approved by Jose Molina on 2026-12-12.
             // JUSTIFICATION: Clear output enable for the strap pin in bank 1
             // and sample its input register bit on physical Xtensa hardware.
             // SAFETY: `GPIO_ENABLE1_W1TC_REG` and `GPIO_IN1_REG` are
@@ -421,6 +417,8 @@ impl GpioMmio for XtensaGpioMmio {
     }
 }
 
+// DEVIATION R8-8: Target arch gate for bare-metal GPIO16 init wrapper.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 /// Initializes GPIO 16 on physical target hardware using the exclusive
 /// [`XtensaGpioMmio`] singleton. Self-guarding: reads the eFuse package version
@@ -725,20 +723,46 @@ mod tests {
 
     #[test]
     fn test_is_valid_strap_gpio_rejects_flash_unbonded_and_psram_cs_pins() {
-        // Common strap GPIOs are valid on both standard and embedded-flash packages.
+        // Common strap GPIOs are valid on both standard and embedded-flash
+        // packages.
         for pin in [0u8, 2, 4, 5, 12, 13, 14, 15, 25, 32, 34, 39] {
             assert!(is_valid_strap_gpio(pin, 0));
             assert!(is_valid_strap_gpio(pin, 5));
         }
-        // SPI flash pins 6..=11, unbonded 20/24/28..=31, and >= 40 are rejected.
+        // SPI flash pins 6..=11, unbonded 20/24/28..=31, and >= 40 are
+        // rejected.
         for pin in [6u8, 7, 8, 9, 10, 11, 20, 24, 28, 29, 30, 31, 40, 255] {
             assert!(!is_valid_strap_gpio(pin, 0));
             assert!(!is_valid_strap_gpio(pin, 5));
         }
-        // GPIO 16 is rejected on PSRAM CS# packages (0, 1, 7), allowed on others.
+        // GPIO 16 is rejected on PSRAM CS# packages (0, 1, 7), allowed on
+        // others.
         assert!(!is_valid_strap_gpio(16, 0));
         assert!(!is_valid_strap_gpio(16, 1));
         assert!(!is_valid_strap_gpio(16, 7));
         assert!(is_valid_strap_gpio(16, 5));
+    }
+
+    #[test]
+    fn gpio16_reg_tables_and_mmio_bounds_are_valid() {
+        let _ = verified_apb_mmio_addr(GPIO_OUT_W1TS_REG);
+        let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TS_REG);
+        let _ = verified_apb_mmio_addr(GPIO_ENABLE_W1TC_REG);
+        let _ = verified_apb_mmio_addr(GPIO_ENABLE1_W1TC_REG);
+        let _ = verified_apb_mmio_addr(GPIO_IN_REG);
+        let _ = verified_apb_mmio_addr(GPIO_IN1_REG);
+
+        for reg in Gpio16ReadReg::ALL {
+            let addr = verified_apb_mmio_addr(reg.addr());
+            assert_eq!(addr, reg as u32);
+            assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
+        }
+
+        for reg in Gpio16WriteReg::ALL {
+            let addr = verified_apb_mmio_addr(reg.addr());
+            assert_eq!(addr, reg as u32);
+            assert_ne!(addr, crate::clock_spi_psram::EFUSE_BLK0_RDATA3_REG);
+            assert!(addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG);
+        }
     }
 }

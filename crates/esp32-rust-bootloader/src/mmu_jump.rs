@@ -4,9 +4,14 @@
 //! configure DPORT flash cache MMU pages, unmask cache isolation, and jump
 //! to the verified application entry point.
 
+// DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
+// Approved by Jose Molina on 2026-12-12.
+
 // JUSTIFICATION: Hardware Mask ROM and DPORT MMIO registers on Xtensa target
 // require unsafe FFI and volatile pointer operations.
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal atomic singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::AtomicBool;
 
@@ -159,13 +164,20 @@ pub fn evaluate_wake_stub<S: WakeStubSource>(src: &S) -> WakeStubDecision {
 }
 
 /// Real ESP32 hardware wake-stub reader backed by RTC CNTL registers and ROM.
+// DEVIATION R8-8: Target architecture cfg gate for hardware wake-stub reader.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct XtensaWakeStubSource;
 
+// DEVIATION R8-8: Target architecture cfg gate for hardware WakeStubSource
+// impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl WakeStubSource for XtensaWakeStubSource {
     fn read_reset_state(&self) -> u32 {
+        // DEVIATION R9-1: Volatile MMIO read of RTC_CNTL_RESET_STATE_REG.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Read-only RTC CNTL reset state MMIO register.
         // SAFETY: `RTC_CNTL_RESET_STATE_REG` (`0x3FF4_8034`) is a valid,
         // 4-byte-aligned ESP32 MMIO register.
@@ -173,6 +185,8 @@ impl WakeStubSource for XtensaWakeStubSource {
     }
 
     fn read_entry_addr(&self) -> u32 {
+        // DEVIATION R9-1: Volatile MMIO read of RTC_ENTRY_ADDR_REG.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Read-only RTC retention register for wake stub entry.
         // SAFETY: `RTC_ENTRY_ADDR_REG` (`0x3FF4_80B8`) is a valid,
         // 4-byte-aligned ESP32 MMIO register.
@@ -180,6 +194,8 @@ impl WakeStubSource for XtensaWakeStubSource {
     }
 
     fn read_memory_crc(&self) -> u32 {
+        // DEVIATION R9-1: Volatile MMIO read of RTC_MEMORY_CRC_REG.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Read-only RTC retention register for fast memory CRC.
         // SAFETY: `RTC_MEMORY_CRC_REG` (`0x3FF4_80BC`) is a valid,
         // 4-byte-aligned ESP32 MMIO register.
@@ -191,6 +207,9 @@ impl WakeStubSource for XtensaWakeStubSource {
         extern "C" {
             fn calc_rtc_memory_crc(start_addr: u32, crc_len: u32) -> u32;
         }
+        // DEVIATION R9-1: Mask ROM FFI call calc_rtc_memory_crc requires
+        // unsafe.
+        // Approved by Jose Molina on 2026-12-12.
         // SAFETY: `calc_rtc_memory_crc` (ROM `0x40008170`, provided by
         // `build.rs`) hashes `0x2000` bytes of RTC fast memory with no writes.
         unsafe { calc_rtc_memory_crc(0, RTC_FAST_MEM_CRC_LEN) }
@@ -261,12 +280,19 @@ pub const fn spans_overlap(a_start: usize, a_len: usize, b_start: usize, b_len: 
 /// Validates a destination RAM write span against 4-byte alignment,
 /// non-null/non-wrap arithmetic, and the ESP32 application SRAM allowlist
 /// (application DRAM0/IRAM0, or one RTC fast/slow memory window).
+///
+/// # Errors
+///
+/// Returns [`BootJumpError::InvalidRamWrite`] if `addr` or `len` is unaligned,
+/// `addr` is zero, `len` exceeds `u32::MAX`, or the span falls outside
+/// allowlisted application RAM or RTC memory.
 #[inline]
 pub const fn validate_ram_write_span(addr: u32, len: usize) -> Result<(), BootJumpError> {
     if addr == 0 || (addr & 3) != 0 || (len & 3) != 0 || len > u32::MAX as usize {
         return Err(BootJumpError::InvalidRamWrite);
     }
-    let len_u32 = len as u32;
+    let [b0, b1, b2, b3, ..] = len.to_le_bytes();
+    let len_u32 = u32::from_le_bytes([b0, b1, b2, b3]);
     if !is_valid_app_ram_span(addr, len_u32) && !is_valid_rtc_span(addr, len_u32) {
         return Err(BootJumpError::InvalidRamWrite);
     }
@@ -278,6 +304,11 @@ pub const fn validate_ram_write_span(addr: u32, len: usize) -> Result<(), BootJu
 /// Enforces `u64` overflow-free arithmetic, 64 KiB intra-page offset parity
 /// between `flash_offset` and `vaddr`, DROM/IROM virtual bounds, and the 4 MiB
 /// physical flash ceiling.
+///
+/// # Errors
+///
+/// Returns [`BootJumpError::MmuMappingInvalid`] if intra-page offsets differ,
+/// virtual bounds fall outside DROM/IROM, or flash bounds exceed 4 MiB.
 pub const fn compute_mmu_mapping(
     flash_offset: u32,
     vaddr: u32,
@@ -325,20 +356,27 @@ pub const fn compute_mmu_mapping(
     let mapped_bytes = page_count_u64 * (MMU_PAGE_SIZE as u64);
     if (vaddr_aligned as u64) + mapped_bytes > region_hi
         || (paddr_aligned as u64) + mapped_bytes > MAX_MMU_FLASH_BYTES
+        || page_count_u64 > u32::MAX as u64
     {
         return Err(BootJumpError::MmuMappingInvalid);
     }
 
+    let [b0, b1, b2, b3, ..] = page_count_u64.to_le_bytes();
     Ok(MmuMappingPlan {
         vaddr_aligned,
         paddr_aligned,
-        page_count: page_count_u64 as u32,
+        page_count: u32::from_le_bytes([b0, b1, b2, b3]),
     })
 }
 
 /// Abstraction for writing loaded segment bytes to destination RAM.
 pub trait RamSink {
     /// Writes `bytes` to RAM destination address `addr`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`BootJumpError::InvalidRamWrite`] if `addr` or `bytes.len()`
+    /// fails validation or overlaps the source slice.
     fn write_ram(&mut self, addr: u32, bytes: &[u8]) -> Result<(), BootJumpError>;
 
     /// Returns `true` if RTC memory must be preserved because this boot is a
@@ -468,18 +506,77 @@ fn scrub_written_spans<R: RamSink>(ram: &mut R, spans: &[(u32, u32)], count: usi
                 break;
             }
             let chunk_len = core::cmp::min(remaining as usize, zeros.bytes.len());
+            let Ok(chunk_u32) = u32::try_from(chunk_len) else {
+                break;
+            };
             if let Some(slice) = zeros.bytes.get(..chunk_len) {
                 let _ = ram.write_ram(curr, slice);
             }
-            remaining -= chunk_len as u32;
+            remaining -= chunk_u32;
             if remaining > 0 {
-                let Some(next) = curr.checked_add(chunk_len as u32) else {
+                let Some(next) = curr.checked_add(chunk_u32) else {
                     break;
                 };
                 curr = next;
             }
         }
     }
+}
+
+struct SegmentWriteTracker<'a> {
+    written_spans: &'a mut [(u32, u32); MAX_SEGMENTS],
+    span_slot: Option<usize>,
+}
+
+/// Streams a single RAM or RTC segment from flash, updates `loaded_digest`,
+/// and optionally writes chunks into `ram` while tracking `tracker.span_slot`.
+fn load_segment_chunks<F: FlashIo, R: RamSink>(
+    flash: &mut F,
+    ram: &mut R,
+    bounce: &mut AlignedBounce64,
+    loaded_digest: &mut LoadableDigest,
+    seg: &crate::image_verify::VerifiedSegment,
+    write: bool,
+    tracker: &mut SegmentWriteTracker<'_>,
+) -> Result<(), BootJumpError> {
+    let mut remaining = seg.data_len();
+    let mut curr_flash = seg.flash_offset();
+    let mut curr_dst = seg.load_addr();
+    for _ in 0..MAX_RAM_LOAD_CHUNKS {
+        if remaining == 0 {
+            break;
+        }
+        let chunk_len = core::cmp::min(remaining as usize, bounce.bytes.len());
+        let chunk_u32 = u32::try_from(chunk_len).map_err(|_| BootJumpError::InvalidRamWrite)?;
+        let Some(buf) = bounce.bytes.get_mut(..chunk_len) else {
+            return Err(BootJumpError::InvalidRamWrite);
+        };
+        flash.read(curr_flash, buf)?;
+        loaded_digest.update(buf);
+        if write {
+            ram.write_ram(curr_dst, buf)?;
+            if let Some(slot) = tracker.span_slot {
+                let Some(entry) = tracker.written_spans.get_mut(slot) else {
+                    return Err(BootJumpError::InvalidRamWrite);
+                };
+                entry.1 = entry
+                    .1
+                    .checked_add(chunk_u32)
+                    .ok_or(BootJumpError::InvalidRamWrite)?;
+            }
+        }
+        remaining -= chunk_u32;
+        if remaining > 0 {
+            curr_flash = curr_flash
+                .checked_add(chunk_u32)
+                .ok_or(BootJumpError::InvalidRamWrite)?;
+            curr_dst = curr_dst
+                .checked_add(chunk_u32)
+                .ok_or(BootJumpError::InvalidRamWrite)?;
+        }
+    }
+    crate::soc::ensure(remaining == 0, BootJumpError::InvalidRamWrite)?;
+    Ok(())
 }
 
 /// Copies RAM and (on non-deep-sleep boots) RTC segments from flash into RAM,
@@ -497,7 +594,10 @@ fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
     written_count: &mut usize,
 ) -> Result<(), BootJumpError> {
     *written_count = 0;
-
+    crate::soc::ensure(
+        written_spans.len() == MAX_SEGMENTS,
+        BootJumpError::InvalidRamWrite,
+    )?;
     let mut bounce = AlignedBounce64::new();
     let mut loaded_digest = LoadableDigest::new();
     let res: Result<(), BootJumpError> = (|| {
@@ -508,10 +608,7 @@ fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
                 SegmentKind::DromMap | SegmentKind::IromMap | SegmentKind::RtcSkip => continue,
             };
             loaded_digest.begin_segment(seg.load_addr(), seg.data_len());
-            let mut remaining = seg.data_len();
-            let mut curr_flash = seg.flash_offset();
-            let mut curr_dst = seg.load_addr();
-            let span_slot = if write && remaining > 0 {
+            let span_slot = if write && seg.data_len() > 0 {
                 let slot = *written_count;
                 let Some(entry) = written_spans.get_mut(slot) else {
                     return Err(BootJumpError::InvalidRamWrite);
@@ -522,47 +619,24 @@ fn load_ram_segments_and_verify<F: FlashIo, R: RamSink>(
             } else {
                 None
             };
-            for _ in 0..MAX_RAM_LOAD_CHUNKS {
-                if remaining == 0 {
-                    break;
-                }
-                let chunk_len = core::cmp::min(remaining as usize, bounce.bytes.len());
-                let Some(buf) = bounce.bytes.get_mut(..chunk_len) else {
-                    return Err(BootJumpError::InvalidRamWrite);
-                };
-                flash.read(curr_flash, buf)?;
-                // Hash exactly the buffer that is (or would be) written.
-                loaded_digest.update(buf);
-                if write {
-                    ram.write_ram(curr_dst, buf)?;
-                    if let Some(slot) = span_slot {
-                        let Some(entry) = written_spans.get_mut(slot) else {
-                            return Err(BootJumpError::InvalidRamWrite);
-                        };
-                        entry.1 = entry
-                            .1
-                            .checked_add(chunk_len as u32)
-                            .ok_or(BootJumpError::InvalidRamWrite)?;
-                    }
-                }
-                remaining -= chunk_len as u32;
-                if remaining > 0 {
-                    curr_flash = curr_flash
-                        .checked_add(chunk_len as u32)
-                        .ok_or(BootJumpError::InvalidRamWrite)?;
-                    curr_dst = curr_dst
-                        .checked_add(chunk_len as u32)
-                        .ok_or(BootJumpError::InvalidRamWrite)?;
-                }
-            }
-            if remaining != 0 {
-                return Err(BootJumpError::InvalidRamWrite);
-            }
+            let mut tracker = SegmentWriteTracker {
+                written_spans,
+                span_slot,
+            };
+            load_segment_chunks(
+                flash,
+                ram,
+                &mut bounce,
+                &mut loaded_digest,
+                seg,
+                write,
+                &mut tracker,
+            )?;
         }
-
-        if loaded_digest.finalize() != *image.loadable_digest() {
-            return Err(BootJumpError::IntegrityMismatch);
-        }
+        crate::soc::ensure(
+            loaded_digest.finalize() == *image.loadable_digest(),
+            BootJumpError::IntegrityMismatch,
+        )?;
         Ok(())
     })();
 
@@ -585,9 +659,7 @@ fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
     mmu_plans: &[Option<MmuMappingPlan>; MAX_SEGMENTS],
     plan_count: usize,
 ) -> Result<(), BootJumpError> {
-    if plan_count > MAX_SEGMENTS {
-        return Err(BootJumpError::MmuMappingInvalid);
-    }
+    crate::soc::ensure(plan_count <= MAX_SEGMENTS, BootJumpError::MmuMappingInvalid)?;
 
     reset_mmu_tables(cache, dport);
 
@@ -639,6 +711,11 @@ fn program_mmu_plans<C: CacheControl, D: CacheMaskControl>(
 /// verified hash. Flash-mapped IROM/DROM pages are read live through the cache
 /// and remain inherently unprotected against later flash changes without flash
 /// encryption.
+///
+/// # Errors
+///
+/// Returns [`BootJumpError`] if pre-validation, flash reads, RAM writes,
+/// loadable digest verification, or MMU mapping fails.
 pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMaskControl>(
     flash: &mut F,
     cache: &mut C,
@@ -670,8 +747,14 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
     cache.enable_cache(CpuId::Pro);
     cache.flush_uart0();
 
+    // DEVIATION R8-8: Target architecture cfg gate for Xtensa instruction sync
+    // barrier.
+    // Approved by Jose Molina on 2026-12-12.
     #[cfg(target_arch = "xtensa")]
     xtensa_instruction_sync_barrier();
+    // DEVIATION R8-8: Target architecture cfg gate for RISC-V instruction sync
+    // barrier.
+    // Approved by Jose Molina on 2026-12-12.
     #[cfg(target_arch = "riscv32")]
     riscv32_instruction_sync_barrier();
 
@@ -680,9 +763,15 @@ pub fn load_ram_and_map_mmu<F: FlashIo, C: CacheControl, R: RamSink, D: CacheMas
 
 /// Orders prior IRAM/MMU data stores ahead of subsequent instruction fetches
 /// on Xtensa LX6/LX7 (`memw` + `isync`).
+// DEVIATION R8-8: Target architecture cfg gate for Xtensa instruction sync
+// barrier.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(target_arch = "xtensa")]
 #[inline(always)]
 fn xtensa_instruction_sync_barrier() {
+    // DEVIATION R9-1: Inline assembly barrier required for Xtensa
+    // instruction/data sync.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Xtensa requires explicit `memw` + `isync` barriers so
     // 32-bit data-bus stores into IRAM0 and MMU/cache updates become visible
     // to subsequent instruction fetches.
@@ -695,9 +784,15 @@ fn xtensa_instruction_sync_barrier() {
 
 /// Orders prior IRAM/MMU data stores ahead of subsequent instruction fetches
 /// on RISC-V (`fence rw, rw` + `fence.i`).
+// DEVIATION R8-8: Target architecture cfg gate for RISC-V instruction sync
+// barrier.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(target_arch = "riscv32")]
 #[inline(always)]
 fn riscv32_instruction_sync_barrier() {
+    // DEVIATION R9-1: Inline assembly barrier required for RISC-V
+    // instruction/data sync.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: RISC-V requires `fence rw, rw` and `fence.i` so data
     // stores to IRAM and MMU/cache registers are visible to instruction fetch.
     // SAFETY: Architectural fence instructions touch no GPRs, flags, or stack.
@@ -713,6 +808,10 @@ fn riscv32_instruction_sync_barrier() {
 /// Preserves unpatched byte lanes via a bitwise mask, returning the number
 /// of bytes actually written.
 ///
+/// # Errors
+///
+/// Returns [`BootJumpError::InvalidRamWrite`] if `word_ptr` overlaps `bytes`.
+///
 /// # Safety
 ///
 /// - `word_ptr` must be 4-byte aligned and point to valid, writable 32-bit
@@ -723,6 +822,8 @@ fn riscv32_instruction_sync_barrier() {
 /// - The 4-byte word at `word_ptr` must not overlap `bytes`.
 /// - `lane_offset` should be strictly less than 4 (values `>= 4` return `0`
 ///   without accessing memory).
+// DEVIATION R9-1: Volatile subword RAM write requires unsafe pointer access.
+// Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Subword write requires a single 32-bit volatile read and
 // write (l32i + s32i) to prevent unaligned bus faults on Xtensa hardware.
 // SAFETY: Caller guarantees `word_ptr` is 4-byte aligned, writable,
@@ -732,27 +833,30 @@ pub(crate) unsafe fn write_partial_word_le(
     word_ptr: *mut u32,
     lane_offset: usize,
     bytes: &[u8],
-) -> usize {
+) -> Result<usize, BootJumpError> {
     if lane_offset >= 4 || bytes.is_empty() {
-        return 0;
+        return Ok(0);
     }
     let dst_start = word_ptr as usize;
     let dst_end = dst_start.saturating_add(4);
     let src_start = bytes.as_ptr() as usize;
     let src_end = src_start.saturating_add(bytes.len());
-    debug_assert!(
+    crate::soc::ensure(
         dst_end <= src_start || src_end <= dst_start,
-        "destination word must not overlap source bytes"
-    );
+        BootJumpError::InvalidRamWrite,
+    )?;
     let count = core::cmp::min(4 - lane_offset, bytes.len());
+    crate::soc::ensure(count <= 4, BootJumpError::InvalidRamWrite)?;
     let mut mask = 0_u32;
     let mut patch = 0_u32;
     for (i, &b) in bytes.iter().take(count).enumerate() {
         let shift = (lane_offset + i) * 8;
         mask |= 0xFF_u32 << shift;
-        patch |= (b as u32) << shift;
+        patch |= u32::from(b) << shift;
     }
     if count == 4 {
+        // DEVIATION R9-1: Volatile 32-bit store to aligned RAM word.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: All four byte lanes are overwritten, so a single
         // 32-bit volatile store (s32i) avoids an unnecessary read while
         // preventing unaligned bus faults on Xtensa hardware.
@@ -762,6 +866,8 @@ pub(crate) unsafe fn write_partial_word_le(
             word_ptr.write_volatile(patch);
         }
     } else {
+        // DEVIATION R9-1: Volatile 32-bit RMW on aligned RAM word.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Subword RMW requires 32-bit volatile read and write.
         // SAFETY: Caller guarantees `word_ptr` is 4-byte aligned, readable,
         // initialized, writable, and non-overlapping with `bytes`.
@@ -770,11 +876,16 @@ pub(crate) unsafe fn write_partial_word_le(
             word_ptr.write_volatile((prev & !mask) | patch);
         }
     }
-    count
+    Ok(count)
 }
 
 /// Writes arbitrary byte slices to 32-bit word-aligned memory using 32-bit
 /// volatile stores and subword read-modify-write for trailing bytes.
+///
+/// # Errors
+///
+/// Returns [`BootJumpError::InvalidRamWrite`] if `dst_words` is unaligned or
+/// overlaps `bytes`.
 ///
 /// # Safety
 ///
@@ -787,28 +898,37 @@ pub(crate) unsafe fn write_partial_word_le(
 /// - When `bytes.len() % 4 != 0`, the partial trailing 32-bit destination
 ///   word must also be readable and initialized, because updating its written
 ///   byte lanes performs a 32-bit volatile read-modify-write.
+// DEVIATION R9-1: Volatile word-aligned RAM write requires unsafe pointer
+// access.
+// Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Hardware RAM writes require 32-bit aligned volatile store
 // sequences to avoid unaligned bus faults on Xtensa architecture.
 // SAFETY: Caller guarantees `dst_words` is 4-byte aligned, writable for the
 // rounded-up 32-bit word span, non-overlapping with `bytes`, and that any
 // trailing partial word is readable and initialized.
-pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) {
+pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) -> Result<(), BootJumpError> {
     if bytes.is_empty() {
-        return;
+        return Ok(());
     }
     let dst_start = dst_words as usize;
     let dst_bytes = bytes.len().div_ceil(4).saturating_mul(4);
     let dst_end = dst_start.saturating_add(dst_bytes);
     let src_start = bytes.as_ptr() as usize;
     let src_end = src_start.saturating_add(bytes.len());
-    debug_assert!(
+    crate::soc::ensure(
+        dst_start.trailing_zeros() >= 2,
+        BootJumpError::InvalidRamWrite,
+    )?;
+    crate::soc::ensure(
         dst_end <= src_start || src_end <= dst_start,
-        "destination RAM range must not overlap source bytes"
-    );
+        BootJumpError::InvalidRamWrite,
+    )?;
     let full_words = bytes.len() / 4;
     let (chunks, remainder) = bytes.as_chunks::<4>();
     for (i, &word_bytes) in chunks.iter().enumerate() {
         let val = u32::from_le_bytes(word_bytes);
+        // DEVIATION R9-1: Volatile 32-bit store to destination RAM word.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Volatile 32-bit store (s32i) avoids bus fault.
         // SAFETY: Caller guarantees dst_words.add(i) is in-bounds and writable.
         unsafe {
@@ -816,28 +936,42 @@ pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) {
         }
     }
     if !remainder.is_empty() {
+        // DEVIATION R9-1: Volatile subword tail RMW via write_partial_word_le.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Subword tail requires 32-bit volatile RMW.
         // SAFETY: Caller guarantees dst_words.add(full_words) is readable,
         // initialized, writable, and non-overlapping with `bytes`.
-        unsafe {
-            write_partial_word_le(dst_words.add(full_words), 0, remainder);
-        }
+        let _ = unsafe { write_partial_word_le(dst_words.add(full_words), 0, remainder)? };
+        // Tail byte count (< 4) is bounded by as_chunks::<4>().
     }
+    Ok(())
 }
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal RAM sink
+// singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_RAM_SINK_TAKEN: AtomicBool = AtomicBool::new(false);
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal DPORT mask
+// singleton.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static XTENSA_DPORT_MASK_TAKEN: AtomicBool = AtomicBool::new(false);
 
 /// RAM sink singleton for Xtensa target that writes verified bytes to SRAM.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaRamSink
+// struct.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug)]
 pub struct XtensaRamSink {
     _private: (),
 }
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaRamSink
+// impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaRamSink {
     /// Claims exclusive ownership of the Xtensa RAM sink singleton.
@@ -855,6 +989,9 @@ impl XtensaRamSink {
     /// and that APP CPU (Core 1) is held in reset so no concurrent core
     /// accesses those spans.
     #[must_use]
+    // DEVIATION R9-1: Bare-metal RAM sink singleton acquisition requires unsafe
+    // contract.
+    // Approved by Jose Molina on 2026-12-12.
     pub unsafe fn take() -> Option<Self> {
         if crate::soc::claim_singleton(&XTENSA_RAM_SINK_TAKEN) {
             Some(Self { _private: () })
@@ -864,6 +1001,9 @@ impl XtensaRamSink {
     }
 }
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal RamSink trait
+// impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RamSink for XtensaRamSink {
     fn write_ram(&mut self, addr: u32, bytes: &[u8]) -> Result<(), BootJumpError> {
@@ -871,15 +1011,18 @@ impl RamSink for XtensaRamSink {
         if bytes.is_empty() {
             return Ok(());
         }
-        if spans_overlap(
-            addr as usize,
-            bytes.len(),
-            bytes.as_ptr() as usize,
-            bytes.len(),
-        ) {
-            return Err(BootJumpError::InvalidRamWrite);
-        }
+        crate::soc::ensure(
+            !spans_overlap(
+                addr as usize,
+                bytes.len(),
+                bytes.as_ptr() as usize,
+                bytes.len(),
+            ),
+            BootJumpError::InvalidRamWrite,
+        )?;
         let aligned_word = (addr as usize) as *mut u32;
+        // DEVIATION R9-1: Volatile RAM segment write via write_ram_words_32.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Aligned segment payload writes require 32-bit
         // volatile store sequences on Xtensa SRAM and RTC memory.
         // SAFETY: `validate_ram_write_span` verified `addr != 0`, 4-byte
@@ -890,7 +1033,7 @@ impl RamSink for XtensaRamSink {
         // established that bootloader code, stack, and live Rust references
         // lie strictly outside those spans with APP CPU held in reset.
         unsafe {
-            write_ram_words_32(aligned_word, bytes);
+            write_ram_words_32(aligned_word, bytes)?;
         }
         Ok(())
     }
@@ -929,12 +1072,18 @@ impl RamSink for XtensaRamSink {
 }
 
 /// DPORT cache mask controller singleton for Xtensa hardware.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaDportMask
+// struct.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug)]
 pub struct XtensaDportMask {
     _private: (),
 }
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaDportMask
+// impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaDportMask {
     /// Claims exclusive ownership of the Xtensa DPORT mask singleton.
@@ -950,9 +1099,14 @@ impl XtensaDportMask {
     }
 }
 
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal CacheMaskControl
+// impl.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl CacheMaskControl for XtensaDportMask {
     fn set_app_mmu_ia_clr(&mut self, enabled: bool) {
+        // DEVIATION R9-1: Volatile MMIO RMW on DPORT_APP_CACHE_CTRL1_REG.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Toggling APP MMU invalid-access clear bit in DPORT
         // hardware MMIO register around `mmu_init(1)`.
         // SAFETY: `DPORT_APP_CACHE_CTRL1_REG` is a valid 4-byte-aligned
@@ -970,6 +1124,8 @@ impl CacheMaskControl for XtensaDportMask {
     }
 
     fn unmask_flash_cache(&mut self) {
+        // DEVIATION R9-1: Volatile MMIO RMW on DPORT cache control registers.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Modifying hardware DPORT MMIO to unmask flash cache.
         // SAFETY: DPORT cache control register addresses are valid ESP32 MMIO
         // owned exclusively by this singleton.
@@ -985,6 +1141,8 @@ impl CacheMaskControl for XtensaDportMask {
 /// Xtensa `PS` handoff value: `PS.WOE = 1` (bit 18), `PS.UM = 1` (bit 5),
 /// `PS.INTLEVEL = 15` (bits `3:0`), with `PS.EXCM = 0`, `PS.CALLINC = 0`, and
 /// `PS.OWB = 0`.
+// DEVIATION R8-8: Target architecture cfg gate for Xtensa PS handoff constant.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(target_arch = "xtensa")]
 const XTENSA_HANDOFF_PS: u32 = (1 << 18) | (1 << 5) | 0x0F;
 
@@ -996,19 +1154,29 @@ const XTENSA_HANDOFF_PS: u32 = (1 << 18) | (1 << 5) | 0x0F;
 ///
 /// The entry address must point to a valid Xtensa Windowed ABI entry point
 /// inside a verified executable segment whose RAM/MMU state has been prepared.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal entry handoff.
+// Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Target handoff requires direct machine jump to entry point
 // with architectural interrupt masking and register-window cleanup.
 // SAFETY: Entry address is validated both during image verification and
 // against `is_valid_executable_addr` immediately before branching.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+// DEVIATION R9-1: Bare-metal entry handoff requires unsafe diverging jump.
+// Approved by Jose Molina on 2026-12-12.
 pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
     if !is_valid_executable_addr(entry_addr) {
+        // DEVIATION R9-1: Fault reset steals XtensaWdtMmio to halt on invalid
+        // entry.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Diverging fault reset on invalid entry address.
         // SAFETY: Single-core boot CPU with interrupts masked; execution
         // diverges immediately inside `sw_reset_and_halt`.
         let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
     }
+    // DEVIATION R9-1: Bare-metal inline assembly jump to verified entry
+    // address.
+    // Approved by Jose Molina on 2026-12-12.
     // SAFETY: Caller and `is_valid_executable_addr` validated `entry_addr`.
     unsafe { jump_to_verified_addr_asm(entry_addr) }
 }
@@ -1019,29 +1187,46 @@ pub unsafe fn jump_to_entry(entry_addr: u32) -> ! {
 ///
 /// The entry address must point to a valid target-ABI wake stub inside RTC
 /// FAST IRAM or RTC SLOW memory with a matching RTC memory CRC.
+// DEVIATION R8-8: Target architecture cfg gate for bare-metal wake-stub
+// handoff.
+// Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Target handoff requires direct machine jump to wake stub
 // with architectural interrupt masking and pipeline synchronization.
 // SAFETY: Entry address is validated against `is_valid_rtc_wake_stub_addr`
 // immediately before branching.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+// DEVIATION R9-1: Bare-metal wake-stub handoff requires unsafe diverging jump.
+// Approved by Jose Molina on 2026-12-12.
 pub unsafe fn jump_to_wake_stub(entry_addr: u32) -> ! {
     if !is_valid_rtc_wake_stub_addr(entry_addr) {
+        // DEVIATION R9-1: Fault reset steals XtensaWdtMmio to halt on invalid
+        // wake stub.
+        // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Diverging fault reset on invalid wake stub address.
         // SAFETY: Single-core boot CPU with interrupts masked; execution
         // diverges immediately inside `sw_reset_and_halt`.
         let mut wdt = unsafe { crate::wdt::XtensaWdtMmio::steal() };
         crate::wdt::sw_reset_and_halt(&mut wdt);
     }
+    // DEVIATION R9-1: Bare-metal inline assembly jump to verified wake stub.
+    // Approved by Jose Molina on 2026-12-12.
     // SAFETY: Caller and `is_valid_rtc_wake_stub_addr` validated `entry_addr`.
     unsafe { jump_to_verified_addr_asm(entry_addr) }
 }
 
+// DEVIATION R8-8: Target architecture cfg gate for Xtensa assembly handoff.
+// Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Direct Xtensa assembly handoff shared by `jump_to_entry` and
 // `jump_to_wake_stub`.
 // SAFETY: Callers validate `entry_addr` against the appropriate executable
 // region before calling this function.
 #[cfg(target_arch = "xtensa")]
+// DEVIATION R9-1: Bare-metal Xtensa inline assembly jump helper.
+// Approved by Jose Molina on 2026-12-12.
 unsafe fn jump_to_verified_addr_asm(entry_addr: u32) -> ! {
+    // DEVIATION R9-1: Inline assembly required for Xtensa window cleanup and jx
+    // handoff.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Replacing a windowed `callx4` with a diverging inline
     // assembly handoff masks interrupts, clears `WINDOWSTART` to
     // `1 << WINDOWBASE` so no bootloader caller frame can ever spill into
@@ -1077,12 +1262,19 @@ unsafe fn jump_to_verified_addr_asm(entry_addr: u32) -> ! {
     }
 }
 
+// DEVIATION R8-8: Target architecture cfg gate for RISC-V assembly handoff.
+// Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Direct RISC-V assembly handoff shared by `jump_to_entry` and
 // `jump_to_wake_stub`.
 // SAFETY: Callers validate `entry_addr` against the appropriate executable
 // region before calling this function.
 #[cfg(target_arch = "riscv32")]
+// DEVIATION R9-1: Bare-metal RISC-V inline assembly jump helper.
+// Approved by Jose Molina on 2026-12-12.
 unsafe fn jump_to_verified_addr_asm(entry_addr: u32) -> ! {
+    // DEVIATION R9-1: Inline assembly required for RISC-V interrupt disable and
+    // jr handoff.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Diverging inline assembly handoff disables machine
     // interrupts (`mie` and `mstatus.MIE`), flushes data/instruction pipelines,
     // and branches to the verified entry address in `a0`.
@@ -1499,7 +1691,7 @@ mod tests {
         // JUSTIFICATION: Test verifies 32-bit word-aligned RAM writing.
         // SAFETY: `mem` contains 8 u32 words (32 bytes), payload is 8 bytes.
         unsafe {
-            write_ram_words_32(mem.as_mut_ptr(), &payload);
+            write_ram_words_32(mem.as_mut_ptr(), &payload).expect("write_ram_words_32");
         }
         assert_eq!(mem[0], u32::from_le_bytes([1, 2, 3, 4]));
         assert_eq!(mem[1], u32::from_le_bytes([5, 6, 7, 8]));
@@ -1516,7 +1708,7 @@ mod tests {
         // JUSTIFICATION: Test verifies 64-byte aligned volatile word writes.
         // SAFETY: `mem_64` has 20 words (80 bytes); payload is 64 bytes.
         unsafe {
-            write_ram_words_32(mem_64.as_mut_ptr(), &payload_64);
+            write_ram_words_32(mem_64.as_mut_ptr(), &payload_64).expect("write_ram_words_32");
         }
         for &word in &mem_64[..16] {
             assert_eq!(word, 0xA5A5_A5A5);
@@ -1531,7 +1723,7 @@ mod tests {
         // JUSTIFICATION: Test verifies 12-byte aligned volatile word writes.
         // SAFETY: `mem_12` has 4 words (16 bytes); payload is 12 bytes.
         unsafe {
-            write_ram_words_32(mem_12.as_mut_ptr(), &payload_12);
+            write_ram_words_32(mem_12.as_mut_ptr(), &payload_12).expect("write_ram_words_32");
         }
         assert_eq!(mem_12[0], u32::from_le_bytes([1, 2, 3, 4]));
         assert_eq!(mem_12[1], u32::from_le_bytes([5, 6, 7, 8]));
@@ -1545,7 +1737,7 @@ mod tests {
         // JUSTIFICATION: Test verifies subword RMW preserving untouched lanes.
         // SAFETY: `mem_10` has 4 words (16 bytes); payload is 10 bytes.
         unsafe {
-            write_ram_words_32(mem_10.as_mut_ptr(), &payload_10);
+            write_ram_words_32(mem_10.as_mut_ptr(), &payload_10).expect("write_ram_words_32");
         }
         assert_eq!(mem_10[0], u32::from_le_bytes([1, 2, 3, 4]));
         assert_eq!(mem_10[1], u32::from_le_bytes([5, 6, 7, 8]));
@@ -1597,7 +1789,7 @@ mod tests {
         let ptr1 = &mut word as *mut u32;
         // JUSTIFICATION: Test verifies subword RMW at lane offset 1.
         // SAFETY: Pointer is valid aligned stack allocation.
-        let written = unsafe { write_partial_word_le(ptr1, 1, slice1) };
+        let written = unsafe { write_partial_word_le(ptr1, 1, slice1) }.expect("partial word");
         assert_eq!(written, 2);
         // byte 0: 0xEF, byte 1: 0x11, byte 2: 0x22, byte 3: 0xDE -> 0xDE22_11EF
         assert_eq!(word, 0xDE22_11EF);
@@ -1608,7 +1800,7 @@ mod tests {
         let ptr2 = &mut word2 as *mut u32;
         // JUSTIFICATION: Test verifies subword RMW with count truncation.
         // SAFETY: Pointer is valid aligned stack allocation.
-        let written2 = unsafe { write_partial_word_le(ptr2, 2, slice2) };
+        let written2 = unsafe { write_partial_word_le(ptr2, 2, slice2) }.expect("partial word");
         assert_eq!(written2, 2);
         // byte 0: 0xEF, byte 1: 0xBE, byte 2: 0x33, byte 3: 0x44 -> 0x4433_BEEF
         assert_eq!(word2, 0x4433_BEEF);
@@ -1619,7 +1811,7 @@ mod tests {
         let ptr3 = &mut word3 as *mut u32;
         // JUSTIFICATION: Test verifies subword RMW at final byte lane.
         // SAFETY: Pointer is valid aligned stack allocation.
-        let written3 = unsafe { write_partial_word_le(ptr3, 3, slice3) };
+        let written3 = unsafe { write_partial_word_le(ptr3, 3, slice3) }.expect("partial word");
         assert_eq!(written3, 1);
         // byte 0: 0xEF, byte 1: 0xBE, byte 2: 0xAD, byte 3: 0x77 -> 0x77AD_BEEF
         assert_eq!(word3, 0x77AD_BEEF);
@@ -1630,7 +1822,7 @@ mod tests {
         let ptr4 = &mut word4 as *mut u32;
         // JUSTIFICATION: Test verifies out-of-range lane offset safety.
         // SAFETY: Pointer is valid aligned stack allocation.
-        let written4 = unsafe { write_partial_word_le(ptr4, 4, slice4) };
+        let written4 = unsafe { write_partial_word_le(ptr4, 4, slice4) }.expect("partial word");
         assert_eq!(written4, 0);
         assert_eq!(word4, 0xDEAD_BEEF);
     }
@@ -1994,40 +2186,39 @@ mod tests {
         // SAFETY: `uninit_word` is 4-byte aligned, writable, non-overlapping
         // with `bytes`, and all 4 byte lanes are written.
         let written = unsafe { write_partial_word_le(uninit_word.as_mut_ptr(), 0, &bytes) };
+        let written = written.expect("ok");
         assert_eq!(written, 4);
         // SAFETY: All 4 bytes of `uninit_word` were initialized by the store.
         let val = unsafe { uninit_word.assume_init() };
         assert_eq!(val, 0x4433_2211);
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "overlap")]
     fn test_write_ram_words_32_rejects_overlap_in_debug() {
         let buf = [0xDEAD_BEEFu32; 2];
-        // JUSTIFICATION: Test verifies debug non-overlap guard triggers before
+        // JUSTIFICATION: Test verifies non-overlap guard returns Err before
         // any write occurs.
-        // SAFETY: `buf` is valid for 8 readable bytes; debug_assert panics
+        // SAFETY: `buf` is valid for 8 readable bytes; ensure returns Err
         // before any volatile write through `dst_ptr`.
-        unsafe {
+        let res = unsafe {
             let bytes = core::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), 4);
-            write_ram_words_32(buf.as_ptr().cast_mut(), bytes);
-        }
+            write_ram_words_32(buf.as_ptr().cast_mut(), bytes)
+        };
+        assert_eq!(res, Err(BootJumpError::InvalidRamWrite));
     }
 
-    #[cfg(debug_assertions)]
     #[test]
-    #[should_panic(expected = "overlap")]
     fn test_write_partial_word_le_rejects_overlap_in_debug() {
         let word = 0xDEAD_BEEFu32;
-        // JUSTIFICATION: Test verifies debug non-overlap guard triggers before
+        // JUSTIFICATION: Test verifies non-overlap guard returns Err before
         // any RMW occurs.
-        // SAFETY: `word` is valid for 4 readable bytes; debug_assert panics
+        // SAFETY: `word` is valid for 4 readable bytes; ensure returns Err
         // before any volatile access through `word_ptr`.
-        unsafe {
+        let res = unsafe {
             let bytes = core::slice::from_raw_parts((&word as *const u32).cast::<u8>(), 2);
-            let _ = write_partial_word_le((&word as *const u32).cast_mut(), 0, bytes);
-        }
+            write_partial_word_le((&word as *const u32).cast_mut(), 0, bytes)
+        };
+        assert_eq!(res, Err(BootJumpError::InvalidRamWrite));
     }
 
     struct AddressableRamSink {

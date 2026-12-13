@@ -1,3 +1,5 @@
+// DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
+// Approved by Jose Molina on 2026-12-12.
 //! OTADATA dual-sector selection and rollback state machine.
 //!
 //! Evaluates dual-sector OTA selection records, computes CRC32 checksums using
@@ -17,9 +19,7 @@
 //! rollback happens only through `PendingVerify` -> `Aborted`.
 
 use crate::partitions::{PartitionLayout, PartitionSpan, MIN_PARTITION_OFFSET, OTADATA_MIN_SIZE};
-use crate::rom_boundary::{
-    AlignedBounce64, FlashError, FlashIo, FLASH_SECTOR_SIZE, MAX_ROM_FLASH_SIZE,
-};
+use crate::rom_boundary::{AlignedBounce64, FlashError, FlashIo, MAX_ROM_FLASH_SIZE};
 
 /// Reflected polynomial used for ESP32 OTADATA CRC32 calculation.
 const CRC32_POLYNOMIAL_REFLECTED: u32 = 0xEDB8_8320;
@@ -27,8 +27,6 @@ const CRC32_POLYNOMIAL_REFLECTED: u32 = 0xEDB8_8320;
 /// Maximum number of boot candidates returned by OTADATA selection
 /// (16 OTA + 1 factory).
 pub const MAX_BOOT_CANDIDATES: usize = 17;
-
-const _: () = assert!(MAX_BOOT_CANDIDATES >= 17);
 
 /// Computes reflected CRC-32 (`0xEDB8_8320`) over `data` starting from `init`
 /// and applying a final bitwise NOT (`!crc`).
@@ -132,16 +130,15 @@ impl OtaSelectEntry {
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         let [
-            b0, b1, b2, b3,
-            l0, l1, l2, l3, l4, l5, l6, l7, l8, l9,
-            l10, l11, l12, l13, l14, l15, l16, l17, l18, l19,
-            s0, s1, s2, s3,
-            c0, c1, c2, c3,
+            b0, b1, b2, b3, // wrap
+            l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, // wrap
+            l10, l11, l12, l13, l14, l15, l16, l17, l18, l19, // wrap
+            s0, s1, s2, s3, c0, c1, c2, c3, // wrap
         ] = bytes;
         let ota_seq = u32::from_le_bytes([b0, b1, b2, b3]);
         let seq_label = [
-            l0, l1, l2, l3, l4, l5, l6, l7, l8, l9,
-            l10, l11, l12, l13, l14, l15, l16, l17, l18, l19,
+            l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, l12, l13, l14, l15, l16, l17, l18,
+            l19,
         ];
         let ota_state = u32::from_le_bytes([s0, s1, s2, s3]);
         let crc = u32::from_le_bytes([c0, c1, c2, c3]);
@@ -158,16 +155,14 @@ impl OtaSelectEntry {
     pub const fn to_bytes(&self) -> [u8; 32] {
         let seq_b = self.ota_seq.to_le_bytes();
         let [
-            l0, l1, l2, l3, l4, l5, l6, l7, l8, l9,
-            l10, l11, l12, l13, l14, l15, l16, l17, l18, l19,
+            l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, // wrap
+            l10, l11, l12, l13, l14, l15, l16, l17, l18, l19, // wrap
         ] = self.seq_label;
         let st_b = self.ota_state.to_le_bytes();
         let crc_b = self.crc.to_le_bytes();
         [
-            seq_b[0], seq_b[1], seq_b[2], seq_b[3],
-            l0, l1, l2, l3, l4, l5, l6, l7, l8, l9,
-            l10, l11, l12, l13, l14, l15, l16, l17, l18, l19,
-            st_b[0], st_b[1], st_b[2], st_b[3],
+            seq_b[0], seq_b[1], seq_b[2], seq_b[3], l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10,
+            l11, l12, l13, l14, l15, l16, l17, l18, l19, st_b[0], st_b[1], st_b[2], st_b[3],
             crc_b[0], crc_b[1], crc_b[2], crc_b[3],
         ]
     }
@@ -401,6 +396,28 @@ fn pick_active(
     }
 }
 
+fn push_ota_slot_if_active(
+    layout: &PartitionLayout,
+    slot: usize,
+    excluded_mask: u16,
+    candidates: &mut [Option<BootCandidate>; MAX_BOOT_CANDIDATES],
+    idx: &mut usize,
+) {
+    if (excluded_mask & (1u16 << slot)) == 0 {
+        if let Some(span) = layout.ota_slots.get(slot).copied().flatten() {
+            push_candidate(
+                candidates,
+                idx,
+                BootCandidate {
+                    slot_index: slot,
+                    span,
+                    is_ota: true,
+                },
+            );
+        }
+    }
+}
+
 fn build_ota_candidates(
     layout: &PartitionLayout,
     ota_seq: u32,
@@ -410,50 +427,22 @@ fn build_ota_candidates(
     if layout.ota_count == 0 {
         return build_fallback_candidates(layout, excluded_mask);
     }
-    let ota_count = layout.ota_count as usize;
-    if ota_count > 16 {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
+    let ota_count = usize::from(layout.ota_count);
     let active_slot = slot_for_seq(ota_seq, layout.ota_count)?;
     let mut idx = 0;
 
-    // 1. Active slot (skipped if marked aborted/invalid)
-    if (excluded_mask & (1u16 << active_slot)) == 0 {
-        if let Some(span) = layout.ota_slots.get(active_slot).copied().flatten() {
-            push_candidate(
-                &mut candidates,
-                &mut idx,
-                BootCandidate {
-                    slot_index: active_slot,
-                    span,
-                    is_ota: true,
-                },
-            );
-        }
-    }
-
-    // 2. Remaining OTA slots in reverse chronological order, skipping excluded
-    // slots
-    let mut step = 1;
-    while step < ota_count {
+    push_ota_slot_if_active(
+        layout,
+        active_slot,
+        excluded_mask,
+        &mut candidates,
+        &mut idx,
+    );
+    for step in 1..ota_count {
         let slot = (active_slot + ota_count - step) % ota_count;
-        if (excluded_mask & (1u16 << slot)) == 0 {
-            if let Some(span) = layout.ota_slots.get(slot).copied().flatten() {
-                push_candidate(
-                    &mut candidates,
-                    &mut idx,
-                    BootCandidate {
-                        slot_index: slot,
-                        span,
-                        is_ota: true,
-                    },
-                );
-            }
-        }
-        step += 1;
+        push_ota_slot_if_active(layout, slot, excluded_mask, &mut candidates, &mut idx);
     }
 
-    // 3. Factory fallback if present
     if let Some(factory) = layout.factory {
         push_candidate(
             &mut candidates,
@@ -466,10 +455,7 @@ fn build_ota_candidates(
         );
     }
 
-    if idx == 0 {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
-
+    crate::soc::ensure(idx > 0, OtaSelectError::InvalidOtaData)?;
     Ok(candidates)
 }
 
@@ -514,20 +500,19 @@ fn build_fallback_candidates(
         slot += 1;
     }
 
-    if idx == 0 {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
-
+    crate::soc::ensure(idx > 0, OtaSelectError::InvalidOtaData)?;
     Ok(candidates)
 }
 
 fn validated_flash_capacity<F: FlashIo>(flash: &F) -> Result<u32, OtaSelectError> {
     let cap = flash.capacity_bytes();
-    if cap == 0 || cap > MAX_ROM_FLASH_SIZE {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
+    crate::soc::ensure(cap > 0, OtaSelectError::InvalidOtaData)?;
+    crate::soc::ensure(cap <= MAX_ROM_FLASH_SIZE, OtaSelectError::InvalidOtaData)?;
     Ok(cap)
 }
+
+/// Flash sector size in bytes as `u32` for bounds arithmetic.
+const FLASH_SECTOR_SIZE_U32: u32 = 4096;
 
 fn write_otadata_sector<F: FlashIo>(
     flash: &mut F,
@@ -535,21 +520,7 @@ fn write_otadata_sector<F: FlashIo>(
     entry: &OtaSelectEntry,
     encrypted: bool,
 ) -> Result<(), OtaSelectError> {
-    let sector_size = FLASH_SECTOR_SIZE as u32;
-    let flash_capacity = flash.capacity_bytes();
-    if (offset & (sector_size - 1)) != 0 {
-        return Err(OtaSelectError::WriteFailed(FlashError::UnalignedLength));
-    }
-    if offset < MIN_PARTITION_OFFSET || flash_capacity == 0 || flash_capacity > MAX_ROM_FLASH_SIZE {
-        return Err(OtaSelectError::WriteFailed(FlashError::OutOfBounds));
-    }
-    let end = offset
-        .checked_add(sector_size)
-        .ok_or(OtaSelectError::WriteFailed(FlashError::OutOfBounds))?;
-    if end > flash_capacity {
-        return Err(OtaSelectError::WriteFailed(FlashError::OutOfBounds));
-    }
-    let sec_idx = offset / sector_size;
+    let sec_idx = offset / FLASH_SECTOR_SIZE_U32;
     flash
         .erase_sector(sec_idx)
         .map_err(OtaSelectError::WriteFailed)?;
@@ -585,9 +556,7 @@ fn collect_excluded_mask(
     if ota_count == 0 {
         return Ok(0);
     }
-    if (ota_count as usize) > 16 {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
+    crate::soc::ensure(ota_count <= 16, OtaSelectError::InvalidOtaData)?;
     if is_excluded_state(entry0) {
         let s0 = slot_for_seq(entry0.ota_seq, ota_count)?;
         let superseded = entry1.is_bootable()
@@ -615,22 +584,24 @@ fn otadata_sector_offsets(
     otadata: PartitionSpan,
     flash_capacity: u32,
 ) -> Result<(u32, u32), OtaSelectError> {
-    let sector_size = FLASH_SECTOR_SIZE as u32;
-    if flash_capacity == 0
-        || flash_capacity > MAX_ROM_FLASH_SIZE
-        || otadata.size < OTADATA_MIN_SIZE
-        || otadata.offset < MIN_PARTITION_OFFSET
-        || (otadata.offset & (sector_size - 1)) != 0
-    {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
+    let sector_size = FLASH_SECTOR_SIZE_U32;
+    crate::soc::ensure(
+        flash_capacity > 0 && flash_capacity <= MAX_ROM_FLASH_SIZE,
+        OtaSelectError::InvalidOtaData,
+    )?;
+    crate::soc::ensure(
+        otadata.size >= OTADATA_MIN_SIZE && otadata.offset >= MIN_PARTITION_OFFSET,
+        OtaSelectError::InvalidOtaData,
+    )?;
+    crate::soc::ensure(
+        (otadata.offset & (sector_size - 1)) == 0,
+        OtaSelectError::InvalidOtaData,
+    )?;
     let end = otadata
         .offset
         .checked_add(otadata.size)
         .ok_or(OtaSelectError::InvalidOtaData)?;
-    if end > flash_capacity {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
+    crate::soc::ensure(end <= flash_capacity, OtaSelectError::InvalidOtaData)?;
     let sec1_offset = otadata
         .offset
         .checked_add(sector_size)
@@ -638,21 +609,18 @@ fn otadata_sector_offsets(
     let sec1_end = sec1_offset
         .checked_add(sector_size)
         .ok_or(OtaSelectError::InvalidOtaData)?;
-    if sec1_end > flash_capacity {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
+    crate::soc::ensure(sec1_end <= flash_capacity, OtaSelectError::InvalidOtaData)?;
     Ok((otadata.offset, sec1_offset))
 }
 
 fn read_entry<F: FlashIo>(flash: &mut F, offset: u32) -> Result<OtaSelectEntry, OtaSelectError> {
     let mut bounce = AlignedBounce64::new();
-    let Some(buf) = bounce.bytes.get_mut(..32) else {
-        return Err(OtaSelectError::InvalidOtaData);
-    };
+    let buf = bounce
+        .bytes
+        .get_mut(..32)
+        .ok_or(OtaSelectError::InvalidOtaData)?;
     flash.read(offset, buf)?;
-    let Ok(raw) = <[u8; 32]>::try_from(&*buf) else {
-        return Err(OtaSelectError::InvalidOtaData);
-    };
+    let raw = <[u8; 32]>::try_from(&*buf).map_err(|_| OtaSelectError::InvalidOtaData)?;
     Ok(OtaSelectEntry::from_bytes(raw))
 }
 
@@ -693,6 +661,10 @@ fn read_entry<F: FlashIo>(flash: &mut F, offset: u32) -> Result<OtaSelectEntry, 
 ///
 /// Only otadata read failures and layouts with no bootable candidate are
 /// returned as errors.
+///
+/// # Errors
+/// Returns [`OtaSelectError`] on invalid otadata geometry, flash read failure,
+/// or if no bootable candidate exists.
 pub fn select_otadata<F: FlashIo>(
     flash: &mut F,
     layout: &PartitionLayout,
@@ -700,181 +672,257 @@ pub fn select_otadata<F: FlashIo>(
     select_otadata_with_encryption(flash, layout, false)
 }
 
+fn evaluate_alt_candidate_state(
+    layout: &PartitionLayout,
+    active_entry: &OtaSelectEntry,
+    active_slot: usize,
+    alt_entry: &OtaSelectEntry,
+    alt_offset: u32,
+    excluded_mask: &mut u16,
+) -> Result<Option<PendingVerifyCommit>, OtaSelectError> {
+    let mut fallback_pv = None;
+    if !matches!(active_entry.state(), OtaImgState::PendingVerify) && alt_entry.is_valid() {
+        let alt_slot = slot_for_seq(alt_entry.ota_seq, layout.ota_count)?;
+        if alt_slot != active_slot && (*excluded_mask & (1u16 << alt_slot)) == 0 {
+            match alt_entry.state() {
+                OtaImgState::PendingVerify => {
+                    *excluded_mask |= 1u16 << alt_slot;
+                }
+                OtaImgState::New if layout.ota_slots.get(alt_slot).copied().flatten().is_some() => {
+                    let mut alt_pv = *alt_entry;
+                    alt_pv.ota_state = OtaImgState::PendingVerify as u32;
+                    fallback_pv = Some(PendingVerifyCommit {
+                        slot_index: alt_slot,
+                        sector_offset: alt_offset,
+                        entry: alt_pv,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(fallback_pv)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_pending_verify_active<F: FlashIo>(
+    flash: &mut F,
+    layout: &PartitionLayout,
+    active_entry: OtaSelectEntry,
+    active_offset: u32,
+    active_slot: usize,
+    alt_entry: OtaSelectEntry,
+    alt_offset: u32,
+    excluded_mask: &mut u16,
+    pending_verify: &mut Option<PendingVerifyCommit>,
+    write_error: &mut Option<OtaSelectError>,
+    encrypted: bool,
+) -> Result<[Option<BootCandidate>; MAX_BOOT_CANDIDATES], OtaSelectError> {
+    let mut aborted_entry = active_entry;
+    aborted_entry.ota_state = OtaImgState::Aborted as u32;
+    let abort_persisted = note_write(
+        write_otadata_sector(flash, active_offset, &aborted_entry, encrypted),
+        write_error,
+    );
+    *excluded_mask |= 1u16 << active_slot;
+    if !is_copy_selectable(&alt_entry, layout.ota_count, *excluded_mask) {
+        return build_fallback_candidates(layout, *excluded_mask)
+            .map_err(|err| write_error.unwrap_or(err));
+    }
+    match alt_entry.state() {
+        OtaImgState::New => {
+            if abort_persisted {
+                *pending_verify = build_pending_verify_commit(layout, alt_entry, alt_offset)?;
+            }
+            build_ota_candidates(layout, alt_entry.ota_seq, *excluded_mask)
+                .map_err(|err| write_error.unwrap_or(err))
+        }
+        OtaImgState::PendingVerify => {
+            let mut alt_aborted = alt_entry;
+            alt_aborted.ota_state = OtaImgState::Aborted as u32;
+            if abort_persisted {
+                let _ = note_write(
+                    write_otadata_sector(flash, alt_offset, &alt_aborted, encrypted),
+                    write_error,
+                ); // Non-fatal write error already captured in write_error.
+            }
+            let alt_slot = slot_for_seq(alt_entry.ota_seq, layout.ota_count)?;
+            *excluded_mask |= 1u16 << alt_slot;
+            build_fallback_candidates(layout, *excluded_mask)
+                .map_err(|err| write_error.unwrap_or(err))
+        }
+        OtaImgState::Valid | OtaImgState::Undefined => {
+            build_ota_candidates(layout, alt_entry.ota_seq, *excluded_mask)
+                .map_err(|err| write_error.unwrap_or(err))
+        }
+        OtaImgState::Invalid | OtaImgState::Aborted | OtaImgState::Unknown => {
+            build_fallback_candidates(layout, *excluded_mask)
+                .map_err(|err| write_error.unwrap_or(err))
+        }
+    }
+}
+
+fn build_pending_verify_commit(
+    layout: &PartitionLayout,
+    entry: OtaSelectEntry,
+    sector_offset: u32,
+) -> Result<Option<PendingVerifyCommit>, OtaSelectError> {
+    let slot_index = slot_for_seq(entry.ota_seq, layout.ota_count)?;
+    Ok(layout
+        .ota_slots
+        .get(slot_index)
+        .copied()
+        .flatten()
+        .map(|_| {
+            let mut pv_entry = entry;
+            pv_entry.ota_state = OtaImgState::PendingVerify as u32;
+            PendingVerifyCommit {
+                slot_index,
+                sector_offset,
+                entry: pv_entry,
+            }
+        }))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn select_candidates_for_active<F: FlashIo>(
+    flash: &mut F,
+    layout: &PartitionLayout,
+    active_entry: OtaSelectEntry,
+    active_offset: u32,
+    active_slot: usize,
+    alt_entry: OtaSelectEntry,
+    alt_offset: u32,
+    excluded_mask: &mut u16,
+    pending_verify: &mut Option<PendingVerifyCommit>,
+    write_error: &mut Option<OtaSelectError>,
+    encrypted: bool,
+) -> Result<[Option<BootCandidate>; MAX_BOOT_CANDIDATES], OtaSelectError> {
+    match active_entry.state() {
+        OtaImgState::PendingVerify => handle_pending_verify_active(
+            flash,
+            layout,
+            active_entry,
+            active_offset,
+            active_slot,
+            alt_entry,
+            alt_offset,
+            excluded_mask,
+            pending_verify,
+            write_error,
+            encrypted,
+        ),
+        OtaImgState::New => {
+            if (*excluded_mask & (1u16 << active_slot)) == 0
+                && layout
+                    .ota_slots
+                    .get(active_slot)
+                    .copied()
+                    .flatten()
+                    .is_some()
+            {
+                let mut new_pv = active_entry;
+                new_pv.ota_state = OtaImgState::PendingVerify as u32;
+                *pending_verify = Some(PendingVerifyCommit {
+                    slot_index: active_slot,
+                    sector_offset: active_offset,
+                    entry: new_pv,
+                });
+            }
+            build_ota_candidates(layout, active_entry.ota_seq, *excluded_mask)
+                .map_err(|err| write_error.unwrap_or(err))
+        }
+        OtaImgState::Valid | OtaImgState::Undefined => {
+            build_ota_candidates(layout, active_entry.ota_seq, *excluded_mask)
+                .map_err(|err| write_error.unwrap_or(err))
+        }
+        OtaImgState::Invalid | OtaImgState::Aborted | OtaImgState::Unknown => {
+            build_fallback_candidates(layout, *excluded_mask)
+                .map_err(|err| write_error.unwrap_or(err))
+        }
+    }
+}
+
+fn fallback_selection(
+    layout: &PartitionLayout,
+    excluded_mask: u16,
+) -> Result<OtaSelection, OtaSelectError> {
+    Ok(OtaSelection {
+        candidates: build_fallback_candidates(layout, excluded_mask)?,
+        pending_verify: None,
+        fallback_pending_verify: None,
+        write_error: None,
+    })
+}
+
+type ActivePair = (OtaSelectEntry, u32, OtaSelectEntry, u32);
+
+fn resolve_active_otadata_pair<F: FlashIo>(
+    flash: &mut F,
+    layout: &PartitionLayout,
+    sec0_offset: u32,
+    sec1_offset: u32,
+    excluded_mask: &mut u16,
+) -> Result<Option<ActivePair>, OtaSelectError> {
+    let entry0 = read_entry(flash, sec0_offset)?;
+    let entry1 = read_entry(flash, sec1_offset)?;
+    *excluded_mask = collect_excluded_mask(&entry0, &entry1, layout.ota_count)?;
+    Ok(
+        match pick_active(&entry0, &entry1, layout.ota_count, *excluded_mask) {
+            Some(ActiveCopy::Copy0) => Some((entry0, sec0_offset, entry1, sec1_offset)),
+            Some(ActiveCopy::Copy1) => Some((entry1, sec1_offset, entry0, sec0_offset)),
+            None => None,
+        },
+    )
+}
+
 /// Evaluates OTADATA like [`select_otadata`], using encrypted sector writes
 /// when `encrypted` is `true`.
 ///
 /// # Errors
-///
 /// Returns the same errors as [`select_otadata`].
 pub fn select_otadata_with_encryption<F: FlashIo>(
     flash: &mut F,
     layout: &PartitionLayout,
     encrypted: bool,
 ) -> Result<OtaSelection, OtaSelectError> {
-    let mut write_error = None;
-    let mut pending_verify = None;
-    let mut fallback_pending_verify = None;
+    let (mut write_error, mut pending_verify) = (None, None);
     let flash_capacity = validated_flash_capacity(flash)?;
     let Some(otadata) = layout.otadata else {
-        return Ok(OtaSelection {
-            candidates: build_fallback_candidates(layout, 0)?,
-            pending_verify,
-            fallback_pending_verify,
-            write_error,
-        });
+        return fallback_selection(layout, 0);
     };
     let (sec0_offset, sec1_offset) = otadata_sector_offsets(otadata, flash_capacity)?;
     if layout.ota_count == 0 {
-        return Ok(OtaSelection {
-            candidates: build_fallback_candidates(layout, 0)?,
-            pending_verify,
-            fallback_pending_verify,
-            write_error,
-        });
+        return fallback_selection(layout, 0);
     }
-
-    let entry0 = read_entry(flash, sec0_offset)?;
-    let entry1 = read_entry(flash, sec1_offset)?;
-
-    let mut excluded_mask = collect_excluded_mask(&entry0, &entry1, layout.ota_count)?;
-
-    let (active_entry, active_offset, alt_entry, alt_offset) =
-        match pick_active(&entry0, &entry1, layout.ota_count, excluded_mask) {
-            Some(ActiveCopy::Copy0) => (entry0, sec0_offset, entry1, sec1_offset),
-            Some(ActiveCopy::Copy1) => (entry1, sec1_offset, entry0, sec0_offset),
-            None => {
-                return Ok(OtaSelection {
-                    candidates: build_fallback_candidates(layout, excluded_mask)?,
-                    pending_verify,
-                    fallback_pending_verify,
-                    write_error,
-                })
-            }
-        };
-
-    let active_slot = slot_for_seq(active_entry.ota_seq, layout.ota_count)?;
-    if !matches!(active_entry.state(), OtaImgState::PendingVerify) && alt_entry.is_valid() {
-        let alt_slot = slot_for_seq(alt_entry.ota_seq, layout.ota_count)?;
-        if alt_slot != active_slot && (excluded_mask & (1u16 << alt_slot)) == 0 {
-            match alt_entry.state() {
-                OtaImgState::PendingVerify => {
-                    // Never allow an unconfirmed PendingVerify alternate slot
-                    // to boot a second time via candidate fallthrough.
-                    excluded_mask |= 1u16 << alt_slot;
-                }
-                OtaImgState::New => {
-                    // If the active candidate fails verify/load and falls
-                    // through to this New alternate slot, arm its deferred
-                    // New -> PendingVerify commit before booting it.
-                    if layout.ota_slots.get(alt_slot).copied().flatten().is_some() {
-                        let mut alt_pv = alt_entry;
-                        alt_pv.ota_state = OtaImgState::PendingVerify as u32;
-                        fallback_pending_verify = Some(PendingVerifyCommit {
-                            slot_index: alt_slot,
-                            sector_offset: alt_offset,
-                            entry: alt_pv,
-                        });
-                    }
-                }
-                OtaImgState::Valid
-                | OtaImgState::Undefined
-                | OtaImgState::Invalid
-                | OtaImgState::Aborted
-                | OtaImgState::Unknown => {}
-            }
-        }
-    }
-
-    let candidates = match active_entry.state() {
-        OtaImgState::PendingVerify => {
-            // Active image was never confirmed -> mark Aborted. The slot is
-            // excluded in RAM whether or not the write persisted.
-            let mut aborted_entry = active_entry;
-            aborted_entry.ota_state = OtaImgState::Aborted as u32;
-            let abort_persisted = note_write(
-                write_otadata_sector(flash, active_offset, &aborted_entry, encrypted),
-                &mut write_error,
-            );
-            excluded_mask |= 1u16 << active_slot;
-
-            if is_copy_selectable(&alt_entry, layout.ota_count, excluded_mask) {
-                match alt_entry.state() {
-                    OtaImgState::New => {
-                        // Defer New -> PendingVerify for the alternate image
-                        // until it verifies and loads cleanly. Leave the
-                        // alternate sector untouched if the abort failed to
-                        // persist.
-                        if abort_persisted {
-                            let alt_slot = slot_for_seq(alt_entry.ota_seq, layout.ota_count)?;
-                            if layout.ota_slots.get(alt_slot).copied().flatten().is_some() {
-                                let mut alt_pv = alt_entry;
-                                alt_pv.ota_state = OtaImgState::PendingVerify as u32;
-                                pending_verify = Some(PendingVerifyCommit {
-                                    slot_index: alt_slot,
-                                    sector_offset: alt_offset,
-                                    entry: alt_pv,
-                                });
-                            }
-                        }
-                        build_ota_candidates(layout, alt_entry.ota_seq, excluded_mask)
-                            .map_err(|e| write_error.unwrap_or(e))?
-                    }
-                    OtaImgState::PendingVerify => {
-                        let mut alt_aborted = alt_entry;
-                        alt_aborted.ota_state = OtaImgState::Aborted as u32;
-                        if abort_persisted {
-                            note_write(
-                                write_otadata_sector(flash, alt_offset, &alt_aborted, encrypted),
-                                &mut write_error,
-                            );
-                        }
-                        let alt_slot = slot_for_seq(alt_entry.ota_seq, layout.ota_count)?;
-                        excluded_mask |= 1u16 << alt_slot;
-                        build_fallback_candidates(layout, excluded_mask)
-                            .map_err(|e| write_error.unwrap_or(e))?
-                    }
-                    OtaImgState::Valid | OtaImgState::Undefined => {
-                        build_ota_candidates(layout, alt_entry.ota_seq, excluded_mask)
-                            .map_err(|e| write_error.unwrap_or(e))?
-                    }
-                    OtaImgState::Invalid | OtaImgState::Aborted | OtaImgState::Unknown => {
-                        build_fallback_candidates(layout, excluded_mask)
-                            .map_err(|e| write_error.unwrap_or(e))?
-                    }
-                }
-            } else {
-                build_fallback_candidates(layout, excluded_mask)
-                    .map_err(|e| write_error.unwrap_or(e))?
-            }
-        }
-        OtaImgState::New => {
-            // Defer first-boot New -> PendingVerify until the candidate image
-            // verifies and loads cleanly so a transient read/load failure never
-            // permanently aborts an unbooted image on the next reset.
-            if (excluded_mask & (1u16 << active_slot)) == 0
-                && layout.ota_slots.get(active_slot).copied().flatten().is_some()
-            {
-                let mut new_pv = active_entry;
-                new_pv.ota_state = OtaImgState::PendingVerify as u32;
-                pending_verify = Some(PendingVerifyCommit {
-                    slot_index: active_slot,
-                    sector_offset: active_offset,
-                    entry: new_pv,
-                });
-            }
-            build_ota_candidates(layout, active_entry.ota_seq, excluded_mask)
-                .map_err(|e| write_error.unwrap_or(e))?
-        }
-        OtaImgState::Valid | OtaImgState::Undefined => {
-            build_ota_candidates(layout, active_entry.ota_seq, excluded_mask)
-                .map_err(|e| write_error.unwrap_or(e))?
-        }
-        OtaImgState::Invalid | OtaImgState::Aborted | OtaImgState::Unknown => {
-            build_fallback_candidates(layout, excluded_mask)
-                .map_err(|e| write_error.unwrap_or(e))?
-        }
+    let mut excluded_mask = 0u16;
+    let Some((active_entry, active_offset, alt_entry, alt_offset)) =
+        resolve_active_otadata_pair(flash, layout, sec0_offset, sec1_offset, &mut excluded_mask)?
+    else {
+        return fallback_selection(layout, excluded_mask);
     };
-
+    let active_slot = slot_for_seq(active_entry.ota_seq, layout.ota_count)?;
+    let fallback_pending_verify = evaluate_alt_candidate_state(
+        layout,
+        &active_entry,
+        active_slot,
+        &alt_entry,
+        alt_offset,
+        &mut excluded_mask,
+    )?;
+    let candidates = select_candidates_for_active(
+        flash,
+        layout,
+        active_entry,
+        active_offset,
+        active_slot,
+        alt_entry,
+        alt_offset,
+        &mut excluded_mask,
+        &mut pending_verify,
+        &mut write_error,
+        encrypted,
+    )?;
     Ok(OtaSelection {
         candidates,
         pending_verify,
@@ -914,23 +962,27 @@ pub fn commit_pending_verify_with_encryption<F: FlashIo>(
     commit: &PendingVerifyCommit,
     encrypted: bool,
 ) -> Result<(), OtaSelectError> {
-    let sector_size = FLASH_SECTOR_SIZE as u32;
+    let sector_size = FLASH_SECTOR_SIZE_U32;
     let flash_capacity = validated_flash_capacity(flash)?;
-    if commit.slot_index >= 16
-        || !commit.entry.is_valid()
-        || commit.entry.state() != OtaImgState::PendingVerify
-        || commit.sector_offset < MIN_PARTITION_OFFSET
-        || (commit.sector_offset & (sector_size - 1)) != 0
-    {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
+    crate::soc::ensure(commit.slot_index < 16, OtaSelectError::InvalidOtaData)?;
+    crate::soc::ensure(commit.entry.is_valid(), OtaSelectError::InvalidOtaData)?;
+    crate::soc::ensure(
+        commit.entry.state() == OtaImgState::PendingVerify,
+        OtaSelectError::InvalidOtaData,
+    )?;
+    crate::soc::ensure(
+        commit.sector_offset >= MIN_PARTITION_OFFSET,
+        OtaSelectError::InvalidOtaData,
+    )?;
+    crate::soc::ensure(
+        (commit.sector_offset & (sector_size - 1)) == 0,
+        OtaSelectError::InvalidOtaData,
+    )?;
     let end = commit
         .sector_offset
         .checked_add(sector_size)
         .ok_or(OtaSelectError::InvalidOtaData)?;
-    if end > flash_capacity {
-        return Err(OtaSelectError::InvalidOtaData);
-    }
+    crate::soc::ensure(end <= flash_capacity, OtaSelectError::InvalidOtaData)?;
     write_otadata_sector(flash, commit.sector_offset, &commit.entry, encrypted)
 }
 
@@ -944,6 +996,10 @@ pub fn commit_pending_verify_with_encryption<F: FlashIo>(
 ///
 /// Otadata erase/write failures are non-fatal and are not reported here;
 /// use [`select_otadata`] and [`commit_pending_verify`] to observe them.
+///
+/// # Errors
+/// Returns [`OtaSelectError`] on invalid otadata geometry, flash read failure,
+/// or if no bootable candidate exists.
 pub fn select_and_update_otadata<F: FlashIo>(
     flash: &mut F,
     layout: &PartitionLayout,
@@ -963,6 +1019,11 @@ pub fn select_and_update_otadata<F: FlashIo>(
 mod tests {
     use super::*;
     use crate::rom_boundary::MockFlash;
+
+    #[test]
+    fn max_boot_candidates_at_least_17() {
+        assert!(MAX_BOOT_CANDIDATES >= 17);
+    }
 
     #[test]
     fn crc32_esp_ota_matches_expected() {

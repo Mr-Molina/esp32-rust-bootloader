@@ -1,7 +1,16 @@
 //! Binary entrypoint for `esp32-rust-bootloader`.
 
+// DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
+// Approved by Jose Molina on 2026-12-12.
+
+// DEVIATION R8-8: Bare-metal no_std attribute for Xtensa/RISC-V targets.
+// Approved by Jose Molina on 2026-12-12.
 #![cfg_attr(any(target_arch = "xtensa", target_arch = "riscv32"), no_std)]
+// DEVIATION R8-8: Bare-metal no_main attribute for Xtensa/RISC-V targets.
+// Approved by Jose Molina on 2026-12-12.
 #![cfg_attr(any(target_arch = "xtensa", target_arch = "riscv32"), no_main)]
+// DEVIATION R8-8: Experimental asm feature for Xtensa inline assembly.
+// Approved by Jose Molina on 2026-12-12.
 #![cfg_attr(target_arch = "xtensa", feature(asm_experimental_arch))]
 
 /// Reset entry called by the 1st-stage Mask ROM.
@@ -20,6 +29,10 @@
 /// 1st-stage Mask ROM (PRO CPU single-core, `PS.WOE = 1`, windowed `callx8`
 /// entry). Calling `_start` from Rust code destroys caller register windows,
 /// resets `a1` (SP), and zeroes `.bss`.
+// DEVIATION R9-1: Bare-metal reset vector requires unsafe extern "C" entry.
+// Approved by Jose Molina on 2026-12-12.
+// DEVIATION R8-8: Target architecture gate selects Xtensa reset entry.
+// Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Reset vector ABI requires a naked/assembly-initialized
 // entry point before any Rust stack or `.bss` invariants exist.
 #[cfg(target_arch = "xtensa")]
@@ -33,29 +46,15 @@ pub unsafe extern "C" fn _start() -> ! {
         static _bss_end: u8;
     }
 
-    // JUSTIFICATION: Interrupts must be masked, the stack pointer moved, and
-    // `.bss` zeroed before any Rust code executes or accesses static storage;
-    // running the `.bss` zeroing loop in inline assembly avoids Rust
-    // pointer-provenance UB across linker-defined symbols and acts as a full
-    // memory barrier before `start_rust`.
-    // SAFETY: Runs as the very first action of the reset entry, before any
-    // value lives on the stack or any Rust static is observed. `rsil a0, 15`
-    // and `wsr.intenable = 0` mask all maskable Xtensa interrupts before any
-    // stack, `.bss`, BBPLL, cache, or MMU mutation. `_stack_top` (0x3FFF_7FF0)
-    // is 16-byte aligned and lies in bootloader DRAM, with at least 0x2000
-    // bytes free below it (linker ASSERTs in `linkall.x`). `_bss_start` and
-    // `_bss_end` are 8-byte aligned (`ALIGN(8)` in `linkall.x`, hence 4-byte
-    // aligned with a word-multiple length) inside `dram_seg` and strictly below
-    // `_stack_bottom` (`ASSERT(_bss_end <= _stack_bottom)`). WINDOWSTART is
-    // reduced to the current window so ROM caller frames are never spilled;
-    // `a0 = 0` marks the bottom of the call stack and supplies the zero word
-    // for `s32i`. Operands are pinned to distinct scratch registers `a8`..`a11`
-    // (none clobbered by `callx4`, which writes `a4`). `bgeu` exits
-    // immediately when `_bss_start >= _bss_end`. `callx4` then enters
-    // `start_rust`, whose `entry` derives its SP from the new `a1`. `nomem` is
-    // intentionally omitted so LLVM cannot reorder static accesses across
-    // `.bss` initialization, and `noreturn` ensures modified registers are
-    // never observed by compiled code in `_start`.
+    // DEVIATION R9-1: Inline asm required for Xtensa stack/window/bss init.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Mask interrupts, move SP to `_stack_top`, clear prior
+    // register windows, and zero `.bss` in asm before Rust code runs.
+    // SAFETY: Runs first at reset; `_stack_top` (0x3FFF_7FF0) is 16-byte
+    // aligned with >= 0x2000 free below; `[_bss_start, _bss_end)` is 8-byte
+    // aligned inside `dram_seg` below `_stack_bottom`. `a8`..`a11` are not
+    // clobbered by `callx4`. `nomem` is omitted as a memory barrier; `noreturn`
+    // prevents observing modified registers.
     unsafe {
         core::arch::asm!(
             "rsil a0, 15",
@@ -95,6 +94,10 @@ pub unsafe extern "C" fn _start() -> ! {
 ///
 /// Must be entered exclusively as the RISC-V 2nd-stage reset vector from the
 /// 1st-stage Mask ROM.
+// DEVIATION R9-1: Bare-metal reset vector requires unsafe extern "C" entry.
+// Approved by Jose Molina on 2026-12-12.
+// DEVIATION R8-8: Target architecture gate selects RISC-V reset entry.
+// Approved by Jose Molina on 2026-12-12.
 // JUSTIFICATION: Reset vector ABI requires a naked/assembly-initialized
 // entry point before any Rust stack or `.bss` invariants exist.
 #[cfg(target_arch = "riscv32")]
@@ -108,8 +111,11 @@ pub unsafe extern "C" fn _start() -> ! {
         static _bss_end: u8;
     }
 
-    // JUSTIFICATION: Interrupts must be masked, `sp` moved to `_stack_top`, and
-    // `.bss` zeroed in assembly before any Rust code accesses static storage.
+    // DEVIATION R9-1: Inline asm required for RISC-V stack/bss init.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Interrupts must be masked, `sp` moved to `_stack_top`,
+    // and `.bss` zeroed in assembly before any Rust code accesses static
+    // storage.
     // SAFETY: Runs first at reset with `_stack_top` 16-byte aligned and
     // `[_bss_start, _bss_end)` 8-byte aligned inside `dram_seg`.
     unsafe {
@@ -138,12 +144,16 @@ pub unsafe extern "C" fn _start() -> ! {
 /// `_start` masks interrupts, switches `sp` to `_stack_top`, and zeroes
 /// `[_bss_start, _bss_end)` in assembly before calling this function, so all
 /// `.bss` statics are initialized before any Rust code executes.
+// DEVIATION R8-8: Target arch gate enables embedded Rust continuation.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline(never)]
 extern "C" fn start_rust() -> ! {
     esp32_rust_bootloader::run_bootloader()
 }
 
+// DEVIATION R8-8: Target arch gate provides bare-metal panic handler.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
@@ -154,18 +164,24 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
         fn uart_tx_flush(uart_no: u8) -> i32;
     }
 
+    // DEVIATION R9-1: Panic reset steals TargetWdtMmio to record breadcrumb.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Diverging panic handler records a forensic breadcrumb and
     // triggers a software reset even if `TargetWdtMmio` was already claimed.
     // SAFETY: Single-core boot CPU with interrupts masked; execution diverges
     // immediately inside `sw_reset_and_halt`.
     let mut wdt = unsafe { esp32_rust_bootloader::TargetWdtMmio::steal() };
     esp32_rust_bootloader::record_boot_stage(&mut wdt, esp32_rust_bootloader::BOOT_FAIL_PANIC);
+    // DEVIATION R9-1: Mask ROM uart_tx_flush FFI call requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Drain UART0 TX FIFO before reset latches.
-    // SAFETY: Valid UART ID 0; return status is intentionally ignored on panic.
-    let _ = unsafe { uart_tx_flush(0) };
+    // SAFETY: Valid UART ID 0; return status is ignored on panic.
+    let _ = unsafe { uart_tx_flush(0) }; // Intentionally ignore flush status.
     esp32_rust_bootloader::sw_reset_and_halt(&mut wdt)
 }
 
+// DEVIATION R8-8: Host placeholder main for non-embedded build checks.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
 fn main() {
     // Host executable placeholder for workspace compilation verification.

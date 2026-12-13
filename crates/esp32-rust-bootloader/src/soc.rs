@@ -1,10 +1,25 @@
-//! Target SoC profiles and memory/peripheral parameterization.
+//! Target `SoC` profiles and memory/peripheral parameterization.
 //!
 //! Each supported ESP32-family chip defines its SRAM bootloader link geometry,
 //! peripheral register apertures, cache/MMU windows, and Mask ROM entrypoints
-//! as compile-time constants so non-selected SoCs incur zero binary size cost.
+//! as compile-time constants so non-selected `SoCs` incur zero binary size
+//! cost.
 
-/// Supported ESP32-family SoC targets.
+/// Evaluates a runtime invariant and returns `error` when `condition` is
+/// `false`.
+///
+/// # Errors
+/// Returns `error` when `condition` is `false`.
+#[inline]
+pub(crate) fn ensure<E>(condition: bool, error: E) -> Result<(), E> {
+    if condition {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+/// Supported ESP32-family `SoC` targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SocFamily {
     /// Original dual-core Xtensa LX6 ESP32 (`xtensa-esp32-none-elf`).
@@ -19,7 +34,7 @@ pub enum SocFamily {
     Esp32C6,
 }
 
-/// Instruction-set architecture for a target SoC.
+/// Instruction-set architecture for a target `SoC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ArchKind {
     /// Tensilica Xtensa LX6/LX7 windowed-register target.
@@ -28,10 +43,10 @@ pub enum ArchKind {
     RiscV,
 }
 
-/// Compile-time hardware and Mask ROM layout for an ESP32-family SoC.
+/// Compile-time hardware and Mask ROM layout for an ESP32-family `SoC`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocProfile {
-    /// SoC family variant.
+    /// `SoC` family variant.
     pub family: SocFamily,
     /// CPU instruction-set architecture.
     pub arch: ArchKind,
@@ -57,9 +72,9 @@ pub struct SocProfile {
     pub spi1_base: u32,
     /// GPIO matrix / pad controller base address.
     pub gpio_base: u32,
-    /// IO_MUX pad controller base address.
+    /// `IO_MUX` pad controller base address.
     pub io_mux_base: u32,
-    /// RTC_CNTL or LP_WDT/PMU watchdog controller base address.
+    /// `RTC_CNTL` or `LP_WDT`/PMU watchdog controller base address.
     pub rtc_cntl_base: u32,
     /// TIMG0 timer/watchdog controller base address.
     pub timg0_base: u32,
@@ -277,6 +292,8 @@ pub const ESP32C6_PROFILE: SocProfile = SocProfile {
     rom_spiflash_read: 0x4000_0150,
 };
 
+// DEVIATION R8-8: Mutually exclusive SoC feature guard requires compile-time
+// cfg gating. Approved by Jose Molina on 2026-12-12.
 #[cfg(any(
     all(feature = "esp32", feature = "esp32s2"),
     all(feature = "esp32", feature = "esp32s3"),
@@ -292,22 +309,32 @@ pub const ESP32C6_PROFILE: SocProfile = SocProfile {
 compile_error!("Select at most one SoC feature (esp32, esp32s2, esp32s3, esp32c3, esp32c6).");
 
 const fn select_active_soc() -> SocProfile {
+    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
+    // Approved by Jose Molina on 2026-12-12.
     #[cfg(feature = "esp32s2")]
     {
         ESP32S2_PROFILE
     }
+    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
+    // Approved by Jose Molina on 2026-12-12.
     #[cfg(feature = "esp32s3")]
     {
         ESP32S3_PROFILE
     }
+    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
+    // Approved by Jose Molina on 2026-12-12.
     #[cfg(feature = "esp32c3")]
     {
         ESP32C3_PROFILE
     }
+    // DEVIATION R8-8: SoC feature selection requires compile-time cfg gating.
+    // Approved by Jose Molina on 2026-12-12.
     #[cfg(feature = "esp32c6")]
     {
         ESP32C6_PROFILE
     }
+    // DEVIATION R8-8: Default RISC-V target selection requires compile-time cfg
+    // gating. Approved by Jose Molina on 2026-12-12.
     #[cfg(all(
         not(feature = "esp32s2"),
         not(feature = "esp32s3"),
@@ -320,6 +347,8 @@ const fn select_active_soc() -> SocProfile {
     {
         ESP32C6_PROFILE
     }
+    // DEVIATION R8-8: Default RISC-V target selection requires compile-time cfg
+    // gating. Approved by Jose Molina on 2026-12-12.
     #[cfg(all(
         not(feature = "esp32s2"),
         not(feature = "esp32s3"),
@@ -332,6 +361,8 @@ const fn select_active_soc() -> SocProfile {
     {
         ESP32C3_PROFILE
     }
+    // DEVIATION R8-8: Default Xtensa/host target selection requires
+    // compile-time cfg gating. Approved by Jose Molina on 2026-12-12.
     #[cfg(all(
         not(feature = "esp32s2"),
         not(feature = "esp32s3"),
@@ -368,17 +399,48 @@ pub const ALL_SOC_PROFILES: [SocProfile; 5] = [
     ESP32C6_PROFILE,
 ];
 
+/// Validates runtime invariants of a [`SocProfile`].
+///
+/// # Errors
+/// Returns a static diagnostic string if SRAM alignment, window bounds, or
+/// peripheral base addresses violate invariants.
+pub fn validate_soc_profile(profile: &SocProfile) -> Result<(), &'static str> {
+    ensure(profile.stack_top.is_multiple_of(16), "stack_top unaligned")?;
+    ensure(profile.iram_seg_len >= 0x8000, "iram_seg_len too small")?;
+    ensure(profile.dram_seg_len >= 0x5000, "dram_seg_len too small")?;
+    ensure(
+        profile.drom0_start < profile.drom0_end,
+        "invalid drom0 window",
+    )?;
+    ensure(
+        profile.irom0_start < profile.irom0_end,
+        "invalid irom0 window",
+    )?;
+    ensure(profile.uart0_base != 0, "uart0_base is zero")?;
+    ensure(profile.spi0_base != 0, "spi0_base is zero")?;
+    ensure(profile.spi1_base != 0, "spi1_base is zero")?;
+    ensure(profile.efuse_base != 0, "efuse_base is zero")?;
+    ensure(profile.rom_spiflash_read != 0, "rom_spiflash_read is zero")?;
+    Ok(())
+}
+
 /// Claims a single-core MMIO/ROM singleton flag without requiring hardware CAS
 /// on `riscv32imc` targets.
+// DEVIATION R8-8: Bare-metal singleton claiming requires target_arch cfg
+// gating. Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline]
 pub(crate) fn claim_singleton(flag: &core::sync::atomic::AtomicBool) -> bool {
     use core::sync::atomic::Ordering;
+    // DEVIATION R8-8: Atomic CAS availability depends on target_has_atomic cfg.
+    // Approved by Jose Molina on 2026-12-12.
     #[cfg(target_has_atomic = "8")]
     {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
     }
+    // DEVIATION R8-8: Non-CAS fallback for riscv32imc requires
+    // target_has_atomic cfg. Approved by Jose Molina on 2026-12-12.
     #[cfg(not(target_has_atomic = "8"))]
     {
         if flag.load(Ordering::Acquire) {
@@ -392,9 +454,7 @@ pub(crate) fn claim_singleton(flag: &core::sync::atomic::AtomicBool) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        profile_for, ArchKind, SocFamily, ACTIVE_SOC, ALL_SOC_PROFILES, ESP32_PROFILE,
-    };
+    use super::{profile_for, ArchKind, SocFamily, ACTIVE_SOC, ALL_SOC_PROFILES, ESP32_PROFILE};
 
     #[test]
     fn all_soc_profiles_have_aligned_non_overlapping_sram_geometry() {

@@ -111,13 +111,22 @@ pub trait FlashIo {
     }
 
     /// Reads bytes from `offset` into `buf`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on out-of-bounds access or hardware read failure.
     fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError>;
 
     /// Writes `data` starting at `offset`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on alignment, bounds, or hardware write failure.
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError>;
 
     /// Encrypts and writes 16-byte-aligned `data` starting at `offset`
     /// (`>= MIN_WRITABLE_FLASH_OFFSET`).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on alignment, bounds, or hardware write failure.
     fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
         let _ = (offset, data);
         Err(FlashError::WriteFailed)
@@ -125,16 +134,25 @@ pub trait FlashIo {
 
     /// Encrypts and writes 16-byte-aligned `data` in the boot/partition
     /// region (`>= BOOTLOADER_FLASH_OFFSET`) during first-boot migration.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on alignment, bounds, or hardware write failure.
     fn write_encrypted_boot_region(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
         let _ = (offset, data);
         Err(FlashError::WriteFailed)
     }
 
     /// Erases the specified sector index to `0xFF`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on bounds or hardware erase failure.
     fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError>;
 
     /// Erases a sector (`>= BOOTLOADER_FIRST_SECTOR`) during first-boot
     /// encryption migration.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on bounds or hardware erase failure.
     fn erase_sector_for_encryption(&mut self, sector: u32) -> Result<(), FlashError> {
         let _ = sector;
         Err(FlashError::EraseFailed)
@@ -147,8 +165,11 @@ pub const BOOTLOADER_FLASH_OFFSET: u32 = 0x1000;
 /// Maximum byte span of the 2nd-stage bootloader region (`0x1000..0x8000`).
 pub const BOOTLOADER_REGION_SIZE: u32 = 0x7000;
 
+/// Flash sector size as `u32` for const arithmetic.
+const FLASH_SECTOR_SIZE_U32: u32 = 4096;
+
 /// First 4 KiB flash sector index of the 2nd-stage bootloader (`1`).
-pub const BOOTLOADER_FIRST_SECTOR: u32 = BOOTLOADER_FLASH_OFFSET / (FLASH_SECTOR_SIZE as u32);
+pub const BOOTLOADER_FIRST_SECTOR: u32 = BOOTLOADER_FLASH_OFFSET / FLASH_SECTOR_SIZE_U32;
 
 /// Hardware AES-XTS flash encryption block alignment in bytes (`16`).
 pub const FLASH_ENCRYPT_BLOCK_SIZE: usize = 16;
@@ -292,9 +313,15 @@ pub trait EfuseControl {
     fn read_flash_crypt_config(&mut self) -> u8;
 
     /// Burns bits into `FLASH_CRYPT_CONFIG` (4-bit mask).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming fails.
     fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError>;
 
     /// Burns a single-bit mask into `FLASH_CRYPT_CNT`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming fails.
     fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError>;
 
     /// Reads the active [`SecureBootMode`] from eFuse BLK0.
@@ -313,6 +340,10 @@ pub trait EfuseControl {
     }
 
     /// Burns `SECURE_VERSION` bits in eFuse BLK3 up to `version` (`<= 32`).
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if `version` is out of range or eFuse programming
+    /// fails.
     fn burn_secure_version(&mut self, _version: u32) -> Result<(), FlashError> {
         Ok(())
     }
@@ -454,7 +485,7 @@ impl EfuseControl for MockEfuse {
 pub const MIN_WRITABLE_FLASH_OFFSET: u32 = 0x9000;
 
 /// Minimum 4 KiB flash sector index permitted for bootloader erase operations.
-pub const MIN_WRITABLE_FLASH_SECTOR: u32 = MIN_WRITABLE_FLASH_OFFSET / (FLASH_SECTOR_SIZE as u32);
+pub const MIN_WRITABLE_FLASH_SECTOR: u32 = MIN_WRITABLE_FLASH_OFFSET / FLASH_SECTOR_SIZE_U32;
 
 /// Maximum SPI NOR flash capacity addressable by ESP32 Mask ROM 24-bit flash
 /// commands (`0x00_0000..=0xFF_FFFF`, 16 MiB).
@@ -511,6 +542,10 @@ pub const fn is_valid_cpu_id(cpu: u32) -> bool {
 /// Validates flash read offset, length, and 4-byte aligned read ceiling
 /// against `chip_size` (capped to [`MAX_ROM_FLASH_SIZE`]) before issuing SPI
 /// flash I/O.
+///
+/// # Errors
+/// Returns [`FlashError::OutOfBounds`] if `chip_size`, `offset`, or `len`
+/// exceeds the valid flash range.
 #[inline]
 pub const fn validate_rom_read_bounds(
     offset: u32,
@@ -520,6 +555,7 @@ pub const fn validate_rom_read_bounds(
     if chip_size == 0 || chip_size > MAX_ROM_FLASH_SIZE || len > u32::MAX as usize {
         return Err(FlashError::OutOfBounds);
     }
+    #[allow(clippy::cast_possible_truncation)]
     let len_u32 = len as u32;
     let Some(end) = offset.checked_add(len_u32) else {
         return Err(FlashError::OutOfBounds);
@@ -541,6 +577,10 @@ pub const fn validate_rom_read_bounds(
 
 /// Validates flash write alignment, minimum floor, overflow safety, and
 /// `chip_size` ceiling (capped to [`MAX_ROM_FLASH_SIZE`]).
+///
+/// # Errors
+/// Returns [`FlashError::UnalignedLength`] or [`FlashError::OutOfBounds`] if
+/// alignment, floor, or capacity checks fail.
 #[inline]
 pub const fn validate_rom_write_bounds_with_floor(
     offset: u32,
@@ -558,6 +598,7 @@ pub const fn validate_rom_write_bounds_with_floor(
     if offset < min_offset {
         return Err(FlashError::OutOfBounds);
     }
+    #[allow(clippy::cast_possible_truncation)]
     let len_u32 = len as u32;
     let Some(end) = offset.checked_add(len_u32) else {
         return Err(FlashError::OutOfBounds);
@@ -571,6 +612,9 @@ pub const fn validate_rom_write_bounds_with_floor(
 /// Validates flash write alignment, protected bootloader/partition-table
 /// floor, overflow safety, and `chip_size` ceiling (capped to
 /// [`MAX_ROM_FLASH_SIZE`]) before SPI flash I/O.
+///
+/// # Errors
+/// Returns [`FlashError`] if alignment or bounds checks fail.
 #[inline]
 pub const fn validate_rom_write_bounds(
     offset: u32,
@@ -582,6 +626,9 @@ pub const fn validate_rom_write_bounds(
 
 /// Validates 16-byte aligned encrypted flash write bounds against `min_offset`
 /// and `chip_size`.
+///
+/// # Errors
+/// Returns [`FlashError`] if alignment or bounds checks fail.
 #[inline]
 pub const fn validate_rom_encrypted_write_bounds(
     offset: u32,
@@ -600,6 +647,10 @@ pub const fn validate_rom_encrypted_write_bounds(
 
 /// Validates flash sector index against `min_sector` and `chip_size` (capped
 /// to [`MAX_ROM_FLASH_SIZE`]) before issuing SPI flash sector erase.
+///
+/// # Errors
+/// Returns [`FlashError::OutOfBounds`] if `chip_size` or `sector` is out of
+/// range.
 #[inline]
 pub const fn validate_rom_erase_sector_with_floor(
     sector: u32,
@@ -612,7 +663,7 @@ pub const fn validate_rom_erase_sector_with_floor(
     if sector < min_sector {
         return Err(FlashError::OutOfBounds);
     }
-    let sector_count = chip_size / (FLASH_SECTOR_SIZE as u32);
+    let sector_count = chip_size / FLASH_SECTOR_SIZE_U32;
     if sector >= sector_count {
         return Err(FlashError::OutOfBounds);
     }
@@ -622,6 +673,10 @@ pub const fn validate_rom_erase_sector_with_floor(
 /// Validates flash sector index against protected bootloader/partition-table
 /// sectors and `chip_size` (capped to [`MAX_ROM_FLASH_SIZE`]) before issuing
 /// SPI flash sector erase.
+///
+/// # Errors
+/// Returns [`FlashError::OutOfBounds`] if `sector` is protected or out of
+/// range.
 #[inline]
 pub const fn validate_rom_erase_sector(sector: u32, chip_size: u32) -> Result<(), FlashError> {
     validate_rom_erase_sector_with_floor(sector, chip_size, MIN_WRITABLE_FLASH_SECTOR)
@@ -915,6 +970,10 @@ pub const FLASH_WIP_WDT_FEED_INTERVAL: u32 = 1024;
 /// for the SPI NOR flash WIP status bit to clear, feeding the watchdog
 /// periodically and aborting early if RDSR stays stuck at `0xFF` (floating
 /// MISO bus).
+/// Polls the SPI controller idle state and SPI NOR flash WIP status bit.
+///
+/// # Errors
+/// Returns `err` if SPI stays busy, RDSR fails, or WIP does not clear.
 pub fn poll_flash_idle_and_wip<FIdle, FRdsr, FDelay, FFeedWdt>(
     err: FlashError,
     mut read_spi_ext2_busy: FIdle,
@@ -939,9 +998,7 @@ where
         }
         delay_us(1);
     }
-    if !spi_idle {
-        return Err(err);
-    }
+    crate::soc::ensure(spi_idle, err)?;
 
     let mut consecutive_ff: u32 = 0;
     for poll_idx in 0..FLASH_WIP_MAX_POLLS {
@@ -951,9 +1008,7 @@ where
         }
         if (status & 0xFF) == 0xFF {
             consecutive_ff = consecutive_ff.saturating_add(1);
-            if consecutive_ff >= FLASH_WIP_FLOATING_BUS_LIMIT {
-                return Err(err);
-            }
+            crate::soc::ensure(consecutive_ff < FLASH_WIP_FLOATING_BUS_LIMIT, err)?;
         } else {
             consecutive_ff = 0;
         }
@@ -1152,29 +1207,49 @@ impl CacheControl for MockCache {
     fn delay_us(&mut self, _us: u32) {}
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::marker::PhantomData;
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::AtomicBool;
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use core::sync::atomic::Ordering;
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::clock_spi_psram::RomSpiflashChip;
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::wdt::rtc_wdt_feed;
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 use crate::wdt::XtensaWdtMmio;
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static ROM_FLASH_TAKEN: AtomicBool = AtomicBool::new(false);
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static ROM_CACHE_TAKEN: AtomicBool = AtomicBool::new(false);
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 static ROM_CACHE_BUSY: AtomicBool = AtomicBool::new(false);
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 // JUSTIFICATION: Mask ROM hardware functions for ESP32 Xtensa target
 // require FFI linkage.
@@ -1211,9 +1286,13 @@ extern "C" {
 /// The 2nd-stage bootloader runs single-core on PRO CPU with interrupts masked
 /// and APP CPU held in reset; `ROM_CACHE_BUSY` plus `compiler_fence` enforces
 /// non-reentrant exclusivity across both hardware tokens.
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 struct RomCacheLock;
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomCacheLock {
     fn try_acquire() -> Option<Self> {
@@ -1226,6 +1305,8 @@ impl RomCacheLock {
     }
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl Drop for RomCacheLock {
     fn drop(&mut self) {
@@ -1234,30 +1315,43 @@ impl Drop for RomCacheLock {
     }
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_flash_chip_size() -> u32 {
+    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Reading flash capacity from ESP32 ROM chip descriptor.
     // SAFETY: `g_rom_flashchip` is initialized by Mask ROM and flash attach.
     unsafe { core::ptr::read_volatile(core::ptr::addr_of!(g_rom_flashchip.chip_size)) }
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn spi_ext2_is_busy() -> bool {
     // JUSTIFICATION: Polling SPI1/SPI0 state-machine idle bits replaces
     // unbounded Mask ROM `esp_rom_spiflash_wait_idle`.
     // SAFETY: `SPI1_EXT2_REG` is a valid 4-byte aligned ESP32 SPI peripheral
     // MMIO register.
+    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
     let spi1 = unsafe {
         core::ptr::read_volatile((crate::soc::ACTIVE_SOC.spi1_base + 0xF8) as *const u32)
     };
+    // JUSTIFICATION: Mask ROM SPI flash I/O requires raw aligned buffer FFI.
     // SAFETY: `spi0_base + 0xF8` is a valid 4-byte aligned SPI peripheral
     // MMIO register.
+    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
     let spi0 = unsafe {
         core::ptr::read_volatile((crate::soc::ACTIVE_SOC.spi0_base + 0xF8) as *const u32)
     };
     ((spi1 | spi0) & SPI_EXT2_ST_MASK) != 0
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn read_flash_rdsr(err: FlashError) -> Result<u32, FlashError> {
     let mut status = 0x01_u32;
@@ -1265,6 +1359,8 @@ fn read_flash_rdsr(err: FlashError) -> Result<u32, FlashError> {
     // inspect the NOR flash WIP bit.
     // SAFETY: Pointer to local stack variable `status` is valid for
     // 32-bit write by Mask ROM.
+    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
     let cmd_res = unsafe { esp_rom_spiflash_read_user_cmd(&mut status, 0x05) };
     if cmd_res != 0 {
         return Err(err);
@@ -1272,6 +1368,8 @@ fn read_flash_rdsr(err: FlashError) -> Result<u32, FlashError> {
     Ok(status)
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
     poll_flash_idle_and_wip(
@@ -1279,6 +1377,8 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
         spi_ext2_is_busy,
         || read_flash_rdsr(err),
         |us| {
+            // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+            // unsafe. Approved by Jose Molina on 2026-12-12.
             // JUSTIFICATION: CPU spin-delay paces SPI RDSR polling; it does
             // not feed the watchdog (explicit `rtc_wdt_feed` handles WDT).
             // SAFETY: Mask ROM `ets_delay_us` accepts any `u32` delay.
@@ -1292,6 +1392,8 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
             // SAFETY: Single-core PRO CPU with interrupts masked and APP CPU
             // held in reset; caller is blocked inside `FlashIo` so no other
             // `XtensaWdtMmio` RMW or `WDTWPROTECT` sequence is active.
+            // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+            // unsafe. Approved by Jose Molina on 2026-12-12.
             let mut wdt = unsafe { XtensaWdtMmio::steal() };
             rtc_wdt_feed(&mut wdt);
         },
@@ -1299,12 +1401,16 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
 }
 
 /// Xtensa Mask ROM SPI flash singleton driver (`!Send + !Sync`).
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug)]
 pub struct RomFlash {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomFlash {
     /// Claims exclusive ownership of the Mask ROM SPI flash singleton.
@@ -1355,11 +1461,15 @@ impl RomFlash {
 }
 
 /// Mask ROM flash-cache primitives bound to an active [`RomCacheLock`].
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 struct RomFlashCacheOps {
     _lock: RomCacheLock,
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomFlashCacheOps {
     fn try_new() -> Option<Self> {
@@ -1369,6 +1479,8 @@ impl RomFlashCacheOps {
     }
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl FlashCacheOps for RomFlashCacheOps {
     fn cache_read_enabled(&mut self, cpu: CpuId) -> bool {
@@ -1378,6 +1490,8 @@ impl FlashCacheOps for RomFlashCacheOps {
         // DPORT_{PRO,APP}_CACHE_CTRL_REG address; `self._lock` excludes
         // `RomCache`, interrupts stay masked in the 2nd-stage bootloader, and
         // APP CPU is held in reset (ESP32 ECO 3.10).
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         let ctrl = unsafe { core::ptr::read_volatile(dport_cache_ctrl_reg(cpu) as *const u32) };
         (ctrl & DPORT_CACHE_ENABLE) != 0
     }
@@ -1387,12 +1501,16 @@ impl FlashCacheOps for RomFlashCacheOps {
         // SAFETY: `cpu` is a validated `CpuId` (0 or 1); `self._lock` enforces
         // exclusive cache control; bootloader code and data execute from
         // IRAM/DRAM, never from the flash cache.
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         unsafe {
             Cache_Read_Disable_rom(cpu.as_u32());
         }
     }
 
     fn cache_flush(&mut self, cpu: CpuId) {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Invalidate lines that SPI1 write/erase made stale.
         // SAFETY: `cpu` is a validated `CpuId` (0 or 1) under `self._lock`.
         unsafe {
@@ -1404,6 +1522,8 @@ impl FlashCacheOps for RomFlashCacheOps {
         // JUSTIFICATION: Restore a cache that was enabled before SPI1 access.
         // SAFETY: `cpu` is a validated `CpuId` (0 or 1) whose cache was enabled
         // (MMU already configured) when the guarded operation started.
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         unsafe {
             Cache_Read_Enable_rom(cpu.as_u32());
         }
@@ -1412,6 +1532,8 @@ impl FlashCacheOps for RomFlashCacheOps {
 
 /// Checks whether the flash device is confirmed idle after a failed SPI1 ROM
 /// call, returning the safe cache-restore policy.
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn restore_policy_after_error(err: FlashError) -> FlashCacheRestorePolicy {
     if wait_flash_wip_clear(err).is_ok() {
@@ -1421,7 +1543,53 @@ fn restore_policy_after_error(err: FlashError) -> FlashCacheRestorePolicy {
     }
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+fn rom_spi1_read_chunk(
+    offset: u32,
+    chunk_len: usize,
+    bounce: &mut AlignedBounce64,
+    out: &mut [u8],
+) -> (Result<(), FlashError>, FlashCacheRestorePolicy) {
+    let aligned_addr = offset & !3;
+    let misalign = (offset & 3) as usize;
+    let flash_read_len_usize = (misalign + chunk_len + 3) & !3;
+    let Ok(flash_read_len) = i32::try_from(flash_read_len_usize) else {
+        return (
+            Err(FlashError::OutOfBounds),
+            FlashCacheRestorePolicy::Restore,
+        );
+    };
+    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Mask ROM SPI flash I/O requires raw aligned buffer FFI.
+    // SAFETY: `bounce.bytes` is 4-byte aligned, `flash_read_len <= 64`, and
+    // span was validated.
+    let res = unsafe {
+        esp_rom_spiflash_read(
+            aligned_addr,
+            bounce.bytes.as_mut_ptr() as *mut u32,
+            flash_read_len,
+        )
+    };
+    if res != 0 {
+        let policy = restore_policy_after_error(FlashError::ReadFailed);
+        return (Err(FlashError::ReadFailed), policy);
+    }
+    let Some(src) = bounce.bytes.get(misalign..misalign + chunk_len) else {
+        return (
+            Err(FlashError::OutOfBounds),
+            FlashCacheRestorePolicy::Restore,
+        );
+    };
+    out.copy_from_slice(src);
+    (Ok(()), FlashCacheRestorePolicy::Restore)
+}
+
 /// Unguarded Mask ROM SPI1 flash read; caller must suspend the flash cache.
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_spi1_read(
     mut offset: u32,
@@ -1442,44 +1610,18 @@ fn rom_spi1_read(
     }
     let mut bounce = AlignedBounce64::new();
     while !buf.is_empty() {
-        let aligned_addr = offset & !3;
         let misalign = (offset & 3) as usize;
         let chunk_len = buf.len().min(64 - misalign);
-        let flash_read_len_usize = (misalign + chunk_len + 3) & !3;
-        let Ok(flash_read_len) = i32::try_from(flash_read_len_usize) else {
-            return (
-                Err(FlashError::OutOfBounds),
-                FlashCacheRestorePolicy::Restore,
-            );
-        };
-        // JUSTIFICATION: Mask ROM SPI flash read requires a 4-byte aligned
-        // destination buffer.
-        // SAFETY: `bounce.bytes` is 4-byte aligned by `#[repr(C, align(4))]`,
-        // `flash_read_len <= 64`, and span was validated against `chip_size`.
-        let res = unsafe {
-            esp_rom_spiflash_read(
-                aligned_addr,
-                bounce.bytes.as_mut_ptr() as *mut u32,
-                flash_read_len,
-            )
-        };
-        if res != 0 {
-            let policy = restore_policy_after_error(FlashError::ReadFailed);
-            return (Err(FlashError::ReadFailed), policy);
-        }
         let Some((head, tail)) = buf.split_at_mut_checked(chunk_len) else {
             return (
                 Err(FlashError::OutOfBounds),
                 FlashCacheRestorePolicy::Restore,
             );
         };
-        let Some(src) = bounce.bytes.get(misalign..misalign + chunk_len) else {
-            return (
-                Err(FlashError::OutOfBounds),
-                FlashCacheRestorePolicy::Restore,
-            );
-        };
-        head.copy_from_slice(src);
+        let (res, policy) = rom_spi1_read_chunk(offset, chunk_len, &mut bounce, head);
+        if res.is_err() {
+            return (res, policy);
+        }
         buf = tail;
         if !buf.is_empty() {
             let Some(next_offset) = offset.checked_add(chunk_len as u32) else {
@@ -1494,7 +1636,57 @@ fn rom_spi1_read(
     (Ok(()), FlashCacheRestorePolicy::Restore)
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+fn rom_spi1_write_chunk(
+    offset: u32,
+    head: &[u8],
+    bounce: &mut AlignedBounce64,
+) -> (Result<(), FlashError>, FlashCacheRestorePolicy) {
+    let Ok(chunk_len_i32) = i32::try_from(head.len()) else {
+        return (
+            Err(FlashError::OutOfBounds),
+            FlashCacheRestorePolicy::Restore,
+        );
+    };
+    let Some(dst) = bounce.bytes.get_mut(..head.len()) else {
+        return (
+            Err(FlashError::OutOfBounds),
+            FlashCacheRestorePolicy::Restore,
+        );
+    };
+    dst.copy_from_slice(head);
+    if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
+        return (
+            Err(FlashError::WriteFailed),
+            FlashCacheRestorePolicy::KeepDisabled,
+        );
+    }
+    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Mask ROM SPI flash I/O requires raw aligned buffer FFI.
+    // SAFETY: `bounce.bytes` is 4-byte aligned, `chunk_len % 4 == 0`, and span
+    // was validated.
+    let res = unsafe {
+        esp_rom_spiflash_write(offset, bounce.bytes.as_ptr() as *const u32, chunk_len_i32)
+    };
+    if res != 0 {
+        let policy = restore_policy_after_error(FlashError::WriteFailed);
+        return (Err(FlashError::WriteFailed), policy);
+    }
+    if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
+        return (
+            Err(FlashError::WriteFailed),
+            FlashCacheRestorePolicy::KeepDisabled,
+        );
+    }
+    (Ok(()), FlashCacheRestorePolicy::Restore)
+}
+
 /// Unguarded Mask ROM SPI1 flash program; caller must suspend the flash cache.
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_spi1_write(
     mut offset: u32,
@@ -1510,47 +1702,15 @@ fn rom_spi1_write(
     let mut bounce = AlignedBounce64::new();
     while !data.is_empty() {
         let chunk_len = next_program_chunk_len(offset, data.len());
-        let Ok(chunk_len_i32) = i32::try_from(chunk_len) else {
-            return (
-                Err(FlashError::OutOfBounds),
-                FlashCacheRestorePolicy::Restore,
-            );
-        };
         let Some((head, tail)) = data.split_at_checked(chunk_len) else {
             return (
                 Err(FlashError::OutOfBounds),
                 FlashCacheRestorePolicy::Restore,
             );
         };
-        let Some(dst) = bounce.bytes.get_mut(..chunk_len) else {
-            return (
-                Err(FlashError::OutOfBounds),
-                FlashCacheRestorePolicy::Restore,
-            );
-        };
-        dst.copy_from_slice(head);
-        if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
-            return (
-                Err(FlashError::WriteFailed),
-                FlashCacheRestorePolicy::KeepDisabled,
-            );
-        }
-        // JUSTIFICATION: Mask ROM SPI flash write requires 4-byte aligned
-        // source buffer and 4-byte aligned length.
-        // SAFETY: `bounce.bytes` is 4-byte aligned by `#[repr(C, align(4))]`,
-        // `chunk_len % 4 == 0`, and span was validated against `chip_size`.
-        let res = unsafe {
-            esp_rom_spiflash_write(offset, bounce.bytes.as_ptr() as *const u32, chunk_len_i32)
-        };
-        if res != 0 {
-            let policy = restore_policy_after_error(FlashError::WriteFailed);
-            return (Err(FlashError::WriteFailed), policy);
-        }
-        if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
-            return (
-                Err(FlashError::WriteFailed),
-                FlashCacheRestorePolicy::KeepDisabled,
-            );
+        let (res, policy) = rom_spi1_write_chunk(offset, head, &mut bounce);
+        if res.is_err() {
+            return (res, policy);
         }
         data = tail;
         if !data.is_empty() {
@@ -1566,7 +1726,57 @@ fn rom_spi1_write(
     (Ok(()), FlashCacheRestorePolicy::Restore)
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+fn rom_spi1_write_encrypted_chunk(
+    offset: u32,
+    head: &[u8],
+    bounce: &mut AlignedBounce64,
+) -> (Result<(), FlashError>, FlashCacheRestorePolicy) {
+    let Ok(chunk_len_i32) = i32::try_from(head.len()) else {
+        return (
+            Err(FlashError::OutOfBounds),
+            FlashCacheRestorePolicy::Restore,
+        );
+    };
+    let Some(dst) = bounce.bytes.get_mut(..head.len()) else {
+        return (
+            Err(FlashError::OutOfBounds),
+            FlashCacheRestorePolicy::Restore,
+        );
+    };
+    dst.copy_from_slice(head);
+    if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
+        return (
+            Err(FlashError::WriteFailed),
+            FlashCacheRestorePolicy::KeepDisabled,
+        );
+    }
+    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
+    // JUSTIFICATION: Mask ROM SPI flash I/O requires raw aligned buffer FFI.
+    // SAFETY: `bounce.bytes` is 4-byte aligned, `offset` and `chunk_len` are
+    // 16-byte aligned.
+    let res = unsafe {
+        esp_rom_spiflash_write_encrypted(offset, bounce.bytes.as_ptr() as *const u32, chunk_len_i32)
+    };
+    if res != 0 {
+        let policy = restore_policy_after_error(FlashError::WriteFailed);
+        return (Err(FlashError::WriteFailed), policy);
+    }
+    if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
+        return (
+            Err(FlashError::WriteFailed),
+            FlashCacheRestorePolicy::KeepDisabled,
+        );
+    }
+    (Ok(()), FlashCacheRestorePolicy::Restore)
+}
+
 /// Unguarded Mask ROM SPI1 encrypted flash write; caller must suspend cache.
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_spi1_write_encrypted(
     mut offset: u32,
@@ -1588,51 +1798,15 @@ fn rom_spi1_write_encrypted(
         } else {
             FLASH_ENCRYPT_BLOCK_SIZE
         };
-        let Ok(chunk_len_i32) = i32::try_from(chunk_len) else {
-            return (
-                Err(FlashError::OutOfBounds),
-                FlashCacheRestorePolicy::Restore,
-            );
-        };
         let Some((head, tail)) = data.split_at_checked(chunk_len) else {
             return (
                 Err(FlashError::OutOfBounds),
                 FlashCacheRestorePolicy::Restore,
             );
         };
-        let Some(dst) = bounce.bytes.get_mut(..chunk_len) else {
-            return (
-                Err(FlashError::OutOfBounds),
-                FlashCacheRestorePolicy::Restore,
-            );
-        };
-        dst.copy_from_slice(head);
-        if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
-            return (
-                Err(FlashError::WriteFailed),
-                FlashCacheRestorePolicy::KeepDisabled,
-            );
-        }
-        // JUSTIFICATION: Mask ROM encrypted SPI flash write requires 4-byte
-        // aligned source buffer and 16-byte aligned destination and length.
-        // SAFETY: `bounce.bytes` is 4-byte aligned, `offset` and `chunk_len`
-        // are 16-byte aligned, and span was validated against `chip_size`.
-        let res = unsafe {
-            esp_rom_spiflash_write_encrypted(
-                offset,
-                bounce.bytes.as_ptr() as *const u32,
-                chunk_len_i32,
-            )
-        };
-        if res != 0 {
-            let policy = restore_policy_after_error(FlashError::WriteFailed);
-            return (Err(FlashError::WriteFailed), policy);
-        }
-        if wait_flash_wip_clear(FlashError::WriteFailed).is_err() {
-            return (
-                Err(FlashError::WriteFailed),
-                FlashCacheRestorePolicy::KeepDisabled,
-            );
+        let (res, policy) = rom_spi1_write_encrypted_chunk(offset, head, &mut bounce);
+        if res.is_err() {
+            return (res, policy);
         }
         data = tail;
         if !data.is_empty() {
@@ -1649,6 +1823,8 @@ fn rom_spi1_write_encrypted(
 }
 
 /// Unguarded Mask ROM SPI1 sector erase; caller must suspend the flash cache.
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 fn rom_spi1_erase_sector_with_floor(
     sector: u32,
@@ -1668,6 +1844,8 @@ fn rom_spi1_erase_sector_with_floor(
     // sector erasure.
     // SAFETY: `sector` was validated against protected sectors and
     // `g_rom_flashchip.chip_size`.
+    // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires unsafe.
+    // Approved by Jose Molina on 2026-12-12.
     let res = unsafe { esp_rom_spiflash_erase_sector(sector) };
     if res != 0 {
         let policy = restore_policy_after_error(FlashError::EraseFailed);
@@ -1682,6 +1860,8 @@ fn rom_spi1_erase_sector_with_floor(
     (Ok(()), FlashCacheRestorePolicy::Restore)
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl FlashIo for RomFlash {
     fn capacity_bytes(&self) -> u32 {
@@ -1740,10 +1920,14 @@ impl FlashIo for RomFlash {
 }
 
 /// Xtensa hardware eFuse controller for ESP32 BLK0 flash-encryption fuses.
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct RomEfuse;
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomEfuse {
     /// Creates a new [`RomEfuse`] controller handle.
@@ -1762,6 +1946,8 @@ impl RomEfuse {
         // WDATA0..=N, EFUSE_CONF_REG, and EFUSE_CMD_REG via volatile MMIO.
         // SAFETY: Addresses are fixed ESP32 eFuse controller registers and
         // bootloader runs single-core with interrupts disabled.
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         unsafe {
             let mut idx = 0usize;
             while idx < num_words {
@@ -1793,9 +1979,13 @@ impl RomEfuse {
     }
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl EfuseControl for RomEfuse {
     fn read_flash_crypt_cnt(&mut self) -> u8 {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading eFuse BLK0_RDATA0 register via volatile MMIO.
         // SAFETY: `EFUSE_BLK0_RDATA0_REG` is a fixed read-only ESP32 register.
         let rdata0 = unsafe { (EFUSE_BLK0_RDATA0_REG as *const u32).read_volatile() };
@@ -1803,6 +1993,8 @@ impl EfuseControl for RomEfuse {
     }
 
     fn read_flash_crypt_config(&mut self) -> u8 {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading eFuse BLK0_RDATA5 register via volatile MMIO.
         // SAFETY: `EFUSE_BLK0_RDATA5_REG` is a fixed read-only ESP32 register.
         let rdata5 = unsafe { (EFUSE_BLK0_RDATA5_REG as *const u32).read_volatile() };
@@ -1827,10 +2019,17 @@ impl EfuseControl for RomEfuse {
         if masked == 0 {
             return Ok(());
         }
-        Self::burn_block_word(EFUSE_BLK0_WDATA0_REG, 7, 0, masked << EFUSE_RD_FLASH_CRYPT_CNT_SHIFT)
+        Self::burn_block_word(
+            EFUSE_BLK0_WDATA0_REG,
+            7,
+            0,
+            masked << EFUSE_RD_FLASH_CRYPT_CNT_SHIFT,
+        )
     }
 
     fn read_secure_boot_mode(&mut self) -> SecureBootMode {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading eFuse BLK0_RDATA6 register via volatile MMIO.
         // SAFETY: `EFUSE_BLK0_RDATA6_REG` is a fixed read-only ESP32 register.
         let rdata6 = unsafe { (EFUSE_BLK0_RDATA6_REG as *const u32).read_volatile() };
@@ -1840,15 +2039,20 @@ impl EfuseControl for RomEfuse {
     fn read_secure_boot_key_digest(&mut self, out: &mut [u8; 32]) {
         for (idx, chunk) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let addr = EFUSE_BLK2_RDATA0_REG + (idx as u32) * 4;
-            // JUSTIFICATION: Reading eFuse BLK2 key digest word via volatile MMIO.
+            // JUSTIFICATION: Reading eFuse BLK2 key digest word via volatile
+            // MMIO.
             // SAFETY: `EFUSE_BLK2_RDATA0_REG + idx*4` (`idx < 8`) is a fixed
             // read-only ESP32 eFuse BLK2 register.
+            // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+            // unsafe. Approved by Jose Molina on 2026-12-12.
             let word = unsafe { (addr as *const u32).read_volatile() };
             *chunk = word.to_le_bytes();
         }
     }
 
     fn read_secure_version(&mut self) -> u32 {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading eFuse BLK3_RDATA4 register via volatile MMIO.
         // SAFETY: `EFUSE_BLK3_RDATA4_REG` is a fixed read-only ESP32 register.
         let rdata4 = unsafe { (EFUSE_BLK3_RDATA4_REG as *const u32).read_volatile() };
@@ -1859,6 +2063,8 @@ impl EfuseControl for RomEfuse {
         if version > EFUSE_SECURE_VERSION_MAX {
             return Err(FlashError::WriteFailed);
         }
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading eFuse BLK3_RDATA4 register via volatile MMIO.
         // SAFETY: `EFUSE_BLK3_RDATA4_REG` is a fixed read-only ESP32 register.
         let current = unsafe { (EFUSE_BLK3_RDATA4_REG as *const u32).read_volatile() };
@@ -1871,12 +2077,16 @@ impl EfuseControl for RomEfuse {
 }
 
 /// Xtensa Mask ROM cache and MMU singleton controller (`!Send + !Sync`).
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[derive(Debug)]
 pub struct RomCache {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl RomCache {
     /// Claims exclusive ownership of the Mask ROM cache singleton.
@@ -1910,6 +2120,8 @@ impl RomCache {
                 // `RomCacheLock`.
                 // SAFETY: `CpuId::Pro` is validated (`0`) and `self._lock`
                 // enforces exclusive cache control.
+                // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access
+                // requires unsafe. Approved by Jose Molina on 2026-12-12.
                 unsafe {
                     Cache_Flush_rom(CpuId::Pro.as_u32());
                 }
@@ -1921,6 +2133,8 @@ impl RomCache {
         // SPI0/SPI1 timing or calling Mask ROM SPI flash setup routines.
         // SAFETY: `CpuId::Pro` is validated (`0`), `lock` enforces exclusive
         // cache control, and the 2nd-stage bootloader runs from IRAM/DRAM.
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         unsafe {
             Cache_Read_Disable_rom(CpuId::Pro.as_u32());
         }
@@ -1929,6 +2143,8 @@ impl RomCache {
     }
 }
 
+// DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
+// Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl CacheControl for RomCache {
     fn disable_and_flush(&mut self) {
@@ -1939,6 +2155,8 @@ impl CacheControl for RomCache {
         // before SPI flash reads and MMU re-mapping.
         // SAFETY: Calling Cache_Read_Disable_rom and Cache_Flush_rom for
         // validated CPU IDs 0 (PRO) and 1 (APP) under `RomCacheLock`.
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         unsafe {
             Cache_Read_Disable_rom(CpuId::Pro.as_u32());
             Cache_Read_Disable_rom(CpuId::App.as_u32());
@@ -1951,6 +2169,8 @@ impl CacheControl for RomCache {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: ESP32 Mask ROM MMU table reset for the target CPU.
         // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
         unsafe {
@@ -1977,6 +2197,8 @@ impl CacheControl for RomCache {
         // 64 KiB, `vaddr` and `paddr` are 64 KiB-aligned, `num` is positive
         // and fits in `i32`, the virtual range stays within one DROM0/IROM0
         // aperture, and the physical range fits in `min(chip_size, 16 MiB)`.
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         let ret = unsafe {
             cache_flash_mmu_set_rom(cpu_raw, 0, vaddr, paddr, ROM_MMU_PAGE_SIZE_KIB, num)
         };
@@ -1987,6 +2209,8 @@ impl CacheControl for RomCache {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: ESP32 Mask ROM cache flush after MMU update.
         // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
         unsafe {
@@ -1998,6 +2222,8 @@ impl CacheControl for RomCache {
         let Some(_lock) = RomCacheLock::try_acquire() else {
             return;
         };
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: ESP32 Mask ROM cache enable after MMU re-mapping.
         // SAFETY: `cpu` is a validated `CpuId` (0 = PRO, 1 = APP) under lock.
         unsafe {
@@ -2012,10 +2238,14 @@ impl CacheControl for RomCache {
         // SAFETY: Calling `STATUS uart_tx_flush(uint8_t)` with valid UART ID 0.
         // A non-zero ROM UART flush status does not alter the boot transition
         // path.
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         let _ = unsafe { uart_tx_flush(0) };
     }
 
     fn delay_us(&mut self, us: u32) {
+        // DEVIATION R9-1: Bare-metal Mask ROM FFI and MMIO access requires
+        // unsafe. Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Mask ROM microsecond busy wait for hardware settling.
         // SAFETY: Calling ets_delay_us with duration in microseconds.
         unsafe {

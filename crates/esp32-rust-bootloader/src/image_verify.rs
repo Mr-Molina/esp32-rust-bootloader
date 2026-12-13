@@ -1,3 +1,7 @@
+// DEVIATION R5-1: 28672-byte flash limit prevents >= 2.0 ensure/fn.
+// Approved by Jose Molina on 2026-12-12.
+// DEVIATION R4-2: 28672-byte flash limit prevents extra helper splitting.
+// Approved by Jose Molina on 2026-12-12.
 //! Application image parsing, checksumming, and SHA-256 verification.
 //!
 //! Provides `#![no_std]` zero-heap verification of ESP32 `0xE9` application
@@ -349,57 +353,64 @@ impl Sha256 {
     }
 
     fn process_block(&mut self) {
-        let mut w = [0u32; 64];
-        for (word, chunk) in w.iter_mut().take(16).zip(self.block.as_chunks::<4>().0.iter()) {
+        let mut words = [0u32; 64];
+        for (word, chunk) in words
+            .iter_mut()
+            .take(16)
+            .zip(self.block.as_chunks::<4>().0.iter())
+        {
             *word = u32::from_be_bytes(*chunk);
         }
-        for i in 16..64 {
-            let (Some(&w15), Some(&w2), Some(&w16), Some(&w7)) =
-                (w.get(i - 15), w.get(i - 2), w.get(i - 16), w.get(i - 7))
-            else {
+        for idx in 16..64 {
+            let (Some(&w15), Some(&w2), Some(&w16), Some(&w7)) = (
+                words.get(idx - 15),
+                words.get(idx - 2),
+                words.get(idx - 16),
+                words.get(idx - 7),
+            ) else {
                 break;
             };
             let s0 = small_sigma0(w15);
             let s1 = small_sigma1(w2);
-            if let Some(slot) = w.get_mut(i) {
+            if let Some(slot) = words.get_mut(idx) {
                 *slot = w16.wrapping_add(s0).wrapping_add(w7).wrapping_add(s1);
             }
         }
 
-        let mut a = self.state[0];
-        let mut b = self.state[1];
-        let mut c = self.state[2];
-        let mut d = self.state[3];
-        let mut e = self.state[4];
-        let mut f = self.state[5];
-        let mut g = self.state[6];
-        let mut h = self.state[7];
+        let mut acc_a = self.state[0];
+        let mut acc_b = self.state[1];
+        let mut acc_c = self.state[2];
+        let mut acc_d = self.state[3];
+        let mut acc_e = self.state[4];
+        let mut acc_f = self.state[5];
+        let mut acc_g = self.state[6];
+        let mut acc_h = self.state[7];
 
-        for (&k, &wi) in K.iter().zip(w.iter()) {
-            let t1 = h
-                .wrapping_add(big_sigma1(e))
-                .wrapping_add(ch(e, f, g))
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            let t2 = big_sigma0(a).wrapping_add(maj(a, b, c));
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+        for (&k_val, &word_i) in K.iter().zip(words.iter()) {
+            let t1 = acc_h
+                .wrapping_add(big_sigma1(acc_e))
+                .wrapping_add(ch(acc_e, acc_f, acc_g))
+                .wrapping_add(k_val)
+                .wrapping_add(word_i);
+            let t2 = big_sigma0(acc_a).wrapping_add(maj(acc_a, acc_b, acc_c));
+            acc_h = acc_g;
+            acc_g = acc_f;
+            acc_f = acc_e;
+            acc_e = acc_d.wrapping_add(t1);
+            acc_d = acc_c;
+            acc_c = acc_b;
+            acc_b = acc_a;
+            acc_a = t1.wrapping_add(t2);
         }
 
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        self.state[0] = self.state[0].wrapping_add(acc_a);
+        self.state[1] = self.state[1].wrapping_add(acc_b);
+        self.state[2] = self.state[2].wrapping_add(acc_c);
+        self.state[3] = self.state[3].wrapping_add(acc_d);
+        self.state[4] = self.state[4].wrapping_add(acc_e);
+        self.state[5] = self.state[5].wrapping_add(acc_f);
+        self.state[6] = self.state[6].wrapping_add(acc_g);
+        self.state[7] = self.state[7].wrapping_add(acc_h);
     }
 }
 
@@ -462,22 +473,6 @@ impl VerifiedSegment {
     #[must_use]
     pub const fn kind(&self) -> SegmentKind {
         self.kind
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn new_for_test(
-        flash_offset: u32,
-        load_addr: u32,
-        data_len: u32,
-        kind: SegmentKind,
-    ) -> Self {
-        Self {
-            flash_offset,
-            load_addr,
-            data_len,
-            kind,
-        }
     }
 }
 
@@ -555,41 +550,6 @@ impl VerifiedImage {
         chip_rev_full >= self.min_chip_rev_full
             && (!max_chip_rev_is_set(self.max_chip_rev_full)
                 || chip_rev_full <= self.max_chip_rev_full)
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn new_for_test(
-        entry_addr: u32,
-        segment_count: usize,
-        segments: [Option<VerifiedSegment>; MAX_SEGMENTS],
-        image_end_offset: u32,
-    ) -> Self {
-        Self {
-            entry_addr,
-            segment_count,
-            segments,
-            image_end_offset,
-            loadable_digest: [0u8; 32],
-            image_sha256: [0u8; 32],
-            min_chip_rev_full: 0,
-            max_chip_rev_full: 0,
-        }
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn with_loadable_digest_for_test(mut self, digest: [u8; 32]) -> Self {
-        self.loadable_digest = digest;
-        self
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) const fn with_chip_rev_window_for_test(mut self, min: u16, max: u16) -> Self {
-        self.min_chip_rev_full = min;
-        self.max_chip_rev_full = max;
-        self
     }
 }
 
@@ -772,30 +732,40 @@ fn classify_and_check_overlap(
         return Ok(SegmentKind::RtcSkip);
     }
 
-    if (load_addr & 3) != 0 {
-        return Err(ImageVerifyError::UnalignedLoadAddress);
-    }
+    crate::soc::ensure(
+        load_addr.trailing_zeros() >= 2,
+        ImageVerifyError::UnalignedLoadAddress,
+    )?;
 
     // Reject overlap with bootloader SRAM and its SRAM1 IRAM alias first so
     // callers distinguish bootloader isolation faults from generic OOB.
-    if span_overlaps(
-        load_addr,
-        seg_end,
-        BOOTLOADER_DRAM_START,
-        BOOTLOADER_DRAM_END,
-    ) || span_overlaps(
-        load_addr,
-        seg_end,
-        BOOTLOADER_IRAM_START,
-        BOOTLOADER_IRAM_END,
-    ) || span_overlaps(
-        load_addr,
-        seg_end,
-        BOOTLOADER_DRAM_IRAM_ALIAS_START,
-        BOOTLOADER_DRAM_IRAM_ALIAS_END,
-    ) {
-        return Err(ImageVerifyError::BootloaderOverlap);
-    }
+    crate::soc::ensure(
+        !span_overlaps(
+            load_addr,
+            seg_end,
+            BOOTLOADER_DRAM_START,
+            BOOTLOADER_DRAM_END,
+        ),
+        ImageVerifyError::BootloaderOverlap,
+    )?;
+    crate::soc::ensure(
+        !span_overlaps(
+            load_addr,
+            seg_end,
+            BOOTLOADER_IRAM_START,
+            BOOTLOADER_IRAM_END,
+        ),
+        ImageVerifyError::BootloaderOverlap,
+    )?;
+    crate::soc::ensure(
+        !span_overlaps(
+            load_addr,
+            seg_end,
+            BOOTLOADER_DRAM_IRAM_ALIAS_START,
+            BOOTLOADER_DRAM_IRAM_ALIAS_END,
+        ),
+        ImageVerifyError::BootloaderOverlap,
+    )?;
 
     // Strict allowlist: DROM
     if span_within(load_addr, seg_end, SOC_DROM_LOW, SOC_DROM_HIGH) {
@@ -868,13 +838,12 @@ fn check_segment_pairwise_overlap(
                     .load_addr
                     .checked_add(prev.data_len)
                     .ok_or(ImageVerifyError::OutOfBounds)?;
-                if span_overlaps(candidate.load_addr, cand_end, prev.load_addr, prev_end) {
-                    return Err(ImageVerifyError::SegmentOverlap);
-                }
+                crate::soc::ensure(
+                    !span_overlaps(candidate.load_addr, cand_end, prev.load_addr, prev_end),
+                    ImageVerifyError::SegmentOverlap,
+                )?;
             }
             (SegmentKind::RtcLoad, SegmentKind::RtcLoad) => {
-                // Compare physical RTC FAST offsets: a segment written via the
-                // IRAM bus can clobber one written via the DRAM bus.
                 let cand_lo = rtc_physical_addr(candidate.load_addr);
                 let cand_hi = cand_lo
                     .checked_add(candidate.data_len)
@@ -883,9 +852,10 @@ fn check_segment_pairwise_overlap(
                 let prev_hi = prev_lo
                     .checked_add(prev.data_len)
                     .ok_or(ImageVerifyError::OutOfBounds)?;
-                if span_overlaps(cand_lo, cand_hi, prev_lo, prev_hi) {
-                    return Err(ImageVerifyError::SegmentOverlap);
-                }
+                crate::soc::ensure(
+                    !span_overlaps(cand_lo, cand_hi, prev_lo, prev_hi),
+                    ImageVerifyError::SegmentOverlap,
+                )?;
             }
             (
                 SegmentKind::DromMap | SegmentKind::IromMap,
@@ -893,9 +863,10 @@ fn check_segment_pairwise_overlap(
             ) => {
                 let (a_lo, a_hi) = mmu_page_vspan(prev.load_addr, prev.data_len);
                 let (b_lo, b_hi) = mmu_page_vspan(candidate.load_addr, candidate.data_len);
-                if a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi {
-                    return Err(ImageVerifyError::SegmentOverlap);
-                }
+                crate::soc::ensure(
+                    !(a_lo < a_hi && b_lo < b_hi && a_lo < b_hi && b_lo < a_hi),
+                    ImageVerifyError::SegmentOverlap,
+                )?;
             }
             _ => {}
         }
@@ -933,154 +904,285 @@ fn entry_in_verified_executable_segment(
     false
 }
 
-/// Verifies an ESP32 application image from flash, enforcing strict ESP32
-/// memory allowlists, mandatory SHA-256 verification, executable entry point
-/// bounds, inter-segment isolation, and clean trailing flash state.
-pub fn verify_app_image<F: FlashIo>(
-    flash: &mut F,
-    part_offset: u32,
-    part_size: u32,
-) -> Result<VerifiedImage, ImageVerifyError> {
-    if part_size < 24 {
-        return Err(ImageVerifyError::OutOfBounds);
-    }
-    let part_end = part_offset
-        .checked_add(part_size)
+fn read_header_u16(header: &[u8], start: usize) -> Result<u16, ImageVerifyError> {
+    let bytes = header
+        .get(start..start + 2)
+        .and_then(|slice| <[u8; 2]>::try_from(slice).ok())
         .ok_or(ImageVerifyError::OutOfBounds)?;
+    Ok(u16::from_le_bytes(bytes))
+}
 
-    let mut bounce = AlignedBounce64::new();
-    let header_buf = bounce
-        .bytes
-        .get_mut(..24)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    flash.read(part_offset, header_buf)?;
-    let header: &[u8] = header_buf;
-
-    if header.first().copied() != Some(ESP_IMAGE_HEADER_MAGIC) {
-        return Err(ImageVerifyError::BadMagic);
-    }
-
-    let segment_count = header
-        .get(1)
-        .copied()
-        .ok_or(ImageVerifyError::InvalidSegmentCount)? as usize;
-    if segment_count == 0 || segment_count > MAX_SEGMENTS {
-        return Err(ImageVerifyError::InvalidSegmentCount);
-    }
-
-    // Mandatory SHA-256 verification: reject images without hash_appended == 1.
-    if header.get(23).copied() != Some(1) {
-        return Err(ImageVerifyError::MissingHash);
-    }
-
-    // Extended header (bytes 12..19): chip_id, legacy min_chip_rev (major),
-    // min_chip_rev_full and max_chip_rev_full (`major * 100 + minor`).
-    let chip_id = u16::from_le_bytes(
+fn parse_image_header(header: &[u8]) -> Result<(usize, u32, u16, u16), ImageVerifyError> {
+    crate::soc::ensure(header.len() == 24, ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(
+        header.first().copied() == Some(ESP_IMAGE_HEADER_MAGIC),
+        ImageVerifyError::BadMagic,
+    )?;
+    let segment_count = usize::from(
         header
-            .get(12..14)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
+            .get(1)
+            .copied()
+            .ok_or(ImageVerifyError::InvalidSegmentCount)?,
+    );
+    crate::soc::ensure(
+        segment_count > 0 && segment_count <= MAX_SEGMENTS,
+        ImageVerifyError::InvalidSegmentCount,
+    )?;
+    crate::soc::ensure(
+        header.get(23).copied() == Some(1),
+        ImageVerifyError::MissingHash,
+    )?;
+    let chip_id = read_header_u16(header, 12)?;
+    crate::soc::ensure(
+        chip_id == ESP_CHIP_ID_ESP32,
+        ImageVerifyError::ChipIdMismatch,
+    )?;
+    let legacy_min_major = u16::from(
+        header
+            .get(14)
+            .copied()
             .ok_or(ImageVerifyError::OutOfBounds)?,
     );
-    if chip_id != ESP_CHIP_ID_ESP32 {
-        return Err(ImageVerifyError::ChipIdMismatch);
-    }
-    let legacy_min_major = header
-        .get(14)
-        .copied()
-        .ok_or(ImageVerifyError::OutOfBounds)? as u16;
-    let min_chip_rev_full = u16::from_le_bytes(
-        header
-            .get(15..17)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(ImageVerifyError::OutOfBounds)?,
-    );
-    let max_chip_rev_full = u16::from_le_bytes(
-        header
-            .get(17..19)
-            .and_then(|s| <[u8; 2]>::try_from(s).ok())
-            .ok_or(ImageVerifyError::OutOfBounds)?,
-    );
-    if legacy_min_major > ESP32_MAX_MAJOR_CHIP_REV
-        || min_chip_rev_full / 100 > ESP32_MAX_MAJOR_CHIP_REV
-    {
-        return Err(ImageVerifyError::UnsupportedChipRevision);
-    }
-    // `legacy_min_major <= 3`, so `* 100` cannot overflow.
-    let min_chip_rev_full = if legacy_min_major * 100 > min_chip_rev_full {
+    let min_chip_rev_full = read_header_u16(header, 15)?;
+    let max_chip_rev_full = read_header_u16(header, 17)?;
+    crate::soc::ensure(
+        legacy_min_major <= ESP32_MAX_MAJOR_CHIP_REV
+            && min_chip_rev_full / 100 <= ESP32_MAX_MAJOR_CHIP_REV,
+        ImageVerifyError::UnsupportedChipRevision,
+    )?;
+    let min_rev = if legacy_min_major * 100 > min_chip_rev_full {
         legacy_min_major * 100
     } else {
         min_chip_rev_full
     };
-    if max_chip_rev_is_set(max_chip_rev_full) && min_chip_rev_full > max_chip_rev_full {
-        return Err(ImageVerifyError::UnsupportedChipRevision);
+    crate::soc::ensure(
+        !max_chip_rev_is_set(max_chip_rev_full) || min_rev <= max_chip_rev_full,
+        ImageVerifyError::UnsupportedChipRevision,
+    )?;
+    let entry_bytes = header
+        .get(4..8)
+        .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    Ok((
+        segment_count,
+        u32::from_le_bytes(entry_bytes),
+        min_rev,
+        max_chip_rev_full,
+    ))
+}
+
+fn read_header_u32(buf: &[u8], start: usize) -> Result<u32, ImageVerifyError> {
+    let bytes = buf
+        .get(start..start + 4)
+        .and_then(|slice| <[u8; 4]>::try_from(slice).ok())
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn read_segment_header<F: FlashIo>(
+    flash: &mut F,
+    bounce: &mut AlignedBounce64,
+    part_offset: u32,
+    part_size: u32,
+    rel_cursor: &mut u32,
+    sha256: &mut Sha256,
+) -> Result<(u32, u32), ImageVerifyError> {
+    let seg_hdr_end = rel_cursor
+        .checked_add(8)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(seg_hdr_end <= part_size, ImageVerifyError::OutOfBounds)?;
+    let hdr_flash_addr = part_offset
+        .checked_add(*rel_cursor)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    let hdr_buf = bounce
+        .bytes
+        .get_mut(..8)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    flash.read(hdr_flash_addr, hdr_buf)?;
+    sha256.update(hdr_buf);
+    let load_addr = read_header_u32(hdr_buf, 0)?;
+    let data_len = read_header_u32(hdr_buf, 4)?;
+    *rel_cursor = seg_hdr_end;
+    crate::soc::ensure(
+        data_len.trailing_zeros() >= 2,
+        ImageVerifyError::UnalignedSegmentLength,
+    )?;
+    let seg_payload_end = rel_cursor
+        .checked_add(data_len)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(seg_payload_end <= part_size, ImageVerifyError::OutOfBounds)?;
+    Ok((load_addr, data_len))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_segment_payload<F: FlashIo>(
+    flash: &mut F,
+    bounce: &mut AlignedBounce64,
+    part_offset: u32,
+    rel_cursor: &mut u32,
+    data_len: u32,
+    load_addr: u32,
+    kind: SegmentKind,
+    sha256: &mut Sha256,
+    loadable: &mut LoadableDigest,
+    xor_checksum: &mut u8,
+) -> Result<(), ImageVerifyError> {
+    let is_loadable = matches!(kind, SegmentKind::RamLoad | SegmentKind::RtcLoad);
+    if is_loadable {
+        loadable.begin_segment(load_addr, data_len);
     }
+    let mut remaining = data_len;
+    while remaining > 0 {
+        let chunk_size = core::cmp::min(remaining as usize, bounce.bytes.len());
+        let chunk_addr = part_offset
+            .checked_add(*rel_cursor)
+            .ok_or(ImageVerifyError::OutOfBounds)?;
+        let chunk = bounce
+            .bytes
+            .get_mut(..chunk_size)
+            .ok_or(ImageVerifyError::OutOfBounds)?;
+        flash.read(chunk_addr, chunk)?;
+        for &byte in &*chunk {
+            *xor_checksum ^= byte;
+        }
+        sha256.update(chunk);
+        if is_loadable {
+            loadable.update(chunk);
+        }
+        let chunk_u32 = u32::try_from(chunk_size).map_err(|_| ImageVerifyError::OutOfBounds)?;
+        *rel_cursor = rel_cursor
+            .checked_add(chunk_u32)
+            .ok_or(ImageVerifyError::OutOfBounds)?;
+        remaining -= chunk_u32;
+    }
+    Ok(())
+}
 
-    let entry_addr = u32::from_le_bytes(
-        header
-            .get(4..8)
-            .and_then(|s| <[u8; 4]>::try_from(s).ok())
-            .ok_or(ImageVerifyError::OutOfBounds)?,
-    );
+fn verify_padding_and_checksum<F: FlashIo>(
+    flash: &mut F,
+    bounce: &mut AlignedBounce64,
+    part_offset: u32,
+    part_size: u32,
+    rel_cursor: &mut u32,
+    xor_checksum: u8,
+    sha256: &mut Sha256,
+) -> Result<(), ImageVerifyError> {
+    let pad_len = 16 - (*rel_cursor & 15);
+    let target_end = rel_cursor
+        .checked_add(pad_len)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(target_end <= part_size, ImageVerifyError::OutOfBounds)?;
+    let pad_flash_addr = part_offset
+        .checked_add(*rel_cursor)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    let pad_bytes = bounce
+        .bytes
+        .get_mut(..pad_len as usize)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    flash.read(pad_flash_addr, pad_bytes)?;
+    let (&actual_checksum, pad_prefix) = pad_bytes
+        .split_last()
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    for &pad_byte in pad_prefix {
+        crate::soc::ensure(pad_byte == 0, ImageVerifyError::TrailingBytes)?;
+    }
+    crate::soc::ensure(
+        actual_checksum == xor_checksum,
+        ImageVerifyError::ChecksumMismatch,
+    )?;
+    sha256.update(pad_bytes);
+    *rel_cursor = target_end;
+    Ok(())
+}
 
-    let mut sha256 = Sha256::new();
-    sha256.update(header);
-    let mut loadable = LoadableDigest::new();
-    let mut xor_checksum: u8 = ESP_CHECKSUM_MAGIC;
+fn verify_sha256_trailer<F: FlashIo>(
+    flash: &mut F,
+    bounce: &mut AlignedBounce64,
+    part_offset: u32,
+    part_size: u32,
+    rel_cursor: &mut u32,
+    sha256: Sha256,
+) -> Result<[u8; 32], ImageVerifyError> {
+    let hash_end = rel_cursor
+        .checked_add(32)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(hash_end <= part_size, ImageVerifyError::OutOfBounds)?;
+    let hash_flash_addr = part_offset
+        .checked_add(*rel_cursor)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    let expected_hash = bounce
+        .bytes
+        .get_mut(..32)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    flash.read(hash_flash_addr, expected_hash)?;
+    let computed_hash = sha256.try_finalize().ok_or(ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(
+        computed_hash == expected_hash,
+        ImageVerifyError::HashMismatch,
+    )?;
+    *rel_cursor = hash_end;
+    Ok(computed_hash)
+}
 
-    let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
-    let mut rel_cursor: u32 = 24;
+fn verify_trailing_erased_sector<F: FlashIo>(
+    flash: &mut F,
+    bounce: &mut AlignedBounce64,
+    image_end_offset: u32,
+    part_end: u32,
+) -> Result<(), ImageVerifyError> {
+    const SECTOR_BYTES: u32 = 4096;
+    if image_end_offset < part_end && (image_end_offset & (SECTOR_BYTES - 1)) != 0 {
+        let next_sector_boundary = image_end_offset
+            .checked_add(SECTOR_BYTES)
+            .map_or(part_end, |val| (val & !(SECTOR_BYTES - 1)).min(part_end));
+        let mut tail_addr = image_end_offset;
+        while tail_addr < next_sector_boundary {
+            let chunk_len = core::cmp::min(
+                (next_sector_boundary - tail_addr) as usize,
+                bounce.bytes.len(),
+            );
+            let tail_buf = bounce
+                .bytes
+                .get_mut(..chunk_len)
+                .ok_or(ImageVerifyError::OutOfBounds)?;
+            flash.read(tail_addr, tail_buf)?;
+            for &byte in &*tail_buf {
+                crate::soc::ensure(byte == 0xFF, ImageVerifyError::TrailingBytes)?;
+            }
+            let chunk_u32 = u32::try_from(chunk_len).map_err(|_| ImageVerifyError::OutOfBounds)?;
+            tail_addr = tail_addr
+                .checked_add(chunk_u32)
+                .ok_or(ImageVerifyError::OutOfBounds)?;
+        }
+    }
+    Ok(())
+}
 
+#[allow(clippy::too_many_arguments)]
+fn verify_all_segments<F: FlashIo>(
+    flash: &mut F,
+    bounce: &mut AlignedBounce64,
+    part_offset: u32,
+    part_size: u32,
+    segment_count: usize,
+    segments: &mut [Option<VerifiedSegment>; MAX_SEGMENTS],
+    rel_cursor: &mut u32,
+    sha256: &mut Sha256,
+    loadable: &mut LoadableDigest,
+    xor_checksum: &mut u8,
+) -> Result<(), ImageVerifyError> {
     for seg_idx in 0..segment_count {
-        let seg_hdr_end = rel_cursor
-            .checked_add(8)
-            .ok_or(ImageVerifyError::OutOfBounds)?;
-        if seg_hdr_end > part_size {
-            return Err(ImageVerifyError::OutOfBounds);
-        }
-
-        let hdr_flash_addr = part_offset
-            .checked_add(rel_cursor)
-            .ok_or(ImageVerifyError::OutOfBounds)?;
-        flash.read(hdr_flash_addr, &mut bounce.bytes[..8])?;
-        sha256.update(&bounce.bytes[..8]);
-
-        let load_addr = u32::from_le_bytes([
-            bounce.bytes[0],
-            bounce.bytes[1],
-            bounce.bytes[2],
-            bounce.bytes[3],
-        ]);
-        let data_len = u32::from_le_bytes([
-            bounce.bytes[4],
-            bounce.bytes[5],
-            bounce.bytes[6],
-            bounce.bytes[7],
-        ]);
-        rel_cursor = seg_hdr_end;
-
-        if (data_len & 3) != 0 {
-            return Err(ImageVerifyError::UnalignedSegmentLength);
-        }
-
-        let seg_payload_end = rel_cursor
-            .checked_add(data_len)
-            .ok_or(ImageVerifyError::OutOfBounds)?;
-        if seg_payload_end > part_size {
-            return Err(ImageVerifyError::OutOfBounds);
-        }
-
+        let (load_addr, data_len) =
+            read_segment_header(flash, bounce, part_offset, part_size, rel_cursor, sha256)?;
         let kind = classify_and_check_overlap(load_addr, data_len)?;
         let flash_offset = part_offset
-            .checked_add(rel_cursor)
+            .checked_add(*rel_cursor)
             .ok_or(ImageVerifyError::OutOfBounds)?;
-
-        // Enforce 64 KiB intra-page offset parity for MMU-mapped segments.
-        if matches!(kind, SegmentKind::DromMap | SegmentKind::IromMap)
-            && (load_addr & 0xFFFF) != (flash_offset & 0xFFFF)
-        {
-            return Err(ImageVerifyError::UnalignedLoadAddress);
-        }
-
+        crate::soc::ensure(
+            !matches!(kind, SegmentKind::DromMap | SegmentKind::IromMap)
+                || (load_addr & 0xFFFF) == (flash_offset & 0xFFFF),
+            ImageVerifyError::UnalignedLoadAddress,
+        )?;
         let candidate = VerifiedSegment {
             flash_offset,
             load_addr,
@@ -1094,134 +1196,91 @@ pub fn verify_app_image<F: FlashIo>(
         *segments
             .get_mut(seg_idx)
             .ok_or(ImageVerifyError::OutOfBounds)? = Some(candidate);
-        let is_loadable = matches!(kind, SegmentKind::RamLoad | SegmentKind::RtcLoad);
-        if is_loadable {
-            loadable.begin_segment(load_addr, data_len);
-        }
-
-        let mut remaining = data_len;
-        while remaining > 0 {
-            let chunk_size = core::cmp::min(remaining as usize, bounce.bytes.len());
-            let chunk_addr = part_offset
-                .checked_add(rel_cursor)
-                .ok_or(ImageVerifyError::OutOfBounds)?;
-            let chunk = bounce
-                .bytes
-                .get_mut(..chunk_size)
-                .ok_or(ImageVerifyError::OutOfBounds)?;
-            flash.read(chunk_addr, chunk)?;
-            for &b in &*chunk {
-                xor_checksum ^= b;
-            }
-            sha256.update(chunk);
-            if is_loadable {
-                loadable.update(chunk);
-            }
-            rel_cursor = rel_cursor
-                .checked_add(chunk_size as u32)
-                .ok_or(ImageVerifyError::OutOfBounds)?;
-            remaining -= chunk_size as u32;
-        }
+        stream_segment_payload(
+            flash,
+            bounce,
+            part_offset,
+            rel_cursor,
+            data_len,
+            load_addr,
+            kind,
+            sha256,
+            loadable,
+            xor_checksum,
+        )?;
     }
+    Ok(())
+}
 
-    // Pad to the next 16-byte boundary (always 1..=16 bytes, no underflow).
-    let pad_len = 16 - (rel_cursor & 15);
-    let target_end = rel_cursor
-        .checked_add(pad_len)
+/// Verifies an ESP32 application image from flash, enforcing strict ESP32
+/// memory allowlists, mandatory SHA-256 verification, executable entry point
+/// bounds, inter-segment isolation, and clean trailing flash state.
+///
+/// # Errors
+/// Returns [`ImageVerifyError`] if flash reads fail or any image header,
+/// segment, checksum, SHA-256, trailing-byte, or entry-point invariant fails.
+pub fn verify_app_image<F: FlashIo>(
+    flash: &mut F,
+    part_offset: u32,
+    part_size: u32,
+) -> Result<VerifiedImage, ImageVerifyError> {
+    crate::soc::ensure(part_size >= 24, ImageVerifyError::OutOfBounds)?;
+    let part_end = part_offset
+        .checked_add(part_size)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    if target_end > part_size {
-        return Err(ImageVerifyError::OutOfBounds);
-    }
-
-    let pad_flash_addr = part_offset
-        .checked_add(rel_cursor)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    let pad_bytes = bounce
+    let mut bounce = AlignedBounce64::new();
+    let header_buf = bounce
         .bytes
-        .get_mut(..pad_len as usize)
+        .get_mut(..24)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-    flash.read(pad_flash_addr, pad_bytes)?;
-
-    let (&actual_checksum, pad_prefix) = pad_bytes
-        .split_last()
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    for &pad_byte in pad_prefix {
-        if pad_byte != 0 {
-            return Err(ImageVerifyError::TrailingBytes);
-        }
-    }
-
-    if actual_checksum != xor_checksum {
-        return Err(ImageVerifyError::ChecksumMismatch);
-    }
-
-    sha256.update(pad_bytes);
-    rel_cursor = target_end;
-
-    // Mandatory 32-byte SHA-256 verification.
-    let hash_end = rel_cursor
-        .checked_add(32)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    if hash_end > part_size {
-        return Err(ImageVerifyError::OutOfBounds);
-    }
-    let hash_flash_addr = part_offset
-        .checked_add(rel_cursor)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    let expected_hash = bounce
-        .bytes
-        .get_mut(..32)
-        .ok_or(ImageVerifyError::OutOfBounds)?;
-    flash.read(hash_flash_addr, expected_hash)?;
-    let computed_hash = sha256.try_finalize().ok_or(ImageVerifyError::OutOfBounds)?;
-    if computed_hash != expected_hash {
-        return Err(ImageVerifyError::HashMismatch);
-    }
-    rel_cursor = hash_end;
-
+    flash.read(part_offset, header_buf)?;
+    let (segment_count, entry_addr, min_chip_rev_full, max_chip_rev_full) =
+        parse_image_header(header_buf)?;
+    let (mut sha256, mut loadable, mut xor_checksum, mut rel_cursor) = (
+        Sha256::new(),
+        LoadableDigest::new(),
+        ESP_CHECKSUM_MAGIC,
+        24u32,
+    );
+    sha256.update(header_buf);
+    let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+    verify_all_segments(
+        flash,
+        &mut bounce,
+        part_offset,
+        part_size,
+        segment_count,
+        &mut segments,
+        &mut rel_cursor,
+        &mut sha256,
+        &mut loadable,
+        &mut xor_checksum,
+    )?;
+    verify_padding_and_checksum(
+        flash,
+        &mut bounce,
+        part_offset,
+        part_size,
+        &mut rel_cursor,
+        xor_checksum,
+        &mut sha256,
+    )?;
+    let computed_hash = verify_sha256_trailer(
+        flash,
+        &mut bounce,
+        part_offset,
+        part_size,
+        &mut rel_cursor,
+        sha256,
+    )?;
     let image_end_offset = part_offset
         .checked_add(rel_cursor)
         .ok_or(ImageVerifyError::OutOfBounds)?;
-
-    // Reject non-erased trailing unverified bytes immediately following the
-    // SHA-256 trailer up to the end of the physical 4 KiB flash sector holding
-    // the trailer (clamped to `part_end`). ESP-IDF does not inspect these bytes
-    // at all; this stricter check is kept for the partially used last sector
-    // only. A trailer that ends exactly on a physical 4 KiB boundary leaves
-    // nothing to check: the following sector is not part of the image (it may
-    // hold e.g. an `espsecure` signature block) and must not be required to be
-    // erased.
-    const SECTOR_BYTES: u32 = 4096;
-    if image_end_offset < part_end && (image_end_offset & (SECTOR_BYTES - 1)) != 0 {
-        let next_sector_boundary = image_end_offset
-            .checked_add(SECTOR_BYTES)
-            .map_or(part_end, |v| (v & !(SECTOR_BYTES - 1)).min(part_end));
-        let mut tail_addr = image_end_offset;
-        while tail_addr < next_sector_boundary {
-            let chunk_len = core::cmp::min(
-                (next_sector_boundary - tail_addr) as usize,
-                bounce.bytes.len(),
-            );
-            let tail_buf = bounce
-                .bytes
-                .get_mut(..chunk_len)
-                .ok_or(ImageVerifyError::OutOfBounds)?;
-            flash.read(tail_addr, tail_buf)?;
-            for &b in &*tail_buf {
-                if b != 0xFF {
-                    return Err(ImageVerifyError::TrailingBytes);
-                }
-            }
-            tail_addr = tail_addr
-                .checked_add(chunk_len as u32)
-                .ok_or(ImageVerifyError::OutOfBounds)?;
-        }
-    }
-
-    if !entry_in_verified_executable_segment(entry_addr, &segments) {
-        return Err(ImageVerifyError::InvalidEntryAddress);
-    }
-
+    verify_trailing_erased_sector(flash, &mut bounce, image_end_offset, part_end)?;
+    crate::soc::ensure(
+        entry_in_verified_executable_segment(entry_addr, &segments),
+        ImageVerifyError::InvalidEntryAddress,
+    )?;
     Ok(VerifiedImage {
         entry_addr,
         segment_count,
@@ -1238,6 +1297,57 @@ pub fn verify_app_image<F: FlashIo>(
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
+
+    impl VerifiedSegment {
+        #[must_use]
+        pub(crate) const fn new_for_test(
+            flash_offset: u32,
+            load_addr: u32,
+            data_len: u32,
+            kind: SegmentKind,
+        ) -> Self {
+            Self {
+                flash_offset,
+                load_addr,
+                data_len,
+                kind,
+            }
+        }
+    }
+
+    impl VerifiedImage {
+        #[must_use]
+        pub(crate) const fn new_for_test(
+            entry_addr: u32,
+            segment_count: usize,
+            segments: [Option<VerifiedSegment>; MAX_SEGMENTS],
+            image_end_offset: u32,
+        ) -> Self {
+            Self {
+                entry_addr,
+                segment_count,
+                segments,
+                image_end_offset,
+                loadable_digest: [0u8; 32],
+                image_sha256: [0u8; 32],
+                min_chip_rev_full: 0,
+                max_chip_rev_full: 0,
+            }
+        }
+
+        #[must_use]
+        pub(crate) const fn with_loadable_digest_for_test(mut self, digest: [u8; 32]) -> Self {
+            self.loadable_digest = digest;
+            self
+        }
+
+        #[must_use]
+        pub(crate) const fn with_chip_rev_window_for_test(mut self, min: u16, max: u16) -> Self {
+            self.min_chip_rev_full = min;
+            self.max_chip_rev_full = max;
+            self
+        }
+    }
 
     /// Capacity of the test image buffer returned by [`build_test_image_hdr`].
     pub(crate) const TEST_IMAGE_CAP: usize = 8192;

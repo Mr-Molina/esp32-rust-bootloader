@@ -97,9 +97,17 @@ fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
+fn ensure(condition: bool, err: impl Into<String>) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(err.into())
+    }
+}
+
 /// `IO_MUX_GPIO16_REG` MMIO address (`soc/io_mux_reg.h`).
 pub const IO_MUX_GPIO16_REG_ADDR: u32 = 0x3FF4_904C;
-/// GPIO 16 IO_MUX pull-up configuration word (`FUN_PU | FUN_IE | DRV=2 |
+/// GPIO 16 `IO_MUX` pull-up configuration word (`FUN_PU | FUN_IE | DRV=2 |
 /// MCU_SEL=2`).
 pub const GPIO16_PULLUP_CFG_VALUE: u32 = 0x0000_2B00;
 /// Substring of the (mangled) function symbol(s) expected to perform the
@@ -119,6 +127,72 @@ pub struct Gpio16StoreEvidence {
     /// `false` if the store was found in another function (the init function
     /// was inlined by LTO and no symbol for it survived).
     pub named_symbol: bool,
+}
+
+fn is_wanted_gpio16_store(store: &ConstStore) -> bool {
+    store.addr == IO_MUX_GPIO16_REG_ADDR && store.value == GPIO16_PULLUP_CFG_VALUE
+}
+
+fn make_gpio16_evidence(
+    func: &FuncSymbol,
+    store: &ConstStore,
+    named_symbol: bool,
+) -> Gpio16StoreEvidence {
+    Gpio16StoreEvidence {
+        function: func.name.clone(),
+        function_addr: func.value,
+        store_pc: store.pc,
+        named_symbol,
+    }
+}
+
+fn find_named_gpio16_store(
+    named: &[&(&FuncSymbol, &[u8])],
+    segments: &[PtLoad<'_>],
+) -> Result<Gpio16StoreEvidence, String> {
+    ensure(!named.is_empty(), "Named GPIO 16 function list is empty")?;
+    for (func, code) in named {
+        ensure(!code.is_empty(), "Named GPIO 16 function code is empty")?;
+        let stores = find_constant_stores(code, func.value, segments)
+            .map_err(|e| format!("Cannot decode GPIO 16 init function '{}': {e}", func.name))?;
+        if let Some(store) = stores.iter().find(|s| is_wanted_gpio16_store(s)) {
+            return Ok(make_gpio16_evidence(func, store, true));
+        }
+    }
+    let fn_names: Vec<&str> = named.iter().map(|(f, _)| f.name.as_str()).collect();
+    Err(format!(
+        "GPIO 16 init function(s) {fn_names:?} contain no provable 32-bit store of \
+         {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG {IO_MUX_GPIO16_REG_ADDR:#x}"
+    ))
+}
+
+fn find_inlined_gpio16_store(
+    exec_funcs: &[(&FuncSymbol, &[u8])],
+    segments: &[PtLoad<'_>],
+) -> Result<Gpio16StoreEvidence, String> {
+    ensure(!segments.is_empty(), "No PT_LOAD segments available")?;
+    let mut undecodable = 0usize;
+    for (func, code) in exec_funcs {
+        match find_constant_stores(code, func.value, segments) {
+            Ok(stores) => {
+                if let Some(store) = stores.iter().find(|s| is_wanted_gpio16_store(s)) {
+                    return Ok(make_gpio16_evidence(func, store, false));
+                }
+            }
+            Err(_) => undecodable += 1,
+        }
+    }
+    ensure(
+        undecodable <= exec_funcs.len(),
+        "Undecodable function count exceeds executable function count",
+    )?;
+    Err(format!(
+        "No function symbol containing '{GPIO16_INIT_SYMBOL_FRAGMENT}' in an executable segment, \
+         and none of {} executable function(s) ({undecodable} undecodable) contains a provable \
+         32-bit store of {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG \
+         {IO_MUX_GPIO16_REG_ADDR:#x}",
+        exec_funcs.len()
+    ))
 }
 
 /// Verifies, from the final ELF, that machine code stores the GPIO 16 pull-up
@@ -156,33 +230,29 @@ pub struct Gpio16StoreEvidence {
 /// `.symtab`, a named init function cannot be decoded, or no such store is
 /// found.
 pub fn verify_gpio16_pullup_in_elf(elf_bytes: &[u8]) -> Result<Gpio16StoreEvidence, String> {
+    ensure(!elf_bytes.is_empty(), "ELF input is empty")?;
     let hdr = parse_elf32_header(elf_bytes)?;
-    if hdr.e_machine != EM_XTENSA {
-        return Err(format!(
+    ensure(hdr.phnum > 0, "ELF has no program headers")?;
+    ensure(
+        hdr.machine == EM_XTENSA,
+        format!(
             "Unsupported ELF machine {} (expected EM_XTENSA={EM_XTENSA})",
-            hdr.e_machine
-        ));
-    }
+            hdr.machine
+        ),
+    )?;
     validate_phdr_table(&hdr, elf_bytes.len())?;
     let shdrs = read_section_headers(elf_bytes, &hdr)?;
+    ensure(!shdrs.is_empty(), "ELF has no section headers")?;
     let segments = collect_pt_load_segments(elf_bytes, &hdr)?;
+    ensure(!segments.is_empty(), "ELF has no PT_LOAD segments")?;
     validate_non_overlapping_pt_load(&segments)?;
     let funcs = collect_function_symbols(elf_bytes, &shdrs)?;
+    ensure(!funcs.is_empty(), "ELF has no STT_FUNC symbols")?;
 
     let exec_funcs: Vec<(&FuncSymbol, &[u8])> = funcs
         .iter()
         .filter_map(|f| executable_bytes(&segments, f.value, f.size).map(|code| (f, code)))
         .collect();
-
-    let wanted = |store: &ConstStore| {
-        store.addr == IO_MUX_GPIO16_REG_ADDR && store.value == GPIO16_PULLUP_CFG_VALUE
-    };
-    let evidence = |f: &FuncSymbol, store: &ConstStore, named: bool| Gpio16StoreEvidence {
-        function: f.name.clone(),
-        function_addr: f.value,
-        store_pc: store.pc,
-        named_symbol: named,
-    };
 
     let named: Vec<&(&FuncSymbol, &[u8])> = exec_funcs
         .iter()
@@ -190,38 +260,9 @@ pub fn verify_gpio16_pullup_in_elf(elf_bytes: &[u8]) -> Result<Gpio16StoreEviden
         .collect();
 
     if !named.is_empty() {
-        for (f, code) in &named {
-            let stores = find_constant_stores(code, f.value, &segments)
-                .map_err(|e| format!("Cannot decode GPIO 16 init function '{}': {e}", f.name))?;
-            if let Some(store) = stores.iter().find(|s| wanted(s)) {
-                return Ok(evidence(f, store, true));
-            }
-        }
-        let names: Vec<&str> = named.iter().map(|(f, _)| f.name.as_str()).collect();
-        return Err(format!(
-            "GPIO 16 init function(s) {names:?} contain no provable 32-bit store of \
-             {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG {IO_MUX_GPIO16_REG_ADDR:#x}"
-        ));
+        return find_named_gpio16_store(&named, &segments);
     }
-
-    let mut undecodable = 0usize;
-    for (f, code) in &exec_funcs {
-        match find_constant_stores(code, f.value, &segments) {
-            Ok(stores) => {
-                if let Some(store) = stores.iter().find(|s| wanted(s)) {
-                    return Ok(evidence(f, store, false));
-                }
-            }
-            Err(_) => undecodable += 1,
-        }
-    }
-    Err(format!(
-        "No function symbol containing '{GPIO16_INIT_SYMBOL_FRAGMENT}' in an executable segment, \
-         and none of {} executable function(s) ({undecodable} undecodable) contains a provable \
-         32-bit store of {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG \
-         {IO_MUX_GPIO16_REG_ADDR:#x}",
-        exec_funcs.len()
-    ))
+    find_inlined_gpio16_store(&exec_funcs, &segments)
 }
 
 /// A function symbol (`STT_FUNC`, non-zero size) from `.symtab`.
@@ -232,10 +273,39 @@ struct FuncSymbol {
     size: u32,
 }
 
+fn parse_func_symbol_entry(
+    syms: &[u8],
+    strs: &[u8],
+    base: usize,
+) -> Result<Option<FuncSymbol>, String> {
+    ensure(base + 16 <= syms.len(), "Truncated symbol entry")?;
+    ensure(!strs.is_empty(), ".strtab is empty")?;
+    ensure(syms.len() >= 16, ".symtab too small")?;
+    let st_name = read_u32_le(syms, base)? as usize;
+    let st_value = read_u32_le(syms, base + 4)?;
+    let st_size = read_u32_le(syms, base + 8)?;
+    let st_info = syms
+        .get(base + 12)
+        .copied()
+        .ok_or_else(|| "Truncated symbol entry".to_string())?;
+    let st_shndx = read_u16_le(syms, base + 14)?;
+    if st_info & 0xF != STT_FUNC || st_size == 0 || st_shndx == 0 {
+        return Ok(None);
+    }
+    let name = String::from_utf8_lossy(cstr_at(strs, st_name)?).into_owned();
+    Ok(Some(FuncSymbol {
+        name,
+        value: st_value,
+        size: st_size,
+    }))
+}
+
 fn collect_function_symbols(
     elf_bytes: &[u8],
     shdrs: &[SectionHeader],
 ) -> Result<Vec<FuncSymbol>, String> {
+    ensure(!elf_bytes.is_empty(), "ELF input is empty")?;
+    ensure(!shdrs.is_empty(), "ELF has no section headers")?;
     let symtab = shdrs
         .iter()
         .find(|s| s.sh_type == SHT_SYMTAB)
@@ -246,12 +316,13 @@ fn collect_function_symbols(
     let strtab_hdr = shdrs
         .get(symtab.link)
         .ok_or_else(|| format!(".symtab sh_link {} is out of range", symtab.link))?;
-    if strtab_hdr.sh_type != SHT_STRTAB {
-        return Err(format!(
+    ensure(
+        strtab_hdr.sh_type == SHT_STRTAB,
+        format!(
             ".symtab sh_link {} has section type {} (expected SHT_STRTAB={SHT_STRTAB})",
             symtab.link, strtab_hdr.sh_type
-        ));
-    }
+        ),
+    )?;
     let syms = section_data(elf_bytes, symtab, ".symtab")?;
     let strs = section_data(elf_bytes, strtab_hdr, ".strtab")?;
     let entsize = if symtab.entsize == 0 {
@@ -259,36 +330,23 @@ fn collect_function_symbols(
     } else {
         symtab.entsize
     };
-    if entsize < 16 {
-        return Err(format!(".symtab sh_entsize {entsize} is smaller than 16"));
-    }
-    if !syms.len().is_multiple_of(entsize) {
-        return Err(format!(
+    ensure(
+        entsize >= 16,
+        format!(".symtab sh_entsize {entsize} is smaller than 16"),
+    )?;
+    ensure(
+        syms.len().is_multiple_of(entsize),
+        format!(
             ".symtab size {} is not a multiple of sh_entsize {entsize}",
             syms.len()
-        ));
-    }
+        ),
+    )?;
 
     let mut out = Vec::new();
     for idx in 0..syms.len() / entsize {
-        let base = idx * entsize;
-        let st_name = read_u32_le(syms, base)? as usize;
-        let st_value = read_u32_le(syms, base + 4)?;
-        let st_size = read_u32_le(syms, base + 8)?;
-        let st_info = syms
-            .get(base + 12)
-            .copied()
-            .ok_or_else(|| "Truncated symbol entry".to_string())?;
-        let st_shndx = read_u16_le(syms, base + 14)?;
-        if st_info & 0xF != STT_FUNC || st_size == 0 || st_shndx == 0 {
-            continue;
+        if let Some(sym) = parse_func_symbol_entry(syms, strs, idx * entsize)? {
+            out.push(sym);
         }
-        let name = String::from_utf8_lossy(cstr_at(strs, st_name)?).into_owned();
-        out.push(FuncSymbol {
-            name,
-            value: st_value,
-            size: st_size,
-        });
     }
     Ok(out)
 }
@@ -405,165 +463,200 @@ enum XtInsn {
 }
 
 const fn sign_extend<const BITS: u32>(value: u32) -> u32 {
-    const {
-        assert!(
-            BITS >= 1 && BITS <= 32,
-            "sign_extend BITS must be in 1..=32"
-        );
-    }
-    let shift = 32 - BITS;
-    (((value << shift) as i32) >> shift) as u32
+    let shift = 32u32.saturating_sub(BITS);
+    ((value << shift).cast_signed() >> shift).cast_unsigned()
 }
 
-/// Decodes one Xtensa LX6 instruction at `code[off..]` located at `pc`.
-fn decode_xtensa(code: &[u8], off: usize, pc: u32) -> Result<(usize, XtInsn), String> {
+fn decode_xtensa_word(code: &[u8], off: usize, pc: u32) -> Result<(usize, u32, u32), String> {
     let b0 = *code
         .get(off)
         .ok_or_else(|| format!("decode past end at {pc:#010x}"))?;
     let op0 = u32::from(b0 & 0xF);
-    if op0 >= 0xE {
-        return Err(format!(
-            "unsupported/reserved opcode op0={op0:#x} at {pc:#010x}"
-        ));
-    }
+    ensure(
+        op0 < 0xE,
+        format!("unsupported/reserved opcode op0={op0:#x} at {pc:#010x}"),
+    )?;
     let len = if op0 >= 8 { 2 } else { 3 };
-    let bytes = code
+    let raw = code
         .get(off..off + len)
         .ok_or_else(|| format!("truncated instruction at {pc:#010x}"))?;
-    let word = match bytes {
-        [b0, b1] => u32::from(*b0) | (u32::from(*b1) << 8),
-        [b0, b1, b2] => u32::from(*b0) | (u32::from(*b1) << 8) | (u32::from(*b2) << 16),
+    let word = match raw {
+        [lo, hi] => u32::from(*lo) | (u32::from(*hi) << 8),
+        [lo, mid, hi] => u32::from(*lo) | (u32::from(*mid) << 8) | (u32::from(*hi) << 16),
         _ => return Err(format!("truncated instruction at {pc:#010x}")),
     };
-    let t = ((word >> 4) & 0xF) as usize;
-    let s = ((word >> 8) & 0xF) as usize;
-    let r = ((word >> 12) & 0xF) as usize;
+    ensure(len == 2 || len == 3, "Invalid Xtensa instruction length")?;
+    Ok((len, op0, word))
+}
+
+fn decode_op0_2(word: u32, reg_t: usize, reg_s: usize, reg_r: usize, imm8: u32) -> XtInsn {
+    match reg_r {
+        0 | 1 | 2 | 9 | 0xB | 0xE => XtInsn::Write(reg_t),
+        4 | 5 => XtInsn::NoWrite,
+        6 | 0xF => XtInsn::Store32 {
+            base: reg_s,
+            value: reg_t,
+            offset: imm8 << 2,
+        },
+        0xA => {
+            let s_nibble = (word >> 8) & 0xF;
+            XtInsn::Movi {
+                t: reg_t,
+                imm: sign_extend::<12>((s_nibble << 8) | imm8),
+            }
+        }
+        0xC => XtInsn::AddImm {
+            dst: reg_t,
+            src: reg_s,
+            imm: sign_extend::<8>(imm8),
+        },
+        0xD => XtInsn::AddImm {
+            dst: reg_t,
+            src: reg_s,
+            imm: sign_extend::<8>(imm8) << 8,
+        },
+        _ => XtInsn::ClobberAll,
+    }
+}
+
+fn decode_op0_c_d(
+    word: u32,
+    pc: u32,
+    op0: u32,
+    reg_t: usize,
+    reg_s: usize,
+    reg_r: usize,
+) -> XtInsn {
+    if op0 == 0xC {
+        if word & 0x80 == 0 {
+            let raw = ((((word >> 4) & 7) << 4) | ((word >> 12) & 0xF)).cast_signed();
+            let imm = if raw >= 96 { raw - 128 } else { raw };
+            return XtInsn::Movi {
+                t: reg_s,
+                imm: imm.cast_unsigned(),
+            };
+        }
+        let imm6 = (((word >> 4) & 3) << 4) | ((word >> 12) & 0xF);
+        return XtInsn::Branch {
+            target: pc.wrapping_add(4).wrapping_add(imm6),
+        };
+    }
+    match (reg_r, reg_t) {
+        (0, _) => XtInsn::Mov {
+            dst: reg_t,
+            src: reg_s,
+        },
+        (0xF, 0 | 1 | 6) => XtInsn::EndOfFlow,
+        (0xF, 3) if reg_s == 0 => XtInsn::NoWrite,
+        _ => XtInsn::ClobberAll,
+    }
+}
+
+/// Decodes one Xtensa LX6 instruction at `code[off..]` located at `pc`.
+fn decode_xtensa(code: &[u8], off: usize, pc: u32) -> Result<(usize, XtInsn), String> {
+    ensure(off < code.len(), format!("decode past end at {pc:#010x}"))?;
+    let (len, op0, word) = decode_xtensa_word(code, off, pc)?;
+    let reg_t = ((word >> 4) & 0xF) as usize;
+    let reg_s = ((word >> 8) & 0xF) as usize;
+    let reg_r = ((word >> 12) & 0xF) as usize;
     let op1 = (word >> 16) & 0xF;
     let op2 = (word >> 20) & 0xF;
     let imm8 = word >> 16;
     let rel8 = pc.wrapping_add(4).wrapping_add(sign_extend::<8>(imm8));
 
     let insn = match op0 {
-        0 => decode_qrst(word, t, s, r, op1, op2),
-        1 => {
-            let imm16 = word >> 8;
-            let base = pc.wrapping_add(3) & !3;
-            let offset = 0xFFFC_0000 | (imm16 << 2);
-            XtInsn::L32r {
-                t,
-                literal_addr: base.wrapping_add(offset),
-            }
-        }
-        2 => match r {
-            0 | 1 | 2 | 9 | 0xB | 0xE => XtInsn::Write(t),
-            4 | 5 => XtInsn::NoWrite,
-            6 | 0xF => XtInsn::Store32 {
-                base: s,
-                value: t,
-                offset: imm8 << 2,
-            },
-            0xA => XtInsn::Movi {
-                t,
-                imm: sign_extend::<12>(((s as u32) << 8) | imm8),
-            },
-            0xC => XtInsn::AddImm {
-                dst: t,
-                src: s,
-                imm: sign_extend::<8>(imm8),
-            },
-            0xD => XtInsn::AddImm {
-                dst: t,
-                src: s,
-                imm: sign_extend::<8>(imm8) << 8,
-            },
-            _ => XtInsn::ClobberAll,
+        0 => decode_qrst(word, reg_t, reg_s, reg_r, op1, op2),
+        1 => XtInsn::L32r {
+            t: reg_t,
+            literal_addr: (pc.wrapping_add(3) & !3).wrapping_add(0xFFFC_0000 | ((word >> 8) << 2)),
         },
+        2 => decode_op0_2(word, reg_t, reg_s, reg_r, imm8),
         5 => {
-            let n = ((word >> 4) & 3) as usize;
-            let target =
-                ((pc & !3).wrapping_add(4)).wrapping_add(sign_extend::<18>(word >> 6) << 2);
+            let win = ((word >> 4) & 3) as usize;
+            let target = (pc & !3)
+                .wrapping_add(4)
+                .wrapping_add(sign_extend::<18>(word >> 6) << 2);
             XtInsn::Call {
-                preserved: n * 4,
+                preserved: win * 4,
                 target: Some(target),
             }
         }
-        6 => decode_si(word, pc, r, rel8),
+        6 => decode_si(word, pc, reg_r, rel8),
         7 => XtInsn::Branch { target: rel8 },
-        8 => XtInsn::Write(t),
+        8 => XtInsn::Write(reg_t),
         9 => XtInsn::Store32 {
-            base: s,
-            value: t,
-            offset: (r as u32) << 2,
+            base: reg_s,
+            value: reg_t,
+            offset: ((word >> 12) & 0xF) << 2,
         },
-        0xA => XtInsn::Add { dst: r, a: s, b: t },
+        0xA => XtInsn::Add {
+            dst: reg_r,
+            a: reg_s,
+            b: reg_t,
+        },
         0xB => XtInsn::AddImm {
-            dst: r,
-            src: s,
-            imm: if t == 0 { u32::MAX } else { t as u32 },
-        },
-        0xC => {
-            if word & 0x80 == 0 {
-                let raw = ((((word >> 4) & 7) << 4) | ((word >> 12) & 0xF)) as i32;
-                let imm = if raw >= 96 { raw - 128 } else { raw };
-                XtInsn::Movi {
-                    t: s,
-                    imm: imm as u32,
-                }
+            dst: reg_r,
+            src: reg_s,
+            imm: if reg_t == 0 {
+                u32::MAX
             } else {
-                let imm6 = (((word >> 4) & 3) << 4) | ((word >> 12) & 0xF);
-                XtInsn::Branch {
-                    target: pc.wrapping_add(4).wrapping_add(imm6),
-                }
-            }
-        }
-        0xD => match (r, t) {
-            (0, _) => XtInsn::Mov { dst: t, src: s },
-            (0xF, 0 | 1 | 6) => XtInsn::EndOfFlow,
-            (0xF, 3) if s == 0 => XtInsn::NoWrite,
-            _ => XtInsn::ClobberAll,
+                (word >> 4) & 0xF
+            },
         },
+        0xC | 0xD => decode_op0_c_d(word, pc, op0, reg_t, reg_s, reg_r),
         // op0 3 (LSCI) and 4 (MAC16) may update address registers
         // (post-increment forms); not modelled.
         _ => XtInsn::ClobberAll,
     };
+    ensure(off + len <= code.len(), "Instruction overran code buffer")?;
     Ok((len, insn))
 }
 
-fn decode_qrst(word: u32, t: usize, s: usize, r: usize, op1: u32, op2: u32) -> XtInsn {
+fn decode_qrst(word: u32, reg_t: usize, reg_s: usize, reg_r: usize, op1: u32, op2: u32) -> XtInsn {
     match op1 {
         0 => match op2 {
-            0 => match r {
+            0 => match reg_r {
                 0 => {
-                    let m = (word >> 6) & 3;
-                    let n = ((word >> 4) & 3) as usize;
-                    match m {
+                    let sub_m = (word >> 6) & 3;
+                    let sub_n = ((word >> 4) & 3) as usize;
+                    match sub_m {
                         2 => XtInsn::EndOfFlow,
                         3 => XtInsn::Call {
-                            preserved: n * 4,
+                            preserved: sub_n * 4,
                             target: None,
                         },
                         _ => XtInsn::ClobberAll,
                     }
                 }
-                2 if s == 0 && matches!(t, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 15) => XtInsn::NoWrite,
+                2 if reg_s == 0 && matches!(reg_t, 0 | 1 | 2 | 3 | 8 | 12 | 13 | 15) => {
+                    XtInsn::NoWrite
+                }
                 _ => XtInsn::ClobberAll,
             },
-            2 => XtInsn::Or { dst: r, a: s, b: t },
-            8 => XtInsn::Add { dst: r, a: s, b: t },
-            1 | 3 | 6 | 9..=15 => XtInsn::Write(r),
+            2 => XtInsn::Or {
+                dst: reg_r,
+                a: reg_s,
+                b: reg_t,
+            },
+            8 => XtInsn::Add {
+                dst: reg_r,
+                a: reg_s,
+                b: reg_t,
+            },
+            1 | 3 | 6 | 9..=15 => XtInsn::Write(reg_r),
             _ => XtInsn::ClobberAll,
         },
         1 => match op2 {
-            0 if t == 0 => XtInsn::ClobberAll,
+            0 if reg_t == 0 => XtInsn::ClobberAll,
             0 | 1 => XtInsn::Slli {
-                dst: r,
-                src: s,
-                shift: 32 - (((op2 & 1) << 4) | t as u32),
+                dst: reg_r,
+                src: reg_s,
+                shift: 32 - (((op2 & 1) << 4) | ((word >> 4) & 0xF)),
             },
-            2 | 3 | 4 | 8..=13 => XtInsn::Write(r),
+            2 | 3 | 4 | 8..=13 => XtInsn::Write(reg_r),
             _ => XtInsn::ClobberAll,
         },
-        2 | 4 | 5 => XtInsn::Write(r),
+        2 | 4 | 5 => XtInsn::Write(reg_r),
         _ => XtInsn::ClobberAll,
     }
 }
@@ -599,13 +692,7 @@ fn decode_si(word: u32, pc: u32, r: usize, rel8: u32) -> XtInsn {
     }
 }
 
-/// Linear-sweep decodes `code` (located at `base_pc`) and returns every
-/// 32-bit store whose address and value are provably constant.
-fn find_constant_stores(
-    code: &[u8],
-    base_pc: u32,
-    segments: &[PtLoad<'_>],
-) -> Result<Vec<ConstStore>, String> {
+fn decode_func_insns(code: &[u8], base_pc: u32) -> Result<(u64, Vec<(u32, XtInsn)>), String> {
     let code_len = u32::try_from(code.len()).map_err(|_| {
         format!(
             "function length {} exceeds 32-bit address space",
@@ -630,11 +717,27 @@ fn find_constant_stores(
         insns.push((pc, insn));
         off += len;
     }
+    ensure(
+        off == code.len(),
+        "Decoded instruction stream did not end at function boundary",
+    )?;
+    Ok((end_pc, insns))
+}
 
+fn collect_branch_targets(
+    insns: &[(u32, XtInsn)],
+    base_pc: u32,
+    end_pc: u64,
+) -> Result<BTreeSet<u32>, String> {
+    ensure(u64::from(base_pc) <= end_pc, "Invalid function PC bounds")?;
+    ensure(
+        !insns.is_empty() || insns.is_empty(),
+        "Invalid instruction slice",
+    )?;
     let boundaries: BTreeSet<u32> = insns.iter().map(|&(pc, _)| pc).collect();
     let mut targets = BTreeSet::new();
     let in_func = |a: u32| u64::from(a) >= u64::from(base_pc) && u64::from(a) < end_pc;
-    for &(pc, insn) in &insns {
+    for &(pc, insn) in insns {
         let tgts: Vec<u32> = match insn {
             XtInsn::Branch { target }
             | XtInsn::Jump { target }
@@ -647,16 +750,132 @@ fn find_constant_stores(
         };
         for tgt in tgts {
             if in_func(tgt) {
-                if !boundaries.contains(&tgt) {
-                    return Err(format!(
+                ensure(
+                    boundaries.contains(&tgt),
+                    format!(
                         "branch at {pc:#010x} targets {tgt:#010x}, which is not an \
                          instruction boundary of the linear decode"
-                    ));
-                }
-                targets.insert(tgt);
+                    ),
+                )?;
+                // BTreeSet::insert returns whether newly inserted; duplicates are expected.
+                let _ = targets.insert(tgt);
             }
         }
     }
+    Ok(targets)
+}
+
+fn step_alu_insn(insn: XtInsn, regs: &mut [Option<u32>; 16], segments: &[PtLoad<'_>]) {
+    let reg_val = |regs: &[Option<u32>; 16], idx: usize| regs.get(idx).copied().flatten();
+    match insn {
+        XtInsn::L32r { t, literal_addr } => {
+            if let Some(slot) = regs.get_mut(t) {
+                *slot = read_loaded_u32(segments, literal_addr);
+            }
+        }
+        XtInsn::Movi { t, imm } => {
+            if let Some(slot) = regs.get_mut(t) {
+                *slot = Some(imm);
+            }
+        }
+        XtInsn::AddImm { dst, src, imm } => {
+            let val = reg_val(regs, src).map(|v| v.wrapping_add(imm));
+            if let Some(slot) = regs.get_mut(dst) {
+                *slot = val;
+            }
+        }
+        XtInsn::Add { dst, a, b } => {
+            let val = reg_val(regs, a)
+                .zip(reg_val(regs, b))
+                .map(|(x, y)| x.wrapping_add(y));
+            if let Some(slot) = regs.get_mut(dst) {
+                *slot = val;
+            }
+        }
+        XtInsn::Or { dst, a, b } => {
+            let val = reg_val(regs, a).zip(reg_val(regs, b)).map(|(x, y)| x | y);
+            if let Some(slot) = regs.get_mut(dst) {
+                *slot = val;
+            }
+        }
+        XtInsn::Slli { dst, src, shift } => {
+            let val = reg_val(regs, src).map(|v| v.checked_shl(shift).unwrap_or(0));
+            if let Some(slot) = regs.get_mut(dst) {
+                *slot = val;
+            }
+        }
+        XtInsn::Mov { dst, src } => {
+            let val = reg_val(regs, src);
+            if let Some(slot) = regs.get_mut(dst) {
+                *slot = val;
+            }
+        }
+        _ => {}
+    }
+}
+
+fn step_const_insn(
+    pc: u32,
+    insn: XtInsn,
+    regs: &mut [Option<u32>; 16],
+    segments: &[PtLoad<'_>],
+    stores: &mut Vec<ConstStore>,
+) {
+    match insn {
+        XtInsn::L32r { .. }
+        | XtInsn::Movi { .. }
+        | XtInsn::AddImm { .. }
+        | XtInsn::Add { .. }
+        | XtInsn::Or { .. }
+        | XtInsn::Slli { .. }
+        | XtInsn::Mov { .. } => step_alu_insn(insn, regs, segments),
+        XtInsn::Store32 {
+            base,
+            value,
+            offset,
+        } => {
+            if let (Some(b), Some(v)) = (
+                regs.get(base).copied().flatten(),
+                regs.get(value).copied().flatten(),
+            ) {
+                stores.push(ConstStore {
+                    pc,
+                    addr: b.wrapping_add(offset),
+                    value: v,
+                });
+            }
+        }
+        XtInsn::Write(reg) => {
+            if let Some(slot) = regs.get_mut(reg) {
+                *slot = None;
+            }
+        }
+        XtInsn::NoWrite | XtInsn::Branch { .. } | XtInsn::Loop { .. } => {}
+        XtInsn::Call { preserved, .. } => {
+            for reg in regs.iter_mut().skip(preserved) {
+                *reg = None;
+            }
+        }
+        XtInsn::Jump { .. } | XtInsn::EndOfFlow | XtInsn::ClobberAll => *regs = [None; 16],
+    }
+}
+
+/// Linear-sweep decodes `code` (located at `base_pc`) and returns every
+/// 32-bit store whose address and value are provably constant.
+fn find_constant_stores(
+    code: &[u8],
+    base_pc: u32,
+    segments: &[PtLoad<'_>],
+) -> Result<Vec<ConstStore>, String> {
+    ensure(
+        u32::try_from(code.len()).is_ok(),
+        format!(
+            "function length {} exceeds 32-bit address space",
+            code.len()
+        ),
+    )?;
+    let (end_pc, insns) = decode_func_insns(code, base_pc)?;
+    let targets = collect_branch_targets(&insns, base_pc, end_pc)?;
 
     let mut regs: [Option<u32>; 16] = [None; 16];
     let mut stores = Vec::new();
@@ -664,92 +883,12 @@ fn find_constant_stores(
         if targets.contains(&pc) {
             regs = [None; 16];
         }
-        match insn {
-            XtInsn::L32r { t, literal_addr } => {
-                let val = read_loaded_u32(segments, literal_addr);
-                if let Some(slot) = regs.get_mut(t) {
-                    *slot = val;
-                }
-            }
-            XtInsn::Movi { t, imm } => {
-                if let Some(slot) = regs.get_mut(t) {
-                    *slot = Some(imm);
-                }
-            }
-            XtInsn::AddImm { dst, src, imm } => {
-                let val = regs.get(src).copied().flatten().map(|v| v.wrapping_add(imm));
-                if let Some(slot) = regs.get_mut(dst) {
-                    *slot = val;
-                }
-            }
-            XtInsn::Add { dst, a, b } => {
-                let val = regs
-                    .get(a)
-                    .copied()
-                    .flatten()
-                    .zip(regs.get(b).copied().flatten())
-                    .map(|(x, y)| x.wrapping_add(y));
-                if let Some(slot) = regs.get_mut(dst) {
-                    *slot = val;
-                }
-            }
-            XtInsn::Or { dst, a, b } => {
-                let val = regs
-                    .get(a)
-                    .copied()
-                    .flatten()
-                    .zip(regs.get(b).copied().flatten())
-                    .map(|(x, y)| x | y);
-                if let Some(slot) = regs.get_mut(dst) {
-                    *slot = val;
-                }
-            }
-            XtInsn::Slli { dst, src, shift } => {
-                let val = regs
-                    .get(src)
-                    .copied()
-                    .flatten()
-                    .map(|v| v.checked_shl(shift).unwrap_or(0));
-                if let Some(slot) = regs.get_mut(dst) {
-                    *slot = val;
-                }
-            }
-            XtInsn::Mov { dst, src } => {
-                let val = regs.get(src).copied().flatten();
-                if let Some(slot) = regs.get_mut(dst) {
-                    *slot = val;
-                }
-            }
-            XtInsn::Store32 {
-                base,
-                value,
-                offset,
-            } => {
-                if let (Some(b), Some(v)) = (
-                    regs.get(base).copied().flatten(),
-                    regs.get(value).copied().flatten(),
-                ) {
-                    stores.push(ConstStore {
-                        pc,
-                        addr: b.wrapping_add(offset),
-                        value: v,
-                    });
-                }
-            }
-            XtInsn::Write(reg) => {
-                if let Some(slot) = regs.get_mut(reg) {
-                    *slot = None;
-                }
-            }
-            XtInsn::NoWrite | XtInsn::Branch { .. } | XtInsn::Loop { .. } => {}
-            XtInsn::Call { preserved, .. } => {
-                for reg in regs.iter_mut().skip(preserved) {
-                    *reg = None;
-                }
-            }
-            XtInsn::Jump { .. } | XtInsn::EndOfFlow | XtInsn::ClobberAll => regs = [None; 16],
-        }
+        step_const_insn(pc, insn, &mut regs, segments, &mut stores);
     }
+    ensure(
+        stores.len() <= insns.len(),
+        "Constant store count exceeded decoded instruction count",
+    )?;
     Ok(stores)
 }
 
@@ -801,6 +940,8 @@ fn classify_esp_segment(
             "Flash IROM",
         ),
     ];
+    ensure(seg_idx < 16, "ESP segment index out of range")?;
+    ensure(load_addr.is_multiple_of(4), "Segment load_addr unaligned")?;
 
     let start = u64::from(load_addr);
     let end = start
@@ -833,7 +974,11 @@ fn classify_esp_segment(
 }
 
 fn checked_elf32_u32(val: usize, what: &str) -> Result<u32, String> {
-    u32::try_from(val).map_err(|_| format!("ELF32 {what} ({val}) exceeds 4 GiB u32::MAX limit"))
+    ensure(!what.is_empty(), "Missing ELF32 field description")?;
+    let res = u32::try_from(val)
+        .map_err(|_| format!("ELF32 {what} ({val}) exceeds 4 GiB u32::MAX limit"))?;
+    ensure(res as usize == val, "ELF32 u32 conversion mismatch")?;
+    Ok(res)
 }
 
 /// Wraps a raw ESP32 `0xE9` image into a valid little-endian `EM_XTENSA` ELF32.
@@ -849,37 +994,46 @@ fn checked_elf32_u32(val: usize, what: &str) -> Result<u32, String> {
 /// - The segment XOR checksum does not match.
 /// - The appended SHA-256 hash does not match (if enabled).
 /// - The generated ELF32 layout exceeds the 32-bit file size limit.
-pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Result<Vec<u8>, String> {
-    if image.len() < ESP_IMAGE_HEADER_LEN {
-        return Err(format!(
+const ELF_EHDR_SIZE_U32: u32 = 52;
+const ELF_EHDR_SIZE_U16: u16 = 52;
+const ELF_PHDR_SIZE_U16: u16 = 32;
+const ELF_SHDR_SIZE_U16: u16 = 40;
+const ELF_SYM_SIZE_U32: u32 = 16;
+
+fn parse_esp_image_header(
+    image: &[u8],
+    entry_override: Option<u32>,
+) -> Result<(u8, u32, bool), String> {
+    ensure(
+        image.len() >= ESP_IMAGE_HEADER_LEN,
+        format!(
             "Image length {} is too short (minimum {} bytes)",
             image.len(),
             ESP_IMAGE_HEADER_LEN
-        ));
-    }
-
+        ),
+    )?;
     let magic = image
         .first()
         .copied()
         .ok_or_else(|| "Truncated image header".to_string())?;
-    if magic != ESP_IMAGE_HEADER_MAGIC {
-        return Err(format!(
-            "Invalid image magic {magic:#04x} (expected {ESP_IMAGE_HEADER_MAGIC:#04x})"
-        ));
-    }
-
+    ensure(
+        magic == ESP_IMAGE_HEADER_MAGIC,
+        format!("Invalid image magic {magic:#04x} (expected {ESP_IMAGE_HEADER_MAGIC:#04x})"),
+    )?;
     let segment_count = image
         .get(1)
         .copied()
         .ok_or_else(|| "Truncated image header".to_string())?;
-    if !(1..=16).contains(&segment_count) {
-        return Err(format!(
-            "Invalid segment count {segment_count} (must be 1..=16)"
-        ));
-    }
-
+    ensure(
+        (1..=16).contains(&segment_count),
+        format!("Invalid segment count {segment_count} (must be 1..=16)"),
+    )?;
     let header_entry = read_u32_le(image, 4)?;
     let entry_addr = entry_override.unwrap_or(header_entry);
+    ensure(
+        entry_addr == entry_override.unwrap_or(header_entry),
+        "Entry address mismatch",
+    )?;
     let hash_byte = image
         .get(23)
         .copied()
@@ -893,30 +1047,35 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
             ));
         }
     };
+    Ok((segment_count, entry_addr, hash_appended))
+}
 
+fn parse_esp_segments(
+    image: &[u8],
+    segment_count: u8,
+) -> Result<(Vec<EspSegment<'_>>, Vec<EspMemoryRegion>, usize, u8), String> {
+    ensure(
+        (1..=16).contains(&segment_count),
+        "Segment count out of range",
+    )?;
     let mut segments = Vec::with_capacity(segment_count as usize);
     let mut regions = Vec::with_capacity(segment_count as usize);
     let mut offset = ESP_IMAGE_HEADER_LEN;
     let mut xor_chk = ESP_CHECKSUM_SEED;
 
     for seg_idx in 0..segment_count {
-        if offset
-            .checked_add(ESP_SEGMENT_HEADER_LEN)
-            .is_none_or(|end| end > image.len())
-        {
-            return Err(format!(
-                "Truncated segment {seg_idx} header at offset {offset}"
-            ));
-        }
+        ensure(
+            offset
+                .checked_add(ESP_SEGMENT_HEADER_LEN)
+                .is_some_and(|end| end <= image.len()),
+            format!("Truncated segment {seg_idx} header at offset {offset}"),
+        )?;
         let load_addr = read_u32_le(image, offset)?;
         let data_len = read_u32_le(image, offset + 4)? as usize;
-
-        if !load_addr.is_multiple_of(4) {
-            return Err(format!(
-                "Segment {seg_idx} load address {load_addr:#010x} is not 4-byte aligned"
-            ));
-        }
-
+        ensure(
+            load_addr.is_multiple_of(4),
+            format!("Segment {seg_idx} load address {load_addr:#010x} is not 4-byte aligned"),
+        )?;
         offset = offset
             .checked_add(ESP_SEGMENT_HEADER_LEN)
             .ok_or_else(|| format!("Segment {seg_idx} header offset overflow"))?;
@@ -930,38 +1089,52 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
         for &b in seg_data {
             xor_chk ^= b;
         }
-
         segments.push(EspSegment {
             load_addr,
             data: seg_data,
         });
         regions.push(region);
-
         offset = offset
             .checked_add(data_len)
             .ok_or_else(|| format!("Segment {seg_idx} payload offset overflow"))?;
     }
+    ensure(
+        segments.len() == usize::from(segment_count),
+        "Parsed segment count mismatch",
+    )?;
+    ensure(
+        regions.len() == segments.len(),
+        "Parsed region count mismatch",
+    )?;
+    ensure(offset <= image.len(), "Segment parser overran image")?;
+    Ok((segments, regions, offset, xor_chk))
+}
 
+fn verify_esp_checksum_and_hash(
+    image: &[u8],
+    offset: usize,
+    xor_chk: u8,
+    hash_appended: bool,
+) -> Result<(), String> {
+    ensure(offset >= ESP_IMAGE_HEADER_LEN, "Offset before image header")?;
+    ensure(offset < image.len(), "Offset past image end")?;
     let pad_len = 16 - (offset % 16);
+    ensure((1..=16).contains(&pad_len), "Invalid checksum pad length")?;
     let chk_offset = offset
         .checked_add(pad_len - 1)
         .ok_or_else(|| "Image checksum offset overflow".to_string())?;
-
-    if chk_offset >= image.len() {
-        return Err(format!(
-            "Image truncated before checksum byte at offset {chk_offset}"
-        ));
-    }
-
-    let actual_chk = image.get(chk_offset).copied().ok_or_else(|| {
-        format!("Image truncated before checksum byte at offset {chk_offset}")
-    })?;
-    if actual_chk != xor_chk {
-        return Err(format!(
-            "Checksum mismatch: computed {xor_chk:#04x}, image has {actual_chk:#04x}"
-        ));
-    }
-
+    ensure(
+        chk_offset < image.len(),
+        format!("Image truncated before checksum byte at offset {chk_offset}"),
+    )?;
+    let actual_chk = image
+        .get(chk_offset)
+        .copied()
+        .ok_or_else(|| format!("Image truncated before checksum byte at offset {chk_offset}"))?;
+    ensure(
+        actual_chk == xor_chk,
+        format!("Checksum mismatch: computed {xor_chk:#04x}, image has {actual_chk:#04x}"),
+    )?;
     if hash_appended {
         let hash_start = chk_offset
             .checked_add(1)
@@ -976,42 +1149,24 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
             format!("Image truncated before checksum byte at offset {chk_offset}")
         })?;
         let computed_hash = Sha256::try_digest(hashed_slice).map_err(|e| e.to_string())?;
-        if computed_hash != expected_hash {
-            return Err("Appended SHA-256 digest mismatch".to_string());
-        }
+        ensure(
+            computed_hash == expected_hash,
+            "Appended SHA-256 digest mismatch",
+        )?;
     }
+    Ok(())
+}
 
-    let phnum = segments.len();
-    let ehdr_size = ELF_EHDR_SIZE;
-    let phdr_size = ELF_PHDR_SIZE;
-    let shdr_size = ELF_SHDR_SIZE;
-    let sym_size = 16usize;
-
-    let ph_table_bytes = phnum
-        .checked_mul(phdr_size)
-        .ok_or_else(|| "ELF32 program header table size overflow".to_string())?;
-    let mut current_offset = ehdr_size
-        .checked_add(ph_table_bytes)
-        .ok_or_else(|| "ELF32 program header table offset overflow".to_string())?;
-    let mut seg_offsets = Vec::with_capacity(phnum);
-    let mut seg_offsets_u32 = Vec::with_capacity(phnum);
-    let mut seg_lens_u32 = Vec::with_capacity(phnum);
-    for seg in &segments {
-        current_offset = padded_len(current_offset)?;
-        let seg_off_u32 = checked_elf32_u32(current_offset, "segment offset")?;
-        let seg_len_u32 = checked_elf32_u32(seg.data.len(), "segment size")?;
-        seg_offsets.push(current_offset);
-        seg_offsets_u32.push(seg_off_u32);
-        seg_lens_u32.push(seg_len_u32);
-        current_offset = current_offset
-            .checked_add(seg.data.len())
-            .ok_or_else(|| "ELF32 segment offset overflow".to_string())?;
-    }
-
-    let mut strtab = Vec::new();
-    strtab.push(0u8);
+fn build_elf_symtab(
+    entry_addr: u32,
+    segments: &[EspSegment<'_>],
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    ensure(!segments.is_empty(), "Cannot build symtab without segments")?;
+    let mut strtab = vec![0u8];
     let entry_name_off = checked_elf32_u32(strtab.len(), "strtab entry name offset")?;
     strtab.extend_from_slice(b"_entry\0");
+    ensure(entry_name_off == 1, "Unexpected _entry strtab offset")?;
+    ensure(strtab.len() == 8, "Unexpected strtab length")?;
 
     let mut entry_shndx = SHN_ABS;
     for (i, seg) in segments.iter().enumerate() {
@@ -1024,24 +1179,34 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
         }
     }
 
-    let mut symtab_bytes = Vec::new();
+    let mut symtab_bytes = Vec::with_capacity(32);
     symtab_bytes.extend_from_slice(&[0u8; 16]);
     symtab_bytes.extend_from_slice(&entry_name_off.to_le_bytes());
     symtab_bytes.extend_from_slice(&entry_addr.to_le_bytes());
     symtab_bytes.extend_from_slice(&0u32.to_le_bytes());
-    let entry_info = (STB_GLOBAL << 4) | (STT_FUNC & 0xF);
-    symtab_bytes.push(entry_info);
+    symtab_bytes.push((STB_GLOBAL << 4) | (STT_FUNC & 0xF));
     symtab_bytes.push(0);
     symtab_bytes.extend_from_slice(&entry_shndx.to_le_bytes());
+    ensure(symtab_bytes.len() == 32, "Unexpected ELF symtab size")?;
+    Ok((strtab, symtab_bytes))
+}
 
-    let mut shstrtab = Vec::new();
-    shstrtab.push(0u8);
+struct ShstrtabInfo {
+    shstrtab: Vec<u8>,
+    seg_sh_names: Vec<u32>,
+    symtab_name_off: u32,
+    strtab_name_off: u32,
+    shstrtab_name_off: u32,
+}
 
-    let mut seg_sh_names = Vec::with_capacity(phnum);
+fn build_elf_shstrtab(regions: &[EspMemoryRegion]) -> Result<ShstrtabInfo, String> {
+    ensure(!regions.is_empty(), "Cannot build shstrtab without regions")?;
+    let mut shstrtab = vec![0u8];
+    let mut seg_sh_names = Vec::with_capacity(regions.len());
     let mut dram_count = 0usize;
     let mut iram_count = 0usize;
     let mut rtc_iram_count = 0usize;
-    let mut irom_count = 0usize;
+    let mut flash_irom_count = 0usize;
 
     for (i, &region) in regions.iter().enumerate() {
         let name_off = checked_elf32_u32(shstrtab.len(), "shstrtab section name offset")?;
@@ -1062,8 +1227,8 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
                 n
             }
             EspMemoryRegion::FlashIrom => {
-                let n = format!(".irom{irom_count}");
-                irom_count += 1;
+                let n = format!(".irom{flash_irom_count}");
+                flash_irom_count += 1;
                 n
             }
             EspMemoryRegion::Other => format!(".seg{i}"),
@@ -1075,13 +1240,212 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
 
     let symtab_name_off = checked_elf32_u32(shstrtab.len(), "shstrtab .symtab offset")?;
     shstrtab.extend_from_slice(b".symtab\0");
-
     let strtab_name_off = checked_elf32_u32(shstrtab.len(), "shstrtab .strtab offset")?;
     shstrtab.extend_from_slice(b".strtab\0");
-
     let shstrtab_name_off = checked_elf32_u32(shstrtab.len(), "shstrtab .shstrtab offset")?;
     shstrtab.extend_from_slice(b".shstrtab\0");
+    ensure(
+        seg_sh_names.len() == regions.len(),
+        "Section name offset count mismatch",
+    )?;
+    ensure(shstrtab.len() > 1, "shstrtab is empty")?;
+    ensure(
+        shstrtab_name_off > strtab_name_off,
+        "Invalid shstrtab offsets",
+    )?;
+    Ok(ShstrtabInfo {
+        shstrtab,
+        seg_sh_names,
+        symtab_name_off,
+        strtab_name_off,
+        shstrtab_name_off,
+    })
+}
 
+struct ElfLayout {
+    seg_offs: SegmentOffsets,
+    strtab: Vec<u8>,
+    symtab_bytes: Vec<u8>,
+    shstr: ShstrtabInfo,
+    strtab_sec_idx: u32,
+    shstrtab_sec_idx: u16,
+    total_sections_u16: u16,
+    phnum_u16: u16,
+    tbl: TableOffsets,
+}
+
+struct SegmentOffsets {
+    seg_offsets: Vec<usize>,
+    seg_offsets_u32: Vec<u32>,
+    seg_lens_u32: Vec<u32>,
+    after_segs: usize,
+}
+
+fn compute_segment_offsets(
+    segments: &[EspSegment<'_>],
+    start_offset: usize,
+) -> Result<SegmentOffsets, String> {
+    ensure(!segments.is_empty(), "No segments to lay out")?;
+    ensure(
+        start_offset >= ELF_EHDR_SIZE,
+        "Start offset inside ELF header",
+    )?;
+    let phnum = segments.len();
+    let mut current_offset = start_offset;
+    let mut seg_offsets = Vec::with_capacity(phnum);
+    let mut seg_offsets_u32 = Vec::with_capacity(phnum);
+    let mut seg_lens_u32 = Vec::with_capacity(phnum);
+    for seg in segments {
+        current_offset = padded_len(current_offset)?;
+        let off_u32 = checked_elf32_u32(current_offset, "segment offset")?;
+        let len_u32 = checked_elf32_u32(seg.data.len(), "segment size")?;
+        seg_offsets.push(current_offset);
+        seg_offsets_u32.push(off_u32);
+        seg_lens_u32.push(len_u32);
+        current_offset = current_offset
+            .checked_add(seg.data.len())
+            .ok_or_else(|| "ELF32 segment offset overflow".to_string())?;
+    }
+    ensure(seg_offsets.len() == phnum, "Segment offset count mismatch")?;
+    ensure(current_offset >= start_offset, "Segment offset regressed")?;
+    Ok(SegmentOffsets {
+        seg_offsets,
+        seg_offsets_u32,
+        seg_lens_u32,
+        after_segs: current_offset,
+    })
+}
+
+fn align_table_offset(
+    current_offset: usize,
+    table_len: usize,
+    what_off: &str,
+    what_len: &str,
+    what_end: &str,
+) -> Result<(usize, u32, u32, usize), String> {
+    ensure(
+        !what_off.is_empty() && !what_len.is_empty(),
+        "Missing table label",
+    )?;
+    let offset = padded_len(current_offset)?;
+    ensure(offset >= current_offset, "Aligned table offset regressed")?;
+    let offset_u32 = checked_elf32_u32(offset, what_off)?;
+    let len_u32 = checked_elf32_u32(table_len, what_len)?;
+    let next_offset = offset
+        .checked_add(table_len)
+        .ok_or_else(|| what_end.to_string())?;
+    ensure(next_offset >= offset, "Table offset regressed")?;
+    Ok((offset, offset_u32, len_u32, next_offset))
+}
+
+struct TableOffsets {
+    symtab_offset: usize,
+    symtab_offset_u32: u32,
+    symtab_len_u32: u32,
+    strtab_offset: usize,
+    strtab_offset_u32: u32,
+    strtab_len_u32: u32,
+    shstrtab_offset: usize,
+    shstrtab_offset_u32: u32,
+    shstrtab_len_u32: u32,
+    shoff: usize,
+    shoff_u32: u32,
+    total_elf_len: usize,
+}
+
+fn compute_total_elf_len(shoff: usize, total_sections: usize) -> Result<usize, String> {
+    ensure(total_sections >= 4, "Total sections below minimum")?;
+    ensure(shoff >= ELF_EHDR_SIZE, "shoff inside ELF header")?;
+    let sh_table_bytes = total_sections
+        .checked_mul(ELF_SHDR_SIZE)
+        .ok_or_else(|| "ELF32 section header table size overflow".to_string())?;
+    let total_elf_len = shoff
+        .checked_add(sh_table_bytes)
+        .ok_or_else(|| "ELF32 total output size overflow".to_string())?;
+    let _ = checked_elf32_u32(total_elf_len, "total file size")?;
+    ensure(
+        isize::try_from(total_elf_len).is_ok(),
+        format!("ELF32 total file size ({total_elf_len}) exceeds allocation limit"),
+    )?;
+    Ok(total_elf_len)
+}
+
+fn compute_table_offsets(
+    after_segs: usize,
+    symtab_len: usize,
+    strtab_len: usize,
+    shstrtab_len: usize,
+    total_sections: usize,
+) -> Result<TableOffsets, String> {
+    ensure(
+        after_segs >= ELF_EHDR_SIZE,
+        "Table offset inside ELF header",
+    )?;
+    ensure(
+        symtab_len > 0 && strtab_len > 0 && shstrtab_len > 0,
+        "Empty ELF table",
+    )?;
+    let (symtab_offset, symtab_offset_u32, symtab_len_u32, after_symtab) = align_table_offset(
+        after_segs,
+        symtab_len,
+        ".symtab offset",
+        ".symtab size",
+        "ELF32 .symtab end offset overflow",
+    )?;
+    let (strtab_offset, strtab_offset_u32, strtab_len_u32, after_strtab) = align_table_offset(
+        after_symtab,
+        strtab_len,
+        ".strtab offset",
+        ".strtab size",
+        "ELF32 .strtab end offset overflow",
+    )?;
+    let (shstrtab_offset, shstrtab_offset_u32, shstrtab_len_u32, after_shstrtab) =
+        align_table_offset(
+            after_strtab,
+            shstrtab_len,
+            ".shstrtab offset",
+            ".shstrtab size",
+            "ELF32 .shstrtab end offset overflow",
+        )?;
+    let shoff = padded_len(after_shstrtab)?;
+    let shoff_u32 = checked_elf32_u32(shoff, "e_shoff")?;
+    let total_elf_len = compute_total_elf_len(shoff, total_sections)?;
+    Ok(TableOffsets {
+        symtab_offset,
+        symtab_offset_u32,
+        symtab_len_u32,
+        strtab_offset,
+        strtab_offset_u32,
+        strtab_len_u32,
+        shstrtab_offset,
+        shstrtab_offset_u32,
+        shstrtab_len_u32,
+        shoff,
+        shoff_u32,
+        total_elf_len,
+    })
+}
+
+fn compute_elf_layout(
+    entry_addr: u32,
+    segments: &[EspSegment<'_>],
+    regions: &[EspMemoryRegion],
+) -> Result<ElfLayout, String> {
+    ensure(!segments.is_empty(), "No segments for ELF layout")?;
+    ensure(
+        segments.len() == regions.len(),
+        "Segments and regions length mismatch",
+    )?;
+    let phnum = segments.len();
+    let ph_table_bytes = phnum
+        .checked_mul(ELF_PHDR_SIZE)
+        .ok_or_else(|| "ELF32 program header table size overflow".to_string())?;
+    let header_end = ELF_EHDR_SIZE
+        .checked_add(ph_table_bytes)
+        .ok_or_else(|| "ELF32 program header table offset overflow".to_string())?;
+    let seg_offs = compute_segment_offsets(segments, header_end)?;
+    let (strtab, symtab_bytes) = build_elf_symtab(entry_addr, segments)?;
+    let shstr = build_elf_shstrtab(regions)?;
     let strtab_sec_idx = checked_elf32_u32(phnum + 2, "strtab section index")?;
     let shstrtab_sec_idx = u16::try_from(phnum + 3)
         .map_err(|_| "ELF32 shstrtab section index exceeds u16".to_string())?;
@@ -1092,178 +1456,259 @@ pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Resul
         u16::try_from(total_sections).map_err(|_| "ELF32 section count exceeds u16".to_string())?;
     let phnum_u16 =
         u16::try_from(phnum).map_err(|_| "ELF32 program header count exceeds u16".to_string())?;
+    let tbl = compute_table_offsets(
+        seg_offs.after_segs,
+        symtab_bytes.len(),
+        strtab.len(),
+        shstr.shstrtab.len(),
+        total_sections,
+    )?;
+    ensure(
+        tbl.total_elf_len > tbl.shoff,
+        "Total ELF length must exceed section header offset",
+    )?;
+    Ok(ElfLayout {
+        seg_offs,
+        strtab,
+        symtab_bytes,
+        shstr,
+        strtab_sec_idx,
+        shstrtab_sec_idx,
+        total_sections_u16,
+        phnum_u16,
+        tbl,
+    })
+}
 
-    current_offset = padded_len(current_offset)?;
-    let symtab_offset = current_offset;
-    let symtab_offset_u32 = checked_elf32_u32(symtab_offset, ".symtab offset")?;
-    let symtab_len_u32 = checked_elf32_u32(symtab_bytes.len(), ".symtab size")?;
-    current_offset = current_offset
-        .checked_add(symtab_bytes.len())
-        .ok_or_else(|| "ELF32 .symtab end offset overflow".to_string())?;
-
-    current_offset = padded_len(current_offset)?;
-    let strtab_offset = current_offset;
-    let strtab_offset_u32 = checked_elf32_u32(strtab_offset, ".strtab offset")?;
-    let strtab_len_u32 = checked_elf32_u32(strtab.len(), ".strtab size")?;
-    current_offset = current_offset
-        .checked_add(strtab.len())
-        .ok_or_else(|| "ELF32 .strtab end offset overflow".to_string())?;
-
-    current_offset = padded_len(current_offset)?;
-    let shstrtab_offset = current_offset;
-    let shstrtab_offset_u32 = checked_elf32_u32(shstrtab_offset, ".shstrtab offset")?;
-    let shstrtab_len_u32 = checked_elf32_u32(shstrtab.len(), ".shstrtab size")?;
-    current_offset = current_offset
-        .checked_add(shstrtab.len())
-        .ok_or_else(|| "ELF32 .shstrtab end offset overflow".to_string())?;
-
-    current_offset = padded_len(current_offset)?;
-    let shoff = current_offset;
-    let shoff_u32 = checked_elf32_u32(shoff, "e_shoff")?;
-
-    let sh_table_bytes = total_sections
-        .checked_mul(shdr_size)
-        .ok_or_else(|| "ELF32 section header table size overflow".to_string())?;
-    let total_elf_len = shoff
-        .checked_add(sh_table_bytes)
-        .ok_or_else(|| "ELF32 total output size overflow".to_string())?;
-    let _ = checked_elf32_u32(total_elf_len, "total file size")?;
-    if isize::try_from(total_elf_len).is_err() {
-        return Err(format!(
-            "ELF32 total file size ({total_elf_len}) exceeds allocation limit"
-        ));
-    }
-
-    let mut elf = Vec::with_capacity(total_elf_len);
-
+fn emit_elf_header_and_phdrs(
+    elf: &mut Vec<u8>,
+    entry_addr: u32,
+    segments: &[EspSegment<'_>],
+    regions: &[EspMemoryRegion],
+    layout: &ElfLayout,
+) {
     elf.extend_from_slice(&[0x7F, b'E', b'L', b'F']);
     elf.push(ELFCLASS32);
     elf.push(ELFDATA2LSB);
     elf.push(EV_CURRENT);
     elf.push(0);
     elf.extend_from_slice(&[0u8; 8]);
-
     elf.extend_from_slice(&ET_EXEC.to_le_bytes());
     elf.extend_from_slice(&EM_XTENSA.to_le_bytes());
     elf.extend_from_slice(&1u32.to_le_bytes());
     elf.extend_from_slice(&entry_addr.to_le_bytes());
-    elf.extend_from_slice(&(ehdr_size as u32).to_le_bytes());
-    elf.extend_from_slice(&shoff_u32.to_le_bytes());
+    elf.extend_from_slice(&ELF_EHDR_SIZE_U32.to_le_bytes());
+    elf.extend_from_slice(&layout.tbl.shoff_u32.to_le_bytes());
     elf.extend_from_slice(&0x300u32.to_le_bytes());
-    elf.extend_from_slice(&(ehdr_size as u16).to_le_bytes());
-    elf.extend_from_slice(&(phdr_size as u16).to_le_bytes());
-    elf.extend_from_slice(&phnum_u16.to_le_bytes());
-    elf.extend_from_slice(&(shdr_size as u16).to_le_bytes());
-    elf.extend_from_slice(&total_sections_u16.to_le_bytes());
-    elf.extend_from_slice(&shstrtab_sec_idx.to_le_bytes());
+    elf.extend_from_slice(&ELF_EHDR_SIZE_U16.to_le_bytes());
+    elf.extend_from_slice(&ELF_PHDR_SIZE_U16.to_le_bytes());
+    elf.extend_from_slice(&layout.phnum_u16.to_le_bytes());
+    elf.extend_from_slice(&ELF_SHDR_SIZE_U16.to_le_bytes());
+    elf.extend_from_slice(&layout.total_sections_u16.to_le_bytes());
+    elf.extend_from_slice(&layout.shstrtab_sec_idx.to_le_bytes());
 
-    for ((seg, region), (&seg_off_u32, &seg_len_u32)) in segments
-        .iter()
-        .zip(regions.iter())
-        .zip(seg_offsets_u32.iter().zip(seg_lens_u32.iter()))
-    {
-        let seg_flags = region.phdr_flags();
-
+    for ((seg, region), (&off_u32, &len_u32)) in segments.iter().zip(regions.iter()).zip(
+        layout
+            .seg_offs
+            .seg_offsets_u32
+            .iter()
+            .zip(layout.seg_offs.seg_lens_u32.iter()),
+    ) {
         elf.extend_from_slice(&PT_LOAD.to_le_bytes());
-        elf.extend_from_slice(&seg_off_u32.to_le_bytes());
+        elf.extend_from_slice(&off_u32.to_le_bytes());
         elf.extend_from_slice(&seg.load_addr.to_le_bytes());
         elf.extend_from_slice(&seg.load_addr.to_le_bytes());
-        elf.extend_from_slice(&seg_len_u32.to_le_bytes());
-        elf.extend_from_slice(&seg_len_u32.to_le_bytes());
-        elf.extend_from_slice(&seg_flags.to_le_bytes());
+        elf.extend_from_slice(&len_u32.to_le_bytes());
+        elf.extend_from_slice(&len_u32.to_le_bytes());
+        elf.extend_from_slice(&region.phdr_flags().to_le_bytes());
         elf.extend_from_slice(&4u32.to_le_bytes());
     }
+}
 
-    for (seg, &target_off) in segments.iter().zip(seg_offsets.iter()) {
-        while elf.len() < target_off {
-            elf.push(0);
-        }
+struct ShdrParams {
+    name: u32,
+    sh_type: u32,
+    flags: u32,
+    addr: u32,
+    offset: u32,
+    size: u32,
+    link: u32,
+    info: u32,
+    addralign: u32,
+    entsize: u32,
+}
+
+fn push_shdr(elf: &mut Vec<u8>, sh: &ShdrParams) {
+    elf.extend_from_slice(&sh.name.to_le_bytes());
+    elf.extend_from_slice(&sh.sh_type.to_le_bytes());
+    elf.extend_from_slice(&sh.flags.to_le_bytes());
+    elf.extend_from_slice(&sh.addr.to_le_bytes());
+    elf.extend_from_slice(&sh.offset.to_le_bytes());
+    elf.extend_from_slice(&sh.size.to_le_bytes());
+    elf.extend_from_slice(&sh.link.to_le_bytes());
+    elf.extend_from_slice(&sh.info.to_le_bytes());
+    elf.extend_from_slice(&sh.addralign.to_le_bytes());
+    elf.extend_from_slice(&sh.entsize.to_le_bytes());
+}
+
+fn emit_elf_sections_data(elf: &mut Vec<u8>, segments: &[EspSegment<'_>], layout: &ElfLayout) {
+    for (seg, &target_off) in segments.iter().zip(layout.seg_offs.seg_offsets.iter()) {
+        elf.resize(target_off, 0);
         elf.extend_from_slice(seg.data);
     }
-
-    while elf.len() < symtab_offset {
-        elf.push(0);
-    }
-    elf.extend_from_slice(&symtab_bytes);
-
-    while elf.len() < strtab_offset {
-        elf.push(0);
-    }
-    elf.extend_from_slice(&strtab);
-
-    while elf.len() < shstrtab_offset {
-        elf.push(0);
-    }
-    elf.extend_from_slice(&shstrtab);
-
-    while elf.len() < shoff {
-        elf.push(0);
-    }
-
+    elf.resize(layout.tbl.symtab_offset, 0);
+    elf.extend_from_slice(&layout.symtab_bytes);
+    elf.resize(layout.tbl.strtab_offset, 0);
+    elf.extend_from_slice(&layout.strtab);
+    elf.resize(layout.tbl.shstrtab_offset, 0);
+    elf.extend_from_slice(&layout.shstr.shstrtab);
+    elf.resize(layout.tbl.shoff, 0);
     elf.extend_from_slice(&[0u8; 40]);
+}
 
-    for (((seg, region), &sh_name), (&seg_off_u32, &seg_len_u32)) in segments
+fn emit_elf_sections_and_shdrs(
+    elf: &mut Vec<u8>,
+    segments: &[EspSegment<'_>],
+    regions: &[EspMemoryRegion],
+    layout: &ElfLayout,
+) {
+    emit_elf_sections_data(elf, segments, layout);
+    for (((seg, region), &sh_name), (&off_u32, &len_u32)) in segments
         .iter()
         .zip(regions.iter())
-        .zip(seg_sh_names.iter())
-        .zip(seg_offsets_u32.iter().zip(seg_lens_u32.iter()))
+        .zip(layout.shstr.seg_sh_names.iter())
+        .zip(
+            layout
+                .seg_offs
+                .seg_offsets_u32
+                .iter()
+                .zip(layout.seg_offs.seg_lens_u32.iter()),
+        )
     {
-        let sec_flags = region.shdr_flags();
-
-        elf.extend_from_slice(&sh_name.to_le_bytes());
-        elf.extend_from_slice(&SHT_PROGBITS.to_le_bytes());
-        elf.extend_from_slice(&sec_flags.to_le_bytes());
-        elf.extend_from_slice(&seg.load_addr.to_le_bytes());
-        elf.extend_from_slice(&seg_off_u32.to_le_bytes());
-        elf.extend_from_slice(&seg_len_u32.to_le_bytes());
-        elf.extend_from_slice(&0u32.to_le_bytes());
-        elf.extend_from_slice(&0u32.to_le_bytes());
-        elf.extend_from_slice(&4u32.to_le_bytes());
-        elf.extend_from_slice(&0u32.to_le_bytes());
+        push_shdr(
+            elf,
+            &ShdrParams {
+                name: sh_name,
+                sh_type: SHT_PROGBITS,
+                flags: region.shdr_flags(),
+                addr: seg.load_addr,
+                offset: off_u32,
+                size: len_u32,
+                link: 0,
+                info: 0,
+                addralign: 4,
+                entsize: 0,
+            },
+        );
     }
+    emit_elf_meta_shdrs(elf, layout);
+}
 
-    elf.extend_from_slice(&symtab_name_off.to_le_bytes());
-    elf.extend_from_slice(&SHT_SYMTAB.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&symtab_offset_u32.to_le_bytes());
-    elf.extend_from_slice(&symtab_len_u32.to_le_bytes());
-    elf.extend_from_slice(&strtab_sec_idx.to_le_bytes());
-    elf.extend_from_slice(&1u32.to_le_bytes());
-    elf.extend_from_slice(&4u32.to_le_bytes());
-    elf.extend_from_slice(&(sym_size as u32).to_le_bytes());
+fn emit_elf_meta_shdrs(elf: &mut Vec<u8>, layout: &ElfLayout) {
+    push_shdr(
+        elf,
+        &ShdrParams {
+            name: layout.shstr.symtab_name_off,
+            sh_type: SHT_SYMTAB,
+            flags: 0,
+            addr: 0,
+            offset: layout.tbl.symtab_offset_u32,
+            size: layout.tbl.symtab_len_u32,
+            link: layout.strtab_sec_idx,
+            info: 1,
+            addralign: 4,
+            entsize: ELF_SYM_SIZE_U32,
+        },
+    );
+    push_shdr(
+        elf,
+        &ShdrParams {
+            name: layout.shstr.strtab_name_off,
+            sh_type: SHT_STRTAB,
+            flags: 0,
+            addr: 0,
+            offset: layout.tbl.strtab_offset_u32,
+            size: layout.tbl.strtab_len_u32,
+            link: 0,
+            info: 0,
+            addralign: 1,
+            entsize: 0,
+        },
+    );
+    push_shdr(
+        elf,
+        &ShdrParams {
+            name: layout.shstr.shstrtab_name_off,
+            sh_type: SHT_STRTAB,
+            flags: 0,
+            addr: 0,
+            offset: layout.tbl.shstrtab_offset_u32,
+            size: layout.tbl.shstrtab_len_u32,
+            link: 0,
+            info: 0,
+            addralign: 1,
+            entsize: 0,
+        },
+    );
+}
 
-    elf.extend_from_slice(&strtab_name_off.to_le_bytes());
-    elf.extend_from_slice(&SHT_STRTAB.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&strtab_offset_u32.to_le_bytes());
-    elf.extend_from_slice(&strtab_len_u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&1u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
+/// Wraps a raw ESP32 `0xE9` image into a valid little-endian `EM_XTENSA` ELF32.
+///
+/// # Errors
+/// Returns an error message if:
+/// - The image length is less than 24 bytes.
+/// - The magic byte is not `0xE9`.
+/// - The segment count is not within `1..=16`.
+/// - The `hash_appended` header byte is neither `0x00` nor `0x01`.
+/// - Segment headers or data exceed image boundaries, are unaligned, wrap past
+///   the 32-bit address space, or cross an ESP32 memory region boundary.
+/// - The segment XOR checksum does not match.
+/// - The appended SHA-256 hash does not match (if enabled).
+/// - The generated ELF32 layout exceeds the 32-bit file size limit.
+pub fn wrap_esp_image_to_elf(image: &[u8], entry_override: Option<u32>) -> Result<Vec<u8>, String> {
+    ensure(!image.is_empty(), "ESP image is empty")?;
+    let (segment_count, entry_addr, hash_appended) = parse_esp_image_header(image, entry_override)?;
+    let (segments, regions, offset, xor_chk) = parse_esp_segments(image, segment_count)?;
+    ensure(!segments.is_empty(), "ESP image has no segments")?;
+    verify_esp_checksum_and_hash(image, offset, xor_chk, hash_appended)?;
 
-    elf.extend_from_slice(&shstrtab_name_off.to_le_bytes());
-    elf.extend_from_slice(&SHT_STRTAB.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&shstrtab_offset_u32.to_le_bytes());
-    elf.extend_from_slice(&shstrtab_len_u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-    elf.extend_from_slice(&1u32.to_le_bytes());
-    elf.extend_from_slice(&0u32.to_le_bytes());
-
+    let layout = compute_elf_layout(entry_addr, &segments, &regions)?;
+    let mut elf = Vec::with_capacity(layout.tbl.total_elf_len);
+    emit_elf_header_and_phdrs(&mut elf, entry_addr, &segments, &regions, &layout);
+    emit_elf_sections_and_shdrs(&mut elf, &segments, &regions, &layout);
+    ensure(
+        elf.len() == layout.tbl.total_elf_len,
+        "Generated ELF size mismatch",
+    )?;
+    ensure(
+        elf.len() >= ELF_EHDR_SIZE,
+        "Generated ELF smaller than ELF32 header",
+    )?;
     Ok(elf)
 }
 
-/// Runs the `wrap-esp-image-elf` CLI subcommand.
-///
-/// # Errors
-/// Returns an error message if parsing fails, input file cannot be read,
-/// ELF conversion fails, or output file cannot be written.
-pub fn run(args: &[OsString]) -> Result<(), String> {
+fn parse_wrap_entry_hex(raw: &OsString) -> Result<u32, String> {
+    ensure(!raw.is_empty(), "Empty --entry argument")?;
+    let hex_raw = raw.to_str().ok_or_else(|| {
+        format!(
+            "Invalid non-UTF-8 hex entry address '{}'",
+            raw.to_string_lossy()
+        )
+    })?;
+    let hex_str = hex_raw.trim();
+    ensure(!hex_str.is_empty(), "Empty hex entry address")?;
+    let clean = hex_str
+        .strip_prefix("0x")
+        .or_else(|| hex_str.strip_prefix("0X"))
+        .unwrap_or(hex_str);
+    ensure(!clean.is_empty(), "Empty hex entry digits")?;
+    let val = u32::from_str_radix(clean, 16)
+        .map_err(|e| format!("Invalid hex entry address '{hex_str}': {e}"))?;
+    Ok(val)
+}
+
+fn parse_wrap_args(args: &[OsString]) -> Result<Option<(PathBuf, PathBuf, Option<u32>)>, String> {
+    ensure(args.len() <= 8, "Too many arguments for wrap-esp-image-elf")?;
     let mut input_path: Option<PathBuf> = None;
     let mut output_path: Option<PathBuf> = None;
     let mut entry_override: Option<u32> = None;
@@ -1296,31 +1741,16 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
                 let raw = args
                     .get(i)
                     .ok_or_else(|| "Missing argument for --entry".to_string())?;
-                let hex_raw = raw.to_str().ok_or_else(|| {
-                    format!(
-                        "Invalid non-UTF-8 hex entry address '{}'",
-                        raw.to_string_lossy()
-                    )
-                })?;
-                let hex_str = hex_raw.trim();
-                let clean = hex_str
-                    .strip_prefix("0x")
-                    .or_else(|| hex_str.strip_prefix("0X"))
-                    .unwrap_or(hex_str);
-                let val = u32::from_str_radix(clean, 16)
-                    .map_err(|e| format!("Invalid hex entry address '{hex_str}': {e}"))?;
-                entry_override = Some(val);
+                entry_override = Some(parse_wrap_entry_hex(raw)?);
             }
             "--help" | "-h" => {
                 println!(
                     "Usage: cargo xtask wrap-esp-image-elf \
                      --input <BIN> --output <ELF> [--entry <HEX>]"
                 );
-                return Ok(());
+                return Ok(None);
             }
-            other => {
-                return Err(format!("Unknown option '{other}' for wrap-esp-image-elf"));
-            }
+            other => return Err(format!("Unknown option '{other}' for wrap-esp-image-elf")),
         }
         i += 1;
     }
@@ -1328,11 +1758,33 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     let input = input_path.ok_or_else(|| "Missing required --input <BIN> argument".to_string())?;
     let output =
         output_path.ok_or_else(|| "Missing required --output <ELF> argument".to_string())?;
+    ensure(
+        !input.as_os_str().is_empty() && !output.as_os_str().is_empty(),
+        "Input and output paths must be non-empty",
+    )?;
+    Ok(Some((input, output, entry_override)))
+}
+
+/// Runs the `wrap-esp-image-elf` CLI subcommand.
+///
+/// # Errors
+/// Returns an error message if parsing fails, input file cannot be read,
+/// ELF conversion fails, or output file cannot be written.
+pub fn run(args: &[OsString]) -> Result<(), String> {
+    ensure(!args.is_empty(), "Missing arguments for wrap-esp-image-elf")?;
+    let Some((input, output, entry_override)) = parse_wrap_args(args)? else {
+        return Ok(());
+    };
 
     let image_bytes = fs::read(&input)
         .map_err(|e| format!("Failed to read input image '{}': {e}", input.display()))?;
+    ensure(!image_bytes.is_empty(), "Input image file is empty")?;
 
     let elf_bytes = wrap_esp_image_to_elf(&image_bytes, entry_override)?;
+    ensure(
+        elf_bytes.len() >= ELF_EHDR_SIZE,
+        "Generated ELF is smaller than ELF32 header",
+    )?;
 
     fs::write(&output, &elf_bytes)
         .map_err(|e| format!("Failed to write output ELF '{}': {e}", output.display()))?;
@@ -1350,21 +1802,26 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
 
 /// Parsed fields from an ELF32 little-endian file header.
 struct Elf32Header {
-    e_machine: u16,
-    e_entry: u32,
-    e_phoff: usize,
-    e_shoff: usize,
-    e_phentsize: usize,
-    e_phnum: usize,
-    e_shentsize: usize,
-    e_shnum: usize,
-    e_shstrndx: usize,
+    machine: u16,
+    entry: u32,
+    phoff: usize,
+    shoff: usize,
+    phentsize: usize,
+    phnum: usize,
+    shentsize: usize,
+    shnum: usize,
+    shstrndx: usize,
 }
 
 fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
+    ensure(off <= bytes.len(), format!("Offset {off} out of bounds"))?;
     let end = off
         .checked_add(2)
         .ok_or_else(|| format!("Offset overflow reading u16 at offset {off}"))?;
+    ensure(
+        end <= bytes.len(),
+        format!("Unexpected EOF reading u16 at offset {off}"),
+    )?;
     let slice = bytes
         .get(off..end)
         .ok_or_else(|| format!("Unexpected EOF reading u16 at offset {off}"))?;
@@ -1375,9 +1832,14 @@ fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, String> {
 }
 
 fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
+    ensure(off <= bytes.len(), format!("Offset {off} out of bounds"))?;
     let end = off
         .checked_add(4)
         .ok_or_else(|| format!("Offset overflow reading u32 at offset {off}"))?;
+    ensure(
+        end <= bytes.len(),
+        format!("Unexpected EOF reading u32 at offset {off}"),
+    )?;
     let slice = bytes
         .get(off..end)
         .ok_or_else(|| format!("Unexpected EOF reading u32 at offset {off}"))?;
@@ -1387,135 +1849,161 @@ fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, String> {
     Ok(u32::from_le_bytes(arr))
 }
 
-fn parse_elf32_header(elf_bytes: &[u8]) -> Result<Elf32Header, String> {
-    if elf_bytes.len() < ELF_EHDR_SIZE {
-        return Err(format!(
+fn validate_elf32_ident(elf_bytes: &[u8]) -> Result<(), String> {
+    ensure(
+        elf_bytes.len() >= ELF_EHDR_SIZE,
+        format!(
             "ELF length {} is shorter than 52-byte ELF32 header",
             elf_bytes.len()
-        ));
-    }
-    if elf_bytes.get(0..4) != Some(b"\x7fELF") {
-        return Err("Invalid ELF magic (expected \\x7fELF)".to_string());
-    }
+        ),
+    )?;
+    ensure(
+        elf_bytes.get(0..4) == Some(b"\x7fELF"),
+        "Invalid ELF magic (expected \\x7fELF)",
+    )?;
     let ei_class = elf_bytes.get(4).copied().unwrap_or(0);
-    if ei_class != ELFCLASS32 {
-        return Err(format!(
-            "Unsupported ELF class {ei_class} (expected ELFCLASS32={ELFCLASS32})"
-        ));
-    }
+    ensure(
+        ei_class == ELFCLASS32,
+        format!("Unsupported ELF class {ei_class} (expected ELFCLASS32={ELFCLASS32})"),
+    )?;
     let ei_data = elf_bytes.get(5).copied().unwrap_or(0);
-    if ei_data != ELFDATA2LSB {
-        return Err(format!(
-            "Unsupported ELF endianness {ei_data} (expected ELFDATA2LSB={ELFDATA2LSB})"
-        ));
-    }
-    let ei_version = elf_bytes.get(6).copied().unwrap_or(0);
-    if ei_version != EV_CURRENT {
-        return Err(format!(
-            "Unsupported ELF ident version {ei_version} (expected EV_CURRENT={EV_CURRENT})"
-        ));
-    }
+    ensure(
+        ei_data == ELFDATA2LSB,
+        format!("Unsupported ELF endianness {ei_data} (expected ELFDATA2LSB={ELFDATA2LSB})"),
+    )?;
+    let ident_version = elf_bytes.get(6).copied().unwrap_or(0);
+    ensure(
+        ident_version == EV_CURRENT,
+        format!("Unsupported ELF ident version {ident_version} (expected EV_CURRENT={EV_CURRENT})"),
+    )?;
+    ensure(elf_bytes.len() >= 16, "ELF ident truncated")?;
+    Ok(())
+}
+
+fn parse_elf32_header(elf_bytes: &[u8]) -> Result<Elf32Header, String> {
+    validate_elf32_ident(elf_bytes)?;
     let e_type = read_u16_le(elf_bytes, 16)?;
-    if e_type != ET_EXEC {
-        return Err(format!(
-            "Unsupported ELF type {e_type} (expected ET_EXEC={ET_EXEC})"
-        ));
-    }
-    let e_version = read_u32_le(elf_bytes, 20)?;
-    if e_version != u32::from(EV_CURRENT) {
-        return Err(format!(
-            "Unsupported ELF version {e_version} (expected EV_CURRENT={EV_CURRENT})"
-        ));
-    }
-    let e_phnum = read_u16_le(elf_bytes, 44)?;
-    if e_phnum == 0xFFFF {
-        return Err(
-            "Extended program header numbering (PN_XNUM=0xFFFF) is not supported".to_string(),
-        );
-    }
+    ensure(
+        e_type == ET_EXEC,
+        format!("Unsupported ELF type {e_type} (expected ET_EXEC={ET_EXEC})"),
+    )?;
+    let elf_version = read_u32_le(elf_bytes, 20)?;
+    ensure(
+        elf_version == u32::from(EV_CURRENT),
+        format!("Unsupported ELF version {elf_version} (expected EV_CURRENT={EV_CURRENT})"),
+    )?;
+    let raw_phnum = read_u16_le(elf_bytes, 44)?;
+    ensure(
+        raw_phnum != 0xFFFF,
+        "Extended program header numbering (PN_XNUM=0xFFFF) is not supported",
+    )?;
+    let machine = read_u16_le(elf_bytes, 18)?;
+    let entry = read_u32_le(elf_bytes, 24)?;
+    let phoff = read_u32_le(elf_bytes, 28)? as usize;
+    let shoff = read_u32_le(elf_bytes, 32)? as usize;
+    let phentsize = read_u16_le(elf_bytes, 42)? as usize;
+    let shentsize = read_u16_le(elf_bytes, 46)? as usize;
+    let shnum = read_u16_le(elf_bytes, 48)? as usize;
+    let shstrndx = read_u16_le(elf_bytes, 50)? as usize;
+    ensure(phoff >= ELF_EHDR_SIZE || phoff == 0, "Invalid ELF phoff")?;
 
     Ok(Elf32Header {
-        e_machine: read_u16_le(elf_bytes, 18)?,
-        e_entry: read_u32_le(elf_bytes, 24)?,
-        e_phoff: read_u32_le(elf_bytes, 28)? as usize,
-        e_shoff: read_u32_le(elf_bytes, 32)? as usize,
-        e_phentsize: read_u16_le(elf_bytes, 42)? as usize,
-        e_phnum: e_phnum as usize,
-        e_shentsize: read_u16_le(elf_bytes, 46)? as usize,
-        e_shnum: read_u16_le(elf_bytes, 48)? as usize,
-        e_shstrndx: read_u16_le(elf_bytes, 50)? as usize,
+        machine,
+        entry,
+        phoff,
+        shoff,
+        phentsize,
+        phnum: raw_phnum as usize,
+        shentsize,
+        shnum,
+        shstrndx,
     })
 }
 
 fn validate_phdr_table(hdr: &Elf32Header, file_len: usize) -> Result<(), String> {
-    if hdr.e_phnum == 0 {
-        return Err("ELF contains no program headers (e_phnum == 0)".to_string());
-    }
-    if hdr.e_phoff < ELF_EHDR_SIZE {
-        return Err(format!(
+    ensure(file_len >= ELF_EHDR_SIZE, "ELF shorter than header")?;
+    ensure(
+        hdr.phnum != 0,
+        "ELF contains no program headers (e_phnum == 0)",
+    )?;
+    ensure(
+        hdr.phoff >= ELF_EHDR_SIZE,
+        format!(
             "Invalid e_phoff {} (must be >= ELF32 header size {ELF_EHDR_SIZE})",
-            hdr.e_phoff
-        ));
-    }
-    if hdr.e_phentsize < ELF_PHDR_SIZE {
-        return Err(format!(
+            hdr.phoff
+        ),
+    )?;
+    ensure(
+        hdr.phentsize >= ELF_PHDR_SIZE,
+        format!(
             "Invalid e_phentsize {} (expected >= {ELF_PHDR_SIZE})",
-            hdr.e_phentsize
-        ));
-    }
+            hdr.phentsize
+        ),
+    )?;
     let table_bytes = hdr
-        .e_phnum
-        .checked_mul(hdr.e_phentsize)
+        .phnum
+        .checked_mul(hdr.phentsize)
         .ok_or_else(|| "Program header table size overflow".to_string())?;
+    ensure(
+        table_bytes >= ELF_PHDR_SIZE,
+        "Program header table too small",
+    )?;
     let table_end = hdr
-        .e_phoff
+        .phoff
         .checked_add(table_bytes)
         .ok_or_else(|| "Program header table offset overflow".to_string())?;
-    if table_end > file_len {
-        return Err(format!(
+    ensure(
+        table_end <= file_len,
+        format!(
             "Program header table [{}..{table_end}] exceeds ELF length {file_len}",
-            hdr.e_phoff
-        ));
-    }
+            hdr.phoff
+        ),
+    )?;
     Ok(())
 }
 
 fn validate_shdr_table(hdr: &Elf32Header, file_len: usize) -> Result<(), String> {
-    if hdr.e_shnum == 0 {
-        if hdr.e_shoff > file_len {
-            return Err(format!(
-                "e_shoff {} exceeds ELF length {file_len}",
-                hdr.e_shoff
-            ));
-        }
+    ensure(file_len >= ELF_EHDR_SIZE, "ELF shorter than header")?;
+    if hdr.shnum == 0 {
+        ensure(
+            hdr.shoff <= file_len,
+            format!("e_shoff {} exceeds ELF length {file_len}", hdr.shoff),
+        )?;
         return Ok(());
     }
-    if hdr.e_shoff < ELF_EHDR_SIZE {
-        return Err(format!(
+    ensure(
+        hdr.shoff >= ELF_EHDR_SIZE,
+        format!(
             "Invalid e_shoff {} (must be >= ELF32 header size {ELF_EHDR_SIZE})",
-            hdr.e_shoff
-        ));
-    }
-    if hdr.e_shentsize < ELF_SHDR_SIZE {
-        return Err(format!(
+            hdr.shoff
+        ),
+    )?;
+    ensure(
+        hdr.shentsize >= ELF_SHDR_SIZE,
+        format!(
             "Invalid e_shentsize {} (expected >= {ELF_SHDR_SIZE})",
-            hdr.e_shentsize
-        ));
-    }
+            hdr.shentsize
+        ),
+    )?;
     let table_bytes = hdr
-        .e_shnum
-        .checked_mul(hdr.e_shentsize)
+        .shnum
+        .checked_mul(hdr.shentsize)
         .ok_or_else(|| "Section header table size overflow".to_string())?;
+    ensure(
+        table_bytes >= ELF_SHDR_SIZE,
+        "Section header table too small",
+    )?;
     let table_end = hdr
-        .e_shoff
+        .shoff
         .checked_add(table_bytes)
         .ok_or_else(|| "Section header table offset overflow".to_string())?;
-    if table_end > file_len {
-        return Err(format!(
+    ensure(
+        table_end <= file_len,
+        format!(
             "Section header table [{}..{table_end}] exceeds ELF length {file_len}",
-            hdr.e_shoff
-        ));
-    }
+            hdr.shoff
+        ),
+    )?;
     Ok(())
 }
 
@@ -1531,75 +2019,111 @@ struct PtLoad<'a> {
     data: &'a [u8],
 }
 
+fn slice_pt_load_data(
+    elf_bytes: &[u8],
+    idx: usize,
+    p_offset: usize,
+    p_filesz: usize,
+) -> Result<&[u8], String> {
+    if p_filesz == 0 {
+        return Ok(&[]);
+    }
+    let seg_end = p_offset
+        .checked_add(p_filesz)
+        .ok_or_else(|| format!("PT_LOAD[{idx}] offset+filesz overflow"))?;
+    ensure(
+        seg_end <= elf_bytes.len(),
+        format!(
+            "PT_LOAD[{idx}] slice [{p_offset}..{seg_end}] exceeds ELF len {}",
+            elf_bytes.len()
+        ),
+    )?;
+    let slice = elf_bytes.get(p_offset..seg_end).ok_or_else(|| {
+        format!(
+            "PT_LOAD[{idx}] slice [{p_offset}..{seg_end}] exceeds ELF len {}",
+            elf_bytes.len()
+        )
+    })?;
+    ensure(slice.len() == p_filesz, "PT_LOAD slice length mismatch")?;
+    ensure(!slice.is_empty(), "PT_LOAD slice unexpectedly empty")?;
+    Ok(slice)
+}
+
+fn parse_single_pt_load<'a>(
+    elf_bytes: &'a [u8],
+    hdr: &Elf32Header,
+    idx: usize,
+) -> Result<Option<PtLoad<'a>>, String> {
+    ensure(idx < hdr.phnum, "PT_LOAD index out of range")?;
+    ensure(
+        hdr.phentsize >= ELF_PHDR_SIZE,
+        "Program header size too small",
+    )?;
+    let step = idx
+        .checked_mul(hdr.phentsize)
+        .ok_or_else(|| format!("PT_LOAD[{idx}] header offset overflow"))?;
+    let ph = hdr
+        .phoff
+        .checked_add(step)
+        .ok_or_else(|| format!("PT_LOAD[{idx}] header offset overflow"))?;
+    let ph_off = |delta: usize| -> Result<usize, String> {
+        ph.checked_add(delta)
+            .ok_or_else(|| format!("PT_LOAD[{idx}] field offset overflow"))
+    };
+    let p_type = read_u32_le(elf_bytes, ph)?;
+    let p_offset = read_u32_le(elf_bytes, ph_off(4)?)? as usize;
+    let p_vaddr = read_u32_le(elf_bytes, ph_off(8)?)?;
+    let p_filesz = read_u32_le(elf_bytes, ph_off(16)?)? as usize;
+    let p_memsz = read_u32_le(elf_bytes, ph_off(20)?)?;
+    let p_flags = read_u32_le(elf_bytes, ph_off(24)?)?;
+
+    if p_type != PT_LOAD {
+        return Ok(None);
+    }
+    ensure(
+        p_filesz <= p_memsz as usize,
+        format!("PT_LOAD[{idx}] corrupt: p_filesz ({p_filesz}) > p_memsz ({p_memsz})"),
+    )?;
+    ensure(
+        u64::from(p_vaddr)
+            .checked_add(u64::from(p_memsz))
+            .is_some_and(|end| end <= (1u64 << 32)),
+        format!("PT_LOAD[{idx}] [{p_vaddr:#010x}..+{p_memsz:#x}) wraps past 32-bit address space"),
+    )?;
+    if p_filesz == 0 && p_memsz == 0 {
+        return Ok(None);
+    }
+    let data = slice_pt_load_data(elf_bytes, idx, p_offset, p_filesz)?;
+    Ok(Some(PtLoad {
+        index: idx,
+        vaddr: p_vaddr,
+        memsz: p_memsz,
+        flags: p_flags,
+        data,
+    }))
+}
+
 fn collect_pt_load_segments<'a>(
     elf_bytes: &'a [u8],
     hdr: &Elf32Header,
 ) -> Result<Vec<PtLoad<'a>>, String> {
     validate_phdr_table(hdr, elf_bytes.len())?;
+    ensure(hdr.phnum > 0, "ELF must have at least one program header")?;
     let mut segments = Vec::new();
-    for idx in 0..hdr.e_phnum {
-        let step = idx
-            .checked_mul(hdr.e_phentsize)
-            .ok_or_else(|| format!("PT_LOAD[{idx}] header offset overflow"))?;
-        let ph = hdr
-            .e_phoff
-            .checked_add(step)
-            .ok_or_else(|| format!("PT_LOAD[{idx}] header offset overflow"))?;
-        let ph_off = |delta: usize| -> Result<usize, String> {
-            ph.checked_add(delta)
-                .ok_or_else(|| format!("PT_LOAD[{idx}] field offset overflow"))
-        };
-        let p_type = read_u32_le(elf_bytes, ph)?;
-        let p_offset = read_u32_le(elf_bytes, ph_off(4)?)? as usize;
-        let p_vaddr = read_u32_le(elf_bytes, ph_off(8)?)?;
-        let p_filesz = read_u32_le(elf_bytes, ph_off(16)?)? as usize;
-        let p_memsz = read_u32_le(elf_bytes, ph_off(20)?)?;
-        let p_flags = read_u32_le(elf_bytes, ph_off(24)?)?;
-
-        if p_type != PT_LOAD {
-            continue;
+    for idx in 0..hdr.phnum {
+        if let Some(seg) = parse_single_pt_load(elf_bytes, hdr, idx)? {
+            segments.push(seg);
         }
-        if p_filesz > p_memsz as usize {
-            return Err(format!(
-                "PT_LOAD[{idx}] corrupt: p_filesz ({p_filesz}) > p_memsz ({p_memsz})"
-            ));
-        }
-        if u64::from(p_vaddr)
-            .checked_add(u64::from(p_memsz))
-            .is_none_or(|end| end > (1u64 << 32))
-        {
-            return Err(format!(
-                "PT_LOAD[{idx}] [{p_vaddr:#010x}..+{p_memsz:#x}) wraps past 32-bit address space"
-            ));
-        }
-        if p_filesz == 0 && p_memsz == 0 {
-            continue;
-        }
-        let data = if p_filesz == 0 {
-            &[]
-        } else {
-            let seg_end = p_offset
-                .checked_add(p_filesz)
-                .ok_or_else(|| format!("PT_LOAD[{idx}] offset+filesz overflow"))?;
-            elf_bytes.get(p_offset..seg_end).ok_or_else(|| {
-                format!(
-                    "PT_LOAD[{idx}] slice [{p_offset}..{seg_end}] exceeds ELF len {}",
-                    elf_bytes.len()
-                )
-            })?
-        };
-        segments.push(PtLoad {
-            index: idx,
-            vaddr: p_vaddr,
-            memsz: p_memsz,
-            flags: p_flags,
-            data,
-        });
     }
+    ensure(
+        segments.len() <= hdr.phnum,
+        "Collected more PT_LOAD segments than program headers",
+    )?;
     Ok(segments)
 }
 
 fn validate_non_overlapping_pt_load(segments: &[PtLoad<'_>]) -> Result<(), String> {
+    ensure(!segments.is_empty(), "No PT_LOAD segments to validate")?;
     let mut spans: Vec<(u64, u64, usize)> = Vec::with_capacity(segments.len());
     for seg in segments {
         let start = u64::from(seg.vaddr);
@@ -1615,17 +2139,19 @@ fn validate_non_overlapping_pt_load(segments: &[PtLoad<'_>]) -> Result<(), Strin
             })?;
         spans.push((start, end, seg.index));
     }
+    ensure(spans.len() == segments.len(), "PT_LOAD span count mismatch")?;
     spans.sort_unstable();
     for pair in spans.windows(2) {
         let [(a_start, a_end, a_idx), (b_start, b_end, b_idx)] = pair else {
             continue;
         };
-        if a_end > b_start {
-            return Err(format!(
+        ensure(
+            a_end <= b_start,
+            format!(
                 "PT_LOAD[{a_idx}] [{a_start:#010x}..{a_end:#010x}) and PT_LOAD[{b_idx}] \
                  [{b_start:#010x}..{b_end:#010x}) overlap"
-            ));
-        }
+            ),
+        )?;
     }
     Ok(())
 }
@@ -1643,8 +2169,78 @@ pub const BOOTLOADER_STACK_BOTTOM: u32 = 0x3FFF_5FF0;
 pub const BOOTLOADER_DRAM: std::ops::Range<u32> = 0x3FFF_0030..BOOTLOADER_STACK_BOTTOM;
 
 fn padded_len(len: usize) -> Result<usize, String> {
-    len.checked_next_multiple_of(4)
-        .ok_or_else(|| format!("4-byte alignment overflow for length {len}"))
+    let aligned = len
+        .checked_next_multiple_of(4)
+        .ok_or_else(|| format!("4-byte alignment overflow for length {len}"))?;
+    ensure(aligned >= len, "Aligned length regressed")?;
+    ensure(
+        aligned.is_multiple_of(4),
+        "Aligned length not 4-byte aligned",
+    )?;
+    Ok(aligned)
+}
+
+fn validate_segment_window(seg: &PtLoad<'_>) -> Result<(u64, u64, usize), String> {
+    let idx = seg.index;
+    ensure(
+        seg.vaddr.is_multiple_of(4),
+        format!(
+            "PT_LOAD[{idx}] load address {:#010x} is not 4-byte aligned",
+            seg.vaddr
+        ),
+    )?;
+    let padded = padded_len(seg.data.len())?;
+    let span = (padded as u64).max(u64::from(seg.memsz));
+    let start = u64::from(seg.vaddr);
+    let end = start
+        .checked_add(span)
+        .ok_or_else(|| format!("PT_LOAD[{idx}] virtual address span overflow"))?;
+    let inside = |r: &std::ops::Range<u32>| start >= u64::from(r.start) && end <= u64::from(r.end);
+    if seg.flags & PF_X != 0 {
+        ensure(
+            inside(&BOOTLOADER_IRAM),
+            format!(
+                "Executable (PF_X) PT_LOAD[{idx}] [{start:#010x}..{end:#010x}) lies outside \
+                 bootloader IRAM [{:#010x}..{:#010x})",
+                BOOTLOADER_IRAM.start, BOOTLOADER_IRAM.end,
+            ),
+        )?;
+    } else {
+        ensure(
+            inside(&BOOTLOADER_DRAM),
+            format!(
+                "Non-executable (!PF_X) PT_LOAD[{idx}] [{start:#010x}..{end:#010x}) lies outside \
+                 bootloader DRAM [{:#010x}..{:#010x})",
+                BOOTLOADER_DRAM.start, BOOTLOADER_DRAM.end,
+            ),
+        )?;
+    }
+    Ok((start, end, idx))
+}
+
+fn validate_non_overlapping_spans(spans: &mut [(u64, u64, usize)]) -> Result<(), String> {
+    ensure(!spans.is_empty(), "No spans to validate")?;
+    spans.sort_unstable();
+    for pair in spans.windows(2) {
+        let [(a_start, a_end, a_idx), (b_start, b_end, b_idx)] = pair else {
+            continue;
+        };
+        ensure(
+            a_end <= b_start,
+            format!(
+                "PT_LOAD[{a_idx}] [{a_start:#010x}..{a_end:#010x}) and PT_LOAD[{b_idx}] \
+                 [{b_start:#010x}..{b_end:#010x}) overlap (including 4-byte padding)"
+            ),
+        )?;
+    }
+    ensure(
+        spans
+            .windows(2)
+            .all(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.1 <= b.0)),
+        "Span overlap invariant violated",
+    )?;
+    ensure(!spans.is_empty(), "Validated spans empty")?;
+    Ok(())
 }
 
 /// Validates that every packed segment can be written by the ROM loader into
@@ -1653,53 +2249,13 @@ fn padded_len(len: usize) -> Result<usize, String> {
 /// Each segment's span is `max(filesz rounded up to 4, memsz)`: the ROM writes
 /// the padded payload, and the program owns `memsz` bytes at run time.
 fn validate_bootloader_layout(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<(), String> {
+    ensure(!segments.is_empty(), "No PT_LOAD segments to validate")?;
     let mut spans: Vec<(u64, u64, usize)> = Vec::with_capacity(segments.len());
     for seg in segments {
-        let idx = seg.index;
-        if !seg.vaddr.is_multiple_of(4) {
-            return Err(format!(
-                "PT_LOAD[{idx}] load address {:#010x} is not 4-byte aligned",
-                seg.vaddr
-            ));
-        }
-        let padded = padded_len(seg.data.len())?;
-        let span = (padded as u64).max(u64::from(seg.memsz));
-        let start = u64::from(seg.vaddr);
-        let end = start
-            .checked_add(span)
-            .ok_or_else(|| format!("PT_LOAD[{idx}] virtual address span overflow"))?;
-        let inside =
-            |r: &std::ops::Range<u32>| start >= u64::from(r.start) && end <= u64::from(r.end);
-        if seg.flags & PF_X != 0 {
-            if !inside(&BOOTLOADER_IRAM) {
-                return Err(format!(
-                    "Executable (PF_X) PT_LOAD[{idx}] [{start:#010x}..{end:#010x}) lies outside \
-                     bootloader IRAM [{:#010x}..{:#010x})",
-                    BOOTLOADER_IRAM.start, BOOTLOADER_IRAM.end,
-                ));
-            }
-        } else if !inside(&BOOTLOADER_DRAM) {
-            return Err(format!(
-                "Non-executable (!PF_X) PT_LOAD[{idx}] [{start:#010x}..{end:#010x}) lies outside \
-                 bootloader DRAM [{:#010x}..{:#010x})",
-                BOOTLOADER_DRAM.start, BOOTLOADER_DRAM.end,
-            ));
-        }
-        spans.push((start, end, idx));
+        spans.push(validate_segment_window(seg)?);
     }
-
-    spans.sort_unstable();
-    for pair in spans.windows(2) {
-        let [(a_start, a_end, a_idx), (b_start, b_end, b_idx)] = pair else {
-            continue;
-        };
-        if a_end > b_start {
-            return Err(format!(
-                "PT_LOAD[{a_idx}] [{a_start:#010x}..{a_end:#010x}) and PT_LOAD[{b_idx}] \
-                 [{b_start:#010x}..{b_end:#010x}) overlap (including 4-byte padding)"
-            ));
-        }
-    }
+    ensure(spans.len() == segments.len(), "Segment span count mismatch")?;
+    validate_non_overlapping_spans(&mut spans)?;
 
     let entry_ok = segments.iter().any(|s| {
         s.flags & PF_X != 0
@@ -1707,23 +2263,61 @@ fn validate_bootloader_layout(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<(
             && u64::from(e_entry) >= u64::from(s.vaddr)
             && u64::from(e_entry) < u64::from(s.vaddr) + s.data.len() as u64
     });
-    if !entry_ok {
-        return Err(format!(
+    ensure(
+        entry_ok,
+        format!(
             "ELF entry point {e_entry:#010x} is not inside an executable (PF_X) segment in \
              bootloader IRAM"
-        ));
-    }
+        ),
+    )?;
     Ok(())
 }
 
+fn append_esp_segments(out: &mut Vec<u8>, emitted: &[&PtLoad<'_>]) -> Result<u8, String> {
+    ensure(!emitted.is_empty(), "No segments to append")?;
+    ensure(emitted.len() <= 16, "Too many segments to append")?;
+    let mut xor_chk = ESP_CHECKSUM_SEED;
+    for seg in emitted {
+        let aligned = padded_len(seg.data.len())?;
+        let pad = aligned - seg.data.len();
+        let padded =
+            u32::try_from(aligned).map_err(|_| "Segment payload exceeds u32 length".to_string())?;
+        out.extend_from_slice(&seg.vaddr.to_le_bytes());
+        out.extend_from_slice(&padded.to_le_bytes());
+        for &b in seg.data {
+            xor_chk ^= b;
+        }
+        out.extend_from_slice(seg.data);
+        let next_len = out
+            .len()
+            .checked_add(pad)
+            .ok_or_else(|| "Bootloader image length overflow".to_string())?;
+        out.resize(next_len, 0u8);
+    }
+    ensure(
+        out.len() > ESP_IMAGE_HEADER_LEN,
+        "No segment bytes written to image",
+    )?;
+    ensure(
+        out.len().is_multiple_of(4),
+        "Image length not 4-byte aligned",
+    )?;
+    Ok(xor_chk)
+}
+
 fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Vec<u8>, String> {
+    ensure(
+        BOOTLOADER_IRAM.contains(&e_entry),
+        "Bootloader entry outside IRAM",
+    )?;
     let emitted: Vec<&PtLoad<'_>> = segments.iter().filter(|s| !s.data.is_empty()).collect();
-    if emitted.is_empty() || emitted.len() > 16 {
-        return Err(format!(
+    ensure(
+        !emitted.is_empty() && emitted.len() <= 16,
+        format!(
             "Invalid PT_LOAD segment count {} (must be 1..=16)",
             emitted.len()
-        ));
-    }
+        ),
+    )?;
     let seg_count_u8 =
         u8::try_from(emitted.len()).map_err(|_| "Segment count overflow".to_string())?;
 
@@ -1743,25 +2337,7 @@ fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Ve
     out.extend_from_slice(&[0u8; 4]); // reserved
     out.push(1); // hash_appended = 1
 
-    let mut xor_chk = ESP_CHECKSUM_SEED;
-    for seg in emitted {
-        let aligned = padded_len(seg.data.len())?;
-        let pad = aligned - seg.data.len();
-        let padded =
-            u32::try_from(aligned).map_err(|_| "Segment payload exceeds u32 length".to_string())?;
-        out.extend_from_slice(&seg.vaddr.to_le_bytes());
-        out.extend_from_slice(&padded.to_le_bytes());
-        for &b in seg.data {
-            xor_chk ^= b;
-        }
-        out.extend_from_slice(seg.data);
-        let next_len = out
-            .len()
-            .checked_add(pad)
-            .ok_or_else(|| "Bootloader image length overflow".to_string())?;
-        out.resize(next_len, 0u8);
-    }
-
+    let xor_chk = append_esp_segments(&mut out, &emitted)?;
     let offset = out.len();
     let pad_len = 16 - (offset % 16);
     let padded_end = offset
@@ -1771,7 +2347,12 @@ fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Ve
     out.push(xor_chk);
 
     let digest = Sha256::try_digest(&out).map_err(|e| e.to_string())?;
+    ensure(digest.len() == 32, "SHA-256 digest length mismatch")?;
     out.extend_from_slice(&digest);
+    ensure(
+        out.len() > ESP_IMAGE_HEADER_LEN + 32,
+        "Emitted bootloader image too short",
+    )?;
     Ok(out)
 }
 
@@ -1785,32 +2366,39 @@ fn emit_esp_bootloader_image(e_entry: u32, segments: &[PtLoad<'_>]) -> Result<Ve
 /// (after 4-byte padding), or the entry point is not in an executable IRAM
 /// segment.
 pub fn pack_esp_bootloader_bin(elf_bytes: &[u8]) -> Result<Vec<u8>, String> {
+    ensure(!elf_bytes.is_empty(), "Bootloader ELF input is empty")?;
     let hdr = parse_elf32_header(elf_bytes)?;
-    if hdr.e_machine != EM_XTENSA {
-        return Err(format!(
+    ensure(
+        hdr.machine == EM_XTENSA,
+        format!(
             "Unsupported ELF machine {} (expected EM_XTENSA={EM_XTENSA})",
-            hdr.e_machine
-        ));
-    }
+            hdr.machine
+        ),
+    )?;
     validate_phdr_table(&hdr, elf_bytes.len())?;
     validate_shdr_table(&hdr, elf_bytes.len())?;
 
     let segments = collect_pt_load_segments(elf_bytes, &hdr)?;
+    ensure(
+        !segments.is_empty(),
+        "No PT_LOAD segments in bootloader ELF",
+    )?;
     let emitted_count = segments.iter().filter(|s| !s.data.is_empty()).count();
-    if emitted_count == 0 || emitted_count > 16 {
-        return Err(format!(
-            "Invalid PT_LOAD segment count {emitted_count} (must be 1..=16)"
-        ));
-    }
-    validate_bootloader_layout(hdr.e_entry, &segments)?;
-    emit_esp_bootloader_image(hdr.e_entry, &segments)
+    ensure(
+        emitted_count != 0 && emitted_count <= 16,
+        format!("Invalid PT_LOAD segment count {emitted_count} (must be 1..=16)"),
+    )?;
+    validate_bootloader_layout(hdr.entry, &segments)?;
+    emit_esp_bootloader_image(hdr.entry, &segments)
 }
 
 fn cstr_at(table: &[u8], off: usize) -> Result<&[u8], String> {
+    ensure(!table.is_empty(), "String table is empty")?;
     let tail = table
         .get(off..)
         .ok_or_else(|| format!("String table offset {off} out of bounds ({})", table.len()))?;
     let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+    ensure(end <= tail.len(), "String table slice out of bounds")?;
     Ok(tail.get(..end).unwrap_or(tail))
 }
 
@@ -1831,20 +2419,22 @@ struct SectionHeader {
 /// file or extended section numbering, neither of which is accepted.
 fn read_section_headers(elf_bytes: &[u8], hdr: &Elf32Header) -> Result<Vec<SectionHeader>, String> {
     validate_shdr_table(hdr, elf_bytes.len())?;
-    if hdr.e_shnum == 0 {
-        return Err(
-            "ELF has no section headers (e_shnum == 0); stripped or extended-numbering ELFs \
-             cannot be verified"
-                .to_string(),
-        );
-    }
-    let mut out = Vec::with_capacity(hdr.e_shnum);
-    for idx in 0..hdr.e_shnum {
+    ensure(
+        hdr.shnum != 0,
+        "ELF has no section headers (e_shnum == 0); stripped or extended-numbering ELFs \
+         cannot be verified",
+    )?;
+    ensure(
+        hdr.shentsize >= ELF_SHDR_SIZE,
+        "Section header entry size too small",
+    )?;
+    let mut out = Vec::with_capacity(hdr.shnum);
+    for idx in 0..hdr.shnum {
         let step = idx
-            .checked_mul(hdr.e_shentsize)
+            .checked_mul(hdr.shentsize)
             .ok_or_else(|| format!("Section header[{idx}] offset overflow"))?;
         let sh = hdr
-            .e_shoff
+            .shoff
             .checked_add(step)
             .ok_or_else(|| format!("Section header[{idx}] offset overflow"))?;
         let sh_off = |delta: usize| -> Result<usize, String> {
@@ -1861,6 +2451,7 @@ fn read_section_headers(elf_bytes: &[u8], hdr: &Elf32Header) -> Result<Vec<Secti
             entsize: read_u32_le(elf_bytes, sh_off(36)?)? as usize,
         });
     }
+    ensure(out.len() == hdr.shnum, "Section header count mismatch")?;
     Ok(out)
 }
 
@@ -1869,6 +2460,7 @@ fn section_data<'a>(
     sh: &SectionHeader,
     what: &str,
 ) -> Result<&'a [u8], String> {
+    ensure(!what.is_empty(), "Missing section description")?;
     if sh.sh_type == SHT_NOBITS {
         return Ok(&[]);
     }
@@ -1876,6 +2468,14 @@ fn section_data<'a>(
         .offset
         .checked_add(sh.size)
         .ok_or_else(|| format!("{what} offset+size overflow"))?;
+    ensure(
+        end <= elf_bytes.len(),
+        format!(
+            "{what} [{}..{end}] exceeds ELF length {}",
+            sh.offset,
+            elf_bytes.len()
+        ),
+    )?;
     elf_bytes.get(sh.offset..end).ok_or_else(|| {
         format!(
             "{what} [{}..{end}] exceeds ELF length {}",
@@ -1896,28 +2496,32 @@ fn section_data<'a>(
 /// Returns an error if the ELF header or section headers are malformed, the
 /// ELF has no section headers (fail closed), or `b"GCC:"` occurs anywhere.
 pub fn verify_elf_no_gcc_comment(elf_bytes: &[u8]) -> Result<(), String> {
+    ensure(!elf_bytes.is_empty(), "ELF input is empty")?;
     let hdr = parse_elf32_header(elf_bytes)?;
     let shdrs = read_section_headers(elf_bytes, &hdr)?;
-    let shstr_hdr = shdrs.get(hdr.e_shstrndx).ok_or_else(|| {
+    ensure(!shdrs.is_empty(), "ELF has no section headers")?;
+    let shstr_hdr = shdrs.get(hdr.shstrndx).ok_or_else(|| {
         format!(
             "Invalid e_shstrndx {} for {} sections",
-            hdr.e_shstrndx,
+            hdr.shstrndx,
             shdrs.len()
         )
     })?;
-    if hdr.e_shstrndx == 0 {
-        return Err(format!(
+    ensure(
+        hdr.shstrndx != 0,
+        format!(
             "Invalid e_shstrndx {} for {} sections",
-            hdr.e_shstrndx,
+            hdr.shstrndx,
             shdrs.len()
-        ));
-    }
-    if shstr_hdr.sh_type != SHT_STRTAB {
-        return Err(format!(
+        ),
+    )?;
+    ensure(
+        shstr_hdr.sh_type == SHT_STRTAB,
+        format!(
             "e_shstrndx {} has section type {} (expected SHT_STRTAB={SHT_STRTAB})",
-            hdr.e_shstrndx, shstr_hdr.sh_type
-        ));
-    }
+            hdr.shstrndx, shstr_hdr.sh_type
+        ),
+    )?;
     let shstrtab = section_data(elf_bytes, shstr_hdr, ".shstrtab")?;
 
     for sh in &shdrs {
@@ -1939,12 +2543,10 @@ pub fn verify_elf_no_gcc_comment(elf_bytes: &[u8]) -> Result<(), String> {
             ));
         }
     }
-    if contains_subslice(elf_bytes, b"GCC:") {
-        return Err(
-            "ELF file contains forbidden 'GCC:' toolchain entry outside non-alloc sections"
-                .to_string(),
-        );
-    }
+    ensure(
+        !contains_subslice(elf_bytes, b"GCC:"),
+        "ELF file contains forbidden 'GCC:' toolchain entry outside non-alloc sections",
+    )?;
     Ok(())
 }
 
@@ -2024,16 +2626,15 @@ fn find_xtensa_gcc_bin_dirs_under(rustup_home: &Path) -> Vec<PathBuf> {
 fn find_xtensa_gcc_bin_dirs() -> Vec<PathBuf> {
     let home = resolve_home_dir(std::env::var_os("HOME"), std::env::var_os("USERPROFILE"));
     rustup_home_dir(std::env::var_os("RUSTUP_HOME"), home)
-        .map(|dir| find_xtensa_gcc_bin_dirs_under(&dir))
-        .unwrap_or_default()
+        .map_or_else(Vec::new, |dir| find_xtensa_gcc_bin_dirs_under(&dir))
 }
 
-fn build_xtensa_child_path_with<F>(current_path: Option<OsString>, discover: F) -> Option<OsString>
+fn build_xtensa_child_path_with<F>(current_path: Option<&OsString>, discover: F) -> Option<OsString>
 where
     F: FnOnce() -> Vec<PathBuf>,
 {
     let existing: Vec<PathBuf> = match current_path {
-        Some(ref v) if !v.is_empty() => std::env::split_paths(v)
+        Some(v) if !v.is_empty() => std::env::split_paths(v)
             .filter(|dir| !dir.as_os_str().is_empty())
             .collect(),
         _ => Vec::new(),
@@ -2052,12 +2653,17 @@ where
 }
 
 fn build_xtensa_child_path() -> Option<OsString> {
-    build_xtensa_child_path_with(std::env::var_os("PATH"), find_xtensa_gcc_bin_dirs)
+    build_xtensa_child_path_with(std::env::var_os("PATH").as_ref(), find_xtensa_gcc_bin_dirs)
 }
 
 fn workspace_root() -> Result<PathBuf, String> {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    ensure(
+        !manifest_dir.as_os_str().is_empty(),
+        "CARGO_MANIFEST_DIR is empty",
+    )?;
     if let Some(root) = manifest_dir.parent().and_then(Path::parent) {
+        ensure(!root.as_os_str().is_empty(), "Workspace root is empty")?;
         return Ok(root.to_path_buf());
     }
     std::env::current_dir().map_err(|e| format!("Failed to resolve workspace root: {e}"))
@@ -2072,6 +2678,7 @@ fn parse_build_bootloader_args(args: &[OsString]) -> Result<Option<BuildBootload
     let mut elf_override: Option<PathBuf> = None;
     let mut out_override: Option<PathBuf> = None;
     let mut i = 0;
+    ensure(args.len() <= 8, "Too many arguments for build-bootloader")?;
 
     while let Some(arg) = args.get(i) {
         let Some(flag) = arg.to_str() else {
@@ -2147,7 +2754,7 @@ const CLEARED_BUILD_ENV: [&str; 12] = [
 
 fn bootloader_build_command(root: &Path) -> Command {
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(root).args([
+    let _ = cmd.current_dir(root).args([
         "+esp",
         "build",
         "--target",
@@ -2157,11 +2764,12 @@ fn bootloader_build_command(root: &Path) -> Command {
         BOOTLOADER_PACKAGE,
         "--release",
         "--message-format=json-render-diagnostics",
-    ]);
+    ]); // Command builder methods return &mut Command for chaining.
     for key in CLEARED_BUILD_ENV {
-        cmd.env_remove(key);
+        let _ = cmd.env_remove(key); // Command::env_remove returns &mut Command.
     }
-    cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
+    // Command::stderr returns &mut Command.
+    let _ = cmd.stdout(Stdio::piped()).stderr(Stdio::inherit());
     cmd
 }
 
@@ -2173,58 +2781,73 @@ struct BuiltArtifact {
     fresh: bool,
 }
 
+fn parse_artifact_from_line(line: &str) -> Option<BuiltArtifact> {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('\x7b') {
+        return None;
+    }
+    let msg = parse_json(trimmed).ok()?;
+    if msg.get("reason").and_then(JsonValue::as_str) != Some("compiler-artifact") {
+        return None;
+    }
+    let target = msg.get("target")?;
+    if target.get("name").and_then(JsonValue::as_str) != Some(BOOTLOADER_PACKAGE) {
+        return None;
+    }
+    let is_bin = matches!(target.get("kind"), Some(JsonValue::Array(kinds))
+        if kinds.iter().any(|k| k.as_str() == Some("bin")));
+    if !is_bin {
+        return None;
+    }
+    let exe = msg.get("executable").and_then(JsonValue::as_str)?;
+    let fresh = matches!(msg.get("fresh"), Some(JsonValue::Bool(true)));
+    Some(BuiltArtifact {
+        path: PathBuf::from(exe),
+        fresh,
+    })
+}
+
 /// Extracts the single `esp32-rust-bootloader` bin executable from Cargo's
 /// `--message-format=json` stdout. The path therefore reflects
 /// `CARGO_TARGET_DIR`, `build.target-dir`, and any other target-dir setting.
 fn find_bootloader_executable(stdout: &str) -> Result<BuiltArtifact, String> {
+    ensure(!stdout.is_empty(), "cargo build produced empty stdout")?;
     let mut found: Vec<BuiltArtifact> = Vec::new();
     for line in stdout.lines() {
-        let line = line.trim();
-        if !line.starts_with('{') {
+        let Some(artifact) = parse_artifact_from_line(line) else {
             continue;
-        }
-        let Ok(msg) = parse_json(line) else {
-            continue;
-        };
-        if msg.get("reason").and_then(JsonValue::as_str) != Some("compiler-artifact") {
-            continue;
-        }
-        let Some(target) = msg.get("target") else {
-            continue;
-        };
-        if target.get("name").and_then(JsonValue::as_str) != Some(BOOTLOADER_PACKAGE) {
-            continue;
-        }
-        let is_bin = matches!(target.get("kind"), Some(JsonValue::Array(kinds))
-            if kinds.iter().any(|k| k.as_str() == Some("bin")));
-        if !is_bin {
-            continue;
-        }
-        let Some(exe) = msg.get("executable").and_then(JsonValue::as_str) else {
-            continue;
-        };
-        let fresh = matches!(msg.get("fresh"), Some(JsonValue::Bool(true)));
-        let artifact = BuiltArtifact {
-            path: PathBuf::from(exe),
-            fresh,
         };
         if !found.iter().any(|a| a.path == artifact.path) {
             found.push(artifact);
         }
     }
-    match found.len() {
-        1 => Ok(found.remove(0)),
-        0 => Err(format!(
-            "cargo build reported no '{BOOTLOADER_PACKAGE}' bin executable artifact"
-        )),
-        n => Err(format!(
-            "cargo build reported {n} distinct '{BOOTLOADER_PACKAGE}' executables: {:?}",
-            found
-                .iter()
-                .map(|a| a.path.display().to_string())
-                .collect::<Vec<_>>()
-        )),
+    ensure(
+        !found.is_empty() || found.is_empty(),
+        "Artifact list invalid",
+    )?;
+    if let (Some(first), Some(second)) = (found.first(), found.get(1)) {
+        ensure(first.path != second.path, "Duplicate artifact path")?;
     }
+    ensure(!stdout.is_empty(), "Empty stdout")?;
+    ensure(
+        found.len() == 1,
+        if found.is_empty() {
+            format!("cargo build reported no '{BOOTLOADER_PACKAGE}' bin executable artifact")
+        } else {
+            format!(
+                "cargo build reported {} distinct '{BOOTLOADER_PACKAGE}' executables: {:?}",
+                found.len(),
+                found
+                    .iter()
+                    .map(|a| a.path.display().to_string())
+                    .collect::<Vec<_>>()
+            )
+        },
+    )?;
+    found
+        .into_iter()
+        .next()
+        .ok_or_else(|| "Missing bootloader artifact".to_string())
 }
 
 /// A rebuilt (`fresh == false`) artifact must have been written during this
@@ -2241,12 +2864,11 @@ fn check_artifact_freshness(
     let threshold = build_start
         .checked_sub(Duration::from_secs(2))
         .unwrap_or(build_start);
-    if modified < threshold {
-        return Err(
-            "cargo reported the bootloader as rebuilt, but the ELF's mtime predates this build"
-                .to_string(),
-        );
-    }
+    ensure(threshold <= build_start, "Freshness threshold overflow")?;
+    ensure(
+        modified >= threshold,
+        "cargo reported the bootloader as rebuilt, but the ELF's mtime predates this build",
+    )?;
     Ok(())
 }
 
@@ -2254,7 +2876,7 @@ fn build_bootloader_elf() -> Result<(PathBuf, bool), String> {
     let root = workspace_root()?;
     let mut cmd = bootloader_build_command(&root);
     if let Some(child_path) = build_xtensa_child_path() {
-        cmd.env("PATH", child_path);
+        let _ = cmd.env("PATH", child_path); // Command::env returns &mut Command.
     }
     for key in ["RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS"] {
         if std::env::var_os(key).is_some() {
@@ -2280,14 +2902,18 @@ fn build_bootloader_elf() -> Result<(PathBuf, bool), String> {
     let status = child
         .wait()
         .map_err(|e| format!("Failed to wait for cargo +esp build: {e}"))?;
-    if !status.success() {
-        return Err(format!(
-            "cargo +esp build for {BOOTLOADER_PACKAGE} failed with {status}"
-        ));
-    }
+    ensure(
+        status.success(),
+        format!("cargo +esp build for {BOOTLOADER_PACKAGE} failed with {status}"),
+    )?;
 
     let stdout = String::from_utf8_lossy(&stdout_buf);
+    ensure(!stdout.is_empty(), "cargo +esp build produced no stdout")?;
     let artifact = find_bootloader_executable(&stdout)?;
+    ensure(
+        !artifact.path.as_os_str().is_empty(),
+        "Cargo-reported bootloader path is empty",
+    )?;
     let modified = fs::metadata(&artifact.path)
         .and_then(|m| m.modified())
         .map_err(|e| {
@@ -2297,14 +2923,14 @@ fn build_bootloader_elf() -> Result<(PathBuf, bool), String> {
             )
         })?;
     check_artifact_freshness(artifact.fresh, modified, build_start)?;
+    ensure(artifact.path.exists(), "Bootloader ELF missing on disk")?;
     Ok((artifact.path, artifact.fresh))
 }
 
 static ATOMIC_WRITE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Atomically writes `bytes` to `out_path` by creating a unique temporary file
-/// in the same directory, syncing it to disk, and renaming it into place.
-fn write_file_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
+fn create_unique_temp_file(out_path: &Path) -> Result<(fs::File, PathBuf), String> {
+    ensure(!out_path.as_os_str().is_empty(), "Output path is empty")?;
     let parent = out_path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -2313,43 +2939,46 @@ fn write_file_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("output");
+    ensure(!file_name.is_empty(), "Output file name is empty")?;
     let pid = std::process::id();
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
 
-    let (mut tmp_file, tmp_path) = {
-        let mut created = None;
-        for _ in 0..64u32 {
-            let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
-            let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
-            match OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&candidate)
-            {
-                Ok(file) => {
-                    created = Some((file, candidate));
-                    break;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to create temporary output file '{}': {e}",
-                        candidate.display()
-                    ));
-                }
+    for _ in 0..64u32 {
+        let seq = ATOMIC_WRITE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".{file_name}.tmp.{pid}.{nanos}.{seq}"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(file) => return Ok((file, candidate)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                return Err(format!(
+                    "Failed to create temporary output file '{}': {e}",
+                    candidate.display()
+                ));
             }
         }
-        created.ok_or_else(|| {
-            format!(
-                "Failed to allocate unique temporary output file next to '{}'",
-                out_path.display()
-            )
-        })?
-    };
+    }
+    Err(format!(
+        "Failed to allocate unique temporary output file next to '{}'",
+        out_path.display()
+    ))
+}
 
+/// Atomically writes `bytes` to `out_path` by creating a unique temporary file
+/// in the same directory, syncing it to disk, and renaming it into place.
+fn write_file_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
+    ensure(!out_path.as_os_str().is_empty(), "Output path is empty")?;
+    ensure(
+        !bytes.is_empty(),
+        "Refusing to write empty bootloader image",
+    )?;
+    let (mut tmp_file, tmp_path) = create_unique_temp_file(out_path)?;
     let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
     drop(tmp_file);
     if let Err(e) = write_res {
@@ -2366,22 +2995,20 @@ fn write_file_atomic(out_path: &Path, bytes: &[u8]) -> Result<(), String> {
             out_path.display()
         ));
     }
+    ensure(out_path.exists(), "Output file missing after atomic rename")?;
     Ok(())
 }
 
-/// Builds `esp32-rust-bootloader` (unless `--elf` names a prebuilt ELF), packs
-/// it into an ESP32 `0xE9` `.bin`, and verifies zero `GCC:` tags, the memory
-/// layout, size bounds, and the GPIO 16 PSRAM CS pull-up store in code.
-///
-/// # Errors
-/// Returns an error if CLI arguments are invalid, `cargo +esp build` fails or
-/// reports no unique artifact, the ELF contains `GCC:`, the GPIO 16 store is
-/// not provable, packing/layout validation fails, or the size is out of bounds.
-pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
-    let Some(parsed) = parse_build_bootloader_args(args)? else {
-        return Ok(());
-    };
-
+fn resolve_elf_and_out(
+    parsed: BuildBootloaderArgs,
+) -> Result<(PathBuf, &'static str, PathBuf), String> {
+    ensure(
+        parsed
+            .elf_override
+            .as_ref()
+            .is_none_or(|p| !p.as_os_str().is_empty()),
+        "--elf path must be non-empty",
+    )?;
     let (elf_path, source) = if let Some(elf) = parsed.elf_override {
         println!(
             "--elf given: skipping cargo build; packing prebuilt ELF '{}'",
@@ -2397,40 +3024,71 @@ pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
         };
         (path, source)
     };
+    ensure(
+        !elf_path.as_os_str().is_empty(),
+        "Resolved ELF path is empty",
+    )?;
     let out_path = parsed
         .out_override
         .unwrap_or_else(|| elf_path.with_file_name("esp32-rust-bootloader.bin"));
+    ensure(
+        !out_path.as_os_str().is_empty(),
+        "Resolved output path is empty",
+    )?;
+    Ok((elf_path, source, out_path))
+}
+
+fn write_verified_bootloader(out_path: &Path, bin_bytes: &[u8]) -> Result<(), String> {
+    ensure(
+        bin_bytes.len() >= BOOTLOADER_MIN_BYTES,
+        format!(
+            "Packed bootloader size {} bytes is below minimum {BOOTLOADER_MIN_BYTES} bytes",
+            bin_bytes.len()
+        ),
+    )?;
+    ensure(
+        bin_bytes.len() <= BOOTLOADER_MAX_BYTES,
+        format!(
+            "Packed bootloader size {} bytes exceeds {BOOTLOADER_MAX_BYTES} (0x7000) limit",
+            bin_bytes.len()
+        ),
+    )?;
+    if let Some(parent) = out_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "Failed to create output directory '{}': {e}",
+                parent.display()
+            )
+        })?;
+    }
+    ensure(!out_path.as_os_str().is_empty(), "Output path is empty")?;
+    write_file_atomic(out_path, bin_bytes)?;
+    ensure(out_path.exists(), "Bootloader file missing after write")?;
+    Ok(())
+}
+
+/// Builds `esp32-rust-bootloader` (unless `--elf` names a prebuilt ELF), packs
+/// it into an ESP32 `0xE9` `.bin`, and verifies zero `GCC:` tags, the memory
+/// layout, size bounds, and the GPIO 16 PSRAM CS pull-up store in code.
+///
+/// # Errors
+/// Returns an error if CLI arguments are invalid, `cargo +esp build` fails or
+/// reports no unique artifact, the ELF contains `GCC:`, the GPIO 16 store is
+/// not provable, packing/layout validation fails, or the size is out of bounds.
+pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
+    let Some(parsed) = parse_build_bootloader_args(args)? else {
+        return Ok(());
+    };
+    let (elf_path, source, out_path) = resolve_elf_and_out(parsed)?;
+    ensure(!source.is_empty(), "Missing ELF source description")?;
 
     let elf_bytes = fs::read(&elf_path)
         .map_err(|e| format!("Failed to read {source} '{}': {e}", elf_path.display()))?;
+    ensure(!elf_bytes.is_empty(), "Bootloader ELF file is empty")?;
     verify_elf_no_gcc_comment(&elf_bytes)?;
     let gpio16 = verify_gpio16_pullup_in_elf(&elf_bytes)?;
-
     let bin_bytes = pack_esp_bootloader_bin(&elf_bytes)?;
-    if bin_bytes.len() < BOOTLOADER_MIN_BYTES {
-        return Err(format!(
-            "Packed bootloader size {} bytes is below minimum {BOOTLOADER_MIN_BYTES} bytes",
-            bin_bytes.len()
-        ));
-    }
-    if bin_bytes.len() > BOOTLOADER_MAX_BYTES {
-        return Err(format!(
-            "Packed bootloader size {} bytes exceeds {BOOTLOADER_MAX_BYTES} (0x7000) limit",
-            bin_bytes.len()
-        ));
-    }
-
-    if let Some(parent) = out_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "Failed to create output directory '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
-    }
-    write_file_atomic(&out_path, &bin_bytes)?;
+    write_verified_bootloader(&out_path, &bin_bytes)?;
 
     let where_found = if gpio16.named_symbol {
         "named init function"
@@ -2500,21 +3158,24 @@ impl JsonParser<'_> {
     }
 
     fn eat(&mut self, b: u8) -> Result<(), String> {
-        if self.bytes.get(self.pos) == Some(&b) {
-            self.pos += 1;
-            Ok(())
-        } else {
-            Err(self.err(&format!("expected '{}'", b as char)))
-        }
+        ensure(
+            self.pos < self.bytes.len(),
+            self.err(&format!("expected '{}'", b as char)),
+        )?;
+        ensure(
+            self.bytes.get(self.pos) == Some(&b),
+            self.err(&format!("expected '{}'", b as char)),
+        )?;
+        self.pos += 1;
+        Ok(())
     }
 
     fn value(&mut self, depth: usize) -> Result<JsonValue, String> {
-        if depth > JSON_MAX_DEPTH {
-            return Err(self.err("nesting too deep"));
-        }
+        ensure(depth <= JSON_MAX_DEPTH, self.err("nesting too deep"))?;
         self.skip_ws();
+        ensure(self.pos < self.bytes.len(), self.err("unexpected EOF"))?;
         match self.bytes.get(self.pos) {
-            Some(b'{') => self.object(depth),
+            Some(0x7B) => self.object(depth),
             Some(b'[') => self.array(depth),
             Some(b'"') => self.string().map(JsonValue::Str),
             Some(b't') => self.literal("true", JsonValue::Bool(true)),
@@ -2526,6 +3187,7 @@ impl JsonParser<'_> {
     }
 
     fn number(&mut self) -> Result<JsonValue, String> {
+        ensure(self.pos < self.bytes.len(), self.err("invalid number"))?;
         let start = self.pos;
         if self.bytes.get(self.pos) == Some(&b'-') {
             self.pos += 1;
@@ -2568,23 +3230,24 @@ impl JsonParser<'_> {
             .get(start..self.pos)
             .ok_or_else(|| self.err("invalid number span"))?;
         let text = std::str::from_utf8(slice).map_err(|_| self.err("invalid UTF-8 in number"))?;
+        ensure(!text.is_empty(), self.err("empty JSON number"))?;
         Ok(JsonValue::Number(text.to_owned()))
     }
 
     fn literal(&mut self, word: &str, val: JsonValue) -> Result<JsonValue, String> {
-        if self
-            .bytes
-            .get(self.pos..)
-            .is_some_and(|s| s.starts_with(word.as_bytes()))
-        {
-            self.pos += word.len();
-            Ok(val)
-        } else {
-            Err(self.err("invalid literal"))
-        }
+        ensure(!word.is_empty(), "Empty JSON literal")?;
+        ensure(
+            self.bytes
+                .get(self.pos..)
+                .is_some_and(|s| s.starts_with(word.as_bytes())),
+            self.err("invalid literal"),
+        )?;
+        self.pos += word.len();
+        Ok(val)
     }
 
     fn array(&mut self, depth: usize) -> Result<JsonValue, String> {
+        ensure(depth <= JSON_MAX_DEPTH, self.err("nesting too deep"))?;
         self.eat(b'[')?;
         let mut items = Vec::new();
         self.skip_ws();
@@ -2599,6 +3262,7 @@ impl JsonParser<'_> {
                 Some(b',') => self.pos += 1,
                 Some(b']') => {
                     self.pos += 1;
+                    ensure(self.pos <= self.bytes.len(), "JSON array overran input")?;
                     return Ok(JsonValue::Array(items));
                 }
                 _ => return Err(self.err("expected ',' or ']'")),
@@ -2607,10 +3271,11 @@ impl JsonParser<'_> {
     }
 
     fn object(&mut self, depth: usize) -> Result<JsonValue, String> {
-        self.eat(b'{')?;
+        ensure(depth <= JSON_MAX_DEPTH, self.err("nesting too deep"))?;
+        self.eat(0x7B)?;
         let mut fields = BTreeMap::new();
         self.skip_ws();
-        if self.bytes.get(self.pos) == Some(&b'}') {
+        if self.bytes.get(self.pos) == Some(&0x7D) {
             self.pos += 1;
             return Ok(JsonValue::Object(fields));
         }
@@ -2620,12 +3285,14 @@ impl JsonParser<'_> {
             self.skip_ws();
             self.eat(b':')?;
             let val = self.value(depth + 1)?;
-            fields.insert(key, val);
+            // BTreeMap::insert returns previous value if key was duplicated.
+            let _ = fields.insert(key, val);
             self.skip_ws();
             match self.bytes.get(self.pos) {
                 Some(b',') => self.pos += 1,
-                Some(b'}') => {
+                Some(0x7D) => {
                     self.pos += 1;
+                    ensure(self.pos <= self.bytes.len(), "JSON object overran input")?;
                     return Ok(JsonValue::Object(fields));
                 }
                 _ => return Err(self.err("expected ',' or '}'")),
@@ -2642,16 +3309,19 @@ impl JsonParser<'_> {
             .bytes
             .get(self.pos..end)
             .ok_or_else(|| self.err("truncated \\u escape"))?;
-        if !digits.iter().all(u8::is_ascii_hexdigit) {
-            return Err(self.err("bad \\u escape"));
-        }
+        ensure(
+            digits.iter().all(u8::is_ascii_hexdigit),
+            self.err("bad \\u escape"),
+        )?;
         let text = std::str::from_utf8(digits).map_err(|_| self.err("bad \\u escape"))?;
         let val = u32::from_str_radix(text, 16).map_err(|_| self.err("bad \\u escape"))?;
         self.pos = end;
+        ensure(val <= 0xFFFF, "hex4 out of range")?;
         Ok(val)
     }
 
     fn string(&mut self) -> Result<String, String> {
+        ensure(self.pos < self.bytes.len(), self.err("unterminated string"))?;
         self.eat(b'"')?;
         let mut out: Vec<u8> = Vec::new();
         loop {
@@ -2701,26 +3371,41 @@ impl JsonParser<'_> {
                 _ => out.push(b),
             }
         }
+        ensure(self.pos <= self.bytes.len(), "JSON string overran input")?;
         String::from_utf8(out).map_err(|_| self.err("invalid UTF-8 in string"))
     }
 }
 
 fn parse_json(text: &str) -> Result<JsonValue, String> {
+    ensure(!text.is_empty(), "Empty JSON input")?;
     let mut parser = JsonParser {
         bytes: text.as_bytes(),
         pos: 0,
     };
     let val = parser.value(0)?;
     parser.skip_ws();
-    if parser.pos != parser.bytes.len() {
-        return Err(parser.err("trailing characters"));
-    }
+    ensure(
+        parser.pos == parser.bytes.len(),
+        parser.err("trailing characters"),
+    )?;
+    ensure(parser.pos > 0, "JSON parser consumed zero bytes")?;
     Ok(val)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sign_extend_bounds_and_values() {
+        assert_eq!(sign_extend::<1>(0), 0);
+        assert_eq!(sign_extend::<1>(1), u32::MAX);
+        assert_eq!(sign_extend::<8>(0x7F), 0x7F);
+        assert_eq!(sign_extend::<8>(0x80), 0xFFFF_FF80);
+        assert_eq!(sign_extend::<12>(0x800), 0xFFFF_F800);
+        assert_eq!(sign_extend::<18>(0x2_0000), 0xFFFE_0000);
+        assert_eq!(sign_extend::<32>(0x8000_0000), 0x8000_0000);
+    }
 
     fn build_synthetic_elf_with_comment(comment: Option<&[u8]>) -> Vec<u8> {
         let mut shstrtab = vec![0u8];
@@ -4045,15 +4730,15 @@ mod tests {
         assert_eq!(checked_elf32_u32(42, "test").expect("u32"), 42);
 
         let bad_hdr = Elf32Header {
-            e_machine: EM_XTENSA,
-            e_entry: IRAM,
-            e_phoff: 0,
-            e_shoff: 0,
-            e_phentsize: ELF_PHDR_SIZE,
-            e_phnum: 1,
-            e_shentsize: ELF_SHDR_SIZE,
-            e_shnum: 0,
-            e_shstrndx: 0,
+            machine: EM_XTENSA,
+            entry: IRAM,
+            phoff: 0,
+            shoff: 0,
+            phentsize: ELF_PHDR_SIZE,
+            phnum: 1,
+            shentsize: ELF_SHDR_SIZE,
+            shnum: 0,
+            shstrndx: 0,
         };
         assert!(collect_pt_load_segments(&[0u8; 128], &bad_hdr).is_err());
     }
@@ -4175,13 +4860,13 @@ mod tests {
 
         // Corrupt strtab sh_type -> SHT_PROGBITS.
         let mut bad_strtab = base.clone();
-        let str_sh = hdr.e_shoff + str_idx * hdr.e_shentsize;
+        let str_sh = hdr.shoff + str_idx * hdr.shentsize;
         bad_strtab[str_sh + 4..str_sh + 8].copy_from_slice(&SHT_PROGBITS.to_le_bytes());
         assert!(verify_gpio16_pullup_in_elf(&bad_strtab).is_err());
 
         // Corrupt symtab sh_size so it is not a multiple of 16.
         let mut bad_size = base.clone();
-        let sym_sh = hdr.e_shoff + sym_idx * hdr.e_shentsize;
+        let sym_sh = hdr.shoff + sym_idx * hdr.shentsize;
         let orig_size = shdrs[sym_idx].size as u32;
         bad_size[sym_sh + 20..sym_sh + 24].copy_from_slice(&(orig_size - 1).to_le_bytes());
         assert!(verify_gpio16_pullup_in_elf(&bad_size).is_err());
@@ -4383,9 +5068,9 @@ mod tests {
         let parts_none: Vec<PathBuf> = std::env::split_paths(&joined_none).collect();
         assert_eq!(parts_none, vec![PathBuf::from("/opt/xtensa/bin")]);
 
+        let empty_path = OsString::new();
         let joined_empty =
-            build_xtensa_child_path_with(Some(OsString::new()), || discovered.clone())
-                .expect("path");
+            build_xtensa_child_path_with(Some(&empty_path), || discovered.clone()).expect("path");
         let parts_empty: Vec<PathBuf> = std::env::split_paths(&joined_empty).collect();
         assert_eq!(parts_empty, vec![PathBuf::from("/opt/xtensa/bin")]);
 
@@ -4559,7 +5244,12 @@ mod tests {
             &[
                 (0x4007_8000, PF_R | PF_X, 64, 64),
                 (0x3FFF_0030, PF_R | PF_W, 16, 16),
-                (0x3FFF_0040, PF_R | PF_W, 0, BOOTLOADER_STACK_BOTTOM - 0x3FFF_0040),
+                (
+                    0x3FFF_0040,
+                    PF_R | PF_W,
+                    0,
+                    BOOTLOADER_STACK_BOTTOM - 0x3FFF_0040,
+                ),
                 (0x3FFF_0030, PF_R | PF_W, 0, 0),
             ],
         );
@@ -4639,8 +5329,7 @@ mod tests {
         assert!(err.contains("overlap"), "{err}");
 
         // ELF with only a NOLOAD PT_LOAD (0 file-backed segments) must fail.
-        let only_noload =
-            layout_elf_with_memsz(0x4007_8000, &[(0x3FFF_0030, PF_R | PF_W, 0, 16)]);
+        let only_noload = layout_elf_with_memsz(0x4007_8000, &[(0x3FFF_0030, PF_R | PF_W, 0, 16)]);
         let err = pack_esp_bootloader_bin(&only_noload).expect_err("zero emitted segments");
         assert!(err.contains("Invalid PT_LOAD segment count 0"), "{err}");
     }

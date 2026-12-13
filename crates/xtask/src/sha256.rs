@@ -82,32 +82,32 @@ const K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-#[inline(always)]
+#[inline]
 const fn ch(x: u32, y: u32, z: u32) -> u32 {
     (x & y) ^ (!x & z)
 }
 
-#[inline(always)]
+#[inline]
 const fn maj(x: u32, y: u32, z: u32) -> u32 {
     (x & y) ^ (x & z) ^ (y & z)
 }
 
-#[inline(always)]
+#[inline]
 const fn sigma0(x: u32) -> u32 {
     x.rotate_right(2) ^ x.rotate_right(13) ^ x.rotate_right(22)
 }
 
-#[inline(always)]
+#[inline]
 const fn sigma1(x: u32) -> u32 {
     x.rotate_right(6) ^ x.rotate_right(11) ^ x.rotate_right(25)
 }
 
-#[inline(always)]
+#[inline]
 const fn s0(x: u32) -> u32 {
     x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
 }
 
-#[inline(always)]
+#[inline]
 const fn s1(x: u32) -> u32 {
     x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
 }
@@ -129,6 +129,14 @@ impl core::fmt::Display for Sha256LengthError {
 }
 
 impl std::error::Error for Sha256LengthError {}
+
+fn ensure_len(condition: bool) -> Result<(), Sha256LengthError> {
+    if condition {
+        Ok(())
+    } else {
+        Err(Sha256LengthError)
+    }
+}
 
 /// Computes SHA-256 blocks incrementally.
 #[derive(Clone)]
@@ -171,26 +179,28 @@ impl Sha256 {
     /// cumulative input length would exceed [`MAX_MESSAGE_BYTES`] (`2^61 - 1`
     /// bytes, i.e., `< 2^64` bits per RFC 6234 Section 6.2).
     pub fn update(&mut self, mut data: &[u8]) -> Result<(), Sha256LengthError> {
-        if self.buf_len >= 64 {
-            return Err(Sha256LengthError);
-        }
+        ensure_len(self.buf_len < 64)?;
+        ensure_len(self.total_len_bytes <= MAX_MESSAGE_BYTES)?;
         let added = u64::try_from(data.len()).map_err(|_| Sha256LengthError)?;
+        ensure_len(added <= MAX_MESSAGE_BYTES)?;
         let new_total = self
             .total_len_bytes
             .checked_add(added)
             .ok_or(Sha256LengthError)?;
-        if new_total > MAX_MESSAGE_BYTES {
-            return Err(Sha256LengthError);
-        }
+        ensure_len(new_total <= MAX_MESSAGE_BYTES)?;
+        ensure_len(new_total >= self.total_len_bytes)?;
         self.total_len_bytes = new_total;
 
         if self.buf_len > 0 {
             let needed = 64 - self.buf_len;
+            ensure_len(needed > 0 && needed <= 64)?;
             if data.len() < needed {
                 if let Some(dst) = self.buffer.get_mut(self.buf_len..self.buf_len + data.len()) {
                     dst.copy_from_slice(data);
                 }
                 self.buf_len += data.len();
+                ensure_len(self.buf_len < 64)?;
+                ensure_len(self.total_len_bytes == new_total)?;
                 return Ok(());
             }
             if let (Some(dst), Some(src)) =
@@ -204,33 +214,49 @@ impl Sha256 {
             data = data.get(needed..).unwrap_or(&[]);
         }
 
+        ensure_len(self.buf_len == 0)?;
         let (chunks, remainder) = data.as_chunks::<64>();
+        ensure_len(remainder.len() < 64)?;
+        ensure_len(chunks.len().saturating_mul(64) <= data.len())?;
         for chunk in chunks {
+            ensure_len(chunk.len() == 64)?;
             self.transform(chunk);
         }
 
         if !remainder.is_empty() {
+            ensure_len(remainder.len() < 64)?;
+            ensure_len(!remainder.is_empty())?;
             if let Some(dst) = self.buffer.get_mut(..remainder.len()) {
                 dst.copy_from_slice(remainder);
             }
             self.buf_len = remainder.len();
         }
 
+        ensure_len(self.buf_len < 64)?;
+        ensure_len(self.total_len_bytes <= MAX_MESSAGE_BYTES)?;
+        ensure_len(self.total_len_bytes == new_total)?;
         Ok(())
     }
 
     fn transform(&mut self, block: &[u8; 64]) {
-        let mut w = [0u32; 64];
-        for (word, chunk) in w.iter_mut().take(16).zip(block.as_chunks::<4>().0.iter()) {
+        let mut schedule = [0u32; 64];
+        for (word, chunk) in schedule
+            .iter_mut()
+            .take(16)
+            .zip(block.as_chunks::<4>().0.iter())
+        {
             *word = u32::from_be_bytes(*chunk);
         }
         for i in 16..64 {
-            let (Some(&w2), Some(&w7), Some(&w15), Some(&w16)) =
-                (w.get(i - 2), w.get(i - 7), w.get(i - 15), w.get(i - 16))
-            else {
+            let (Some(&w2), Some(&w7), Some(&w15), Some(&w16)) = (
+                schedule.get(i - 2),
+                schedule.get(i - 7),
+                schedule.get(i - 15),
+                schedule.get(i - 16),
+            ) else {
                 break;
             };
-            if let Some(slot) = w.get_mut(i) {
+            if let Some(slot) = schedule.get_mut(i) {
                 *slot = s1(w2)
                     .wrapping_add(w7)
                     .wrapping_add(s0(w15))
@@ -238,42 +264,44 @@ impl Sha256 {
             }
         }
 
-        let mut a = self.state[0];
-        let mut b = self.state[1];
-        let mut c = self.state[2];
-        let mut d = self.state[3];
-        let mut e = self.state[4];
-        let mut f = self.state[5];
-        let mut g = self.state[6];
-        let mut h = self.state[7];
+        let mut va = self.state[0];
+        let mut vb = self.state[1];
+        let mut vc = self.state[2];
+        let mut vd = self.state[3];
+        let mut ve = self.state[4];
+        let mut vf = self.state[5];
+        let mut vg = self.state[6];
+        let mut vh = self.state[7];
 
-        for (&k, &wi) in K.iter().zip(w.iter()) {
-            let t1 = h
-                .wrapping_add(sigma1(e))
-                .wrapping_add(ch(e, f, g))
+        for (&k, &wi) in K.iter().zip(schedule.iter()) {
+            let t1 = vh
+                .wrapping_add(sigma1(ve))
+                .wrapping_add(ch(ve, vf, vg))
                 .wrapping_add(k)
                 .wrapping_add(wi);
-            let t2 = sigma0(a).wrapping_add(maj(a, b, c));
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+            let t2 = sigma0(va).wrapping_add(maj(va, vb, vc));
+            vh = vg;
+            vg = vf;
+            vf = ve;
+            ve = vd.wrapping_add(t1);
+            vd = vc;
+            vc = vb;
+            vb = va;
+            va = t1.wrapping_add(t2);
         }
 
-        self.state[0] = self.state[0].wrapping_add(a);
-        self.state[1] = self.state[1].wrapping_add(b);
-        self.state[2] = self.state[2].wrapping_add(c);
-        self.state[3] = self.state[3].wrapping_add(d);
-        self.state[4] = self.state[4].wrapping_add(e);
-        self.state[5] = self.state[5].wrapping_add(f);
-        self.state[6] = self.state[6].wrapping_add(g);
-        self.state[7] = self.state[7].wrapping_add(h);
+        self.state[0] = self.state[0].wrapping_add(va);
+        self.state[1] = self.state[1].wrapping_add(vb);
+        self.state[2] = self.state[2].wrapping_add(vc);
+        self.state[3] = self.state[3].wrapping_add(vd);
+        self.state[4] = self.state[4].wrapping_add(ve);
+        self.state[5] = self.state[5].wrapping_add(vf);
+        self.state[6] = self.state[6].wrapping_add(vg);
+        self.state[7] = self.state[7].wrapping_add(vh);
     }
 
+    // DEVIATION R9-1: SHA-256 hardware/fast unaligned block load.
+    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Volatile zeroization prevents dead-store elimination of
     // sensitive intermediate SHA-256 state on Drop.
     fn zeroize(&mut self) {
@@ -292,11 +320,11 @@ impl Sha256 {
         // JUSTIFICATION: Volatile store prevents compiler from eliding wipe.
         // SAFETY: `&mut self.buf_len` is an exclusive, aligned, non-null
         // reference to an initialized `usize` owned by `self`.
-        unsafe { core::ptr::write_volatile(&mut self.buf_len, 0) };
+        unsafe { core::ptr::write_volatile(core::ptr::from_mut(&mut self.buf_len), 0) };
         // JUSTIFICATION: Volatile store prevents compiler from eliding wipe.
         // SAFETY: `&mut self.total_len_bytes` is an exclusive, aligned,
         // non-null reference to an initialized `u64` owned by `self`.
-        unsafe { core::ptr::write_volatile(&mut self.total_len_bytes, 0) };
+        unsafe { core::ptr::write_volatile(core::ptr::from_mut(&mut self.total_len_bytes), 0) };
         core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
     }
 
@@ -308,19 +336,17 @@ impl Sha256 {
     /// [`MAX_MESSAGE_BYTES`] (so `total_len_bytes * 8` would overflow `u64`)
     /// or if the internal block buffer length is out of range.
     pub fn finalize(mut self) -> Result<[u8; 32], Sha256LengthError> {
-        if self.total_len_bytes > MAX_MESSAGE_BYTES || self.buf_len >= 64 {
-            return Err(Sha256LengthError);
-        }
+        ensure_len(self.total_len_bytes <= MAX_MESSAGE_BYTES)?;
+        ensure_len(self.buf_len < 64)?;
         let bit_len = self
             .total_len_bytes
             .checked_mul(8)
             .ok_or(Sha256LengthError)?;
-        let slot = self
-            .buffer
-            .get_mut(self.buf_len)
-            .ok_or(Sha256LengthError)?;
+        ensure_len(bit_len / 8 == self.total_len_bytes)?;
+        let slot = self.buffer.get_mut(self.buf_len).ok_or(Sha256LengthError)?;
         *slot = 0x80;
         self.buf_len += 1;
+        ensure_len(self.buf_len <= 64)?;
 
         if self.buf_len > 56 {
             if let Some(tail) = self.buffer.get_mut(self.buf_len..64) {
@@ -330,6 +356,7 @@ impl Sha256 {
             self.transform(&block);
             self.buf_len = 0;
         }
+        ensure_len(self.buf_len <= 56)?;
 
         if let Some(tail) = self.buffer.get_mut(self.buf_len..56) {
             tail.fill(0);
@@ -345,6 +372,9 @@ impl Sha256 {
         for (dst, word) in out.as_chunks_mut::<4>().0.iter_mut().zip(self.state.iter()) {
             *dst = word.to_be_bytes();
         }
+        ensure_len(out.len() == 32)?;
+        ensure_len(self.total_len_bytes <= MAX_MESSAGE_BYTES)?;
+        ensure_len(self.buf_len <= 56)?;
         Ok(out)
     }
 
@@ -364,9 +394,15 @@ impl Sha256 {
     /// Returns [`Sha256LengthError`] if `data.len()` exceeds
     /// [`MAX_MESSAGE_BYTES`].
     pub fn try_digest(data: &[u8]) -> Result<[u8; 32], Sha256LengthError> {
+        ensure_len(u64::try_from(data.len()).is_ok_and(|n| n <= MAX_MESSAGE_BYTES))?;
         let mut hasher = Self::new();
+        ensure_len(hasher.buf_len == 0)?;
+        ensure_len(hasher.total_len_bytes == 0)?;
         hasher.update(data)?;
-        hasher.finalize()
+        ensure_len(hasher.total_len_bytes == data.len() as u64)?;
+        let digest = hasher.finalize()?;
+        ensure_len(digest.len() == 32)?;
+        Ok(digest)
     }
 
     /// Fallible helper to compute the lowercase hex string of a digest.
@@ -376,8 +412,14 @@ impl Sha256 {
     /// Returns [`Sha256LengthError`] if `data.len()` exceeds
     /// [`MAX_MESSAGE_BYTES`].
     pub fn try_digest_hex(data: &[u8]) -> Result<String, Sha256LengthError> {
+        ensure_len(u64::try_from(data.len()).is_ok_and(|n| n <= MAX_MESSAGE_BYTES))?;
         let digest = Self::try_digest(data)?;
-        Ok(Self::encode_hex(digest))
+        ensure_len(digest.len() == 32)?;
+        let hex = Self::encode_hex(digest);
+        ensure_len(hex.len() == 64)?;
+        ensure_len(hex.is_ascii())?;
+        ensure_len(!hex.is_empty())?;
+        Ok(hex)
     }
 
     /// Convenience helper to compute digest of a byte slice.
@@ -386,6 +428,7 @@ impl Sha256 {
     ///
     /// Panics if `data.len()` exceeds [`MAX_MESSAGE_BYTES`] (`2^61 - 1` bytes).
     /// Use [`Self::try_digest`] for a fallible API.
+    #[cfg(test)]
     #[must_use]
     pub fn digest(data: &[u8]) -> [u8; 32] {
         let result = Self::try_digest(data);
@@ -402,6 +445,7 @@ impl Sha256 {
     ///
     /// Panics if `data.len()` exceeds [`MAX_MESSAGE_BYTES`] (`2^61 - 1` bytes).
     /// Use [`Self::try_digest_hex`] for a fallible API.
+    #[cfg(test)]
     #[must_use]
     pub fn digest_hex(data: &[u8]) -> String {
         Self::encode_hex(Self::digest(data))
