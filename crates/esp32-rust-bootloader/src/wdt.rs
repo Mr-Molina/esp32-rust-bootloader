@@ -120,6 +120,42 @@ pub const BOOT_BREADCRUMB_REG: u32 = RTC_CNTL_STORE0_REG;
 /// RTC CNTL brownout detector configuration register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_BROWN_OUT_REG: u32 = 0x3FF4_80D4;
 
+/// RTC CNTL VDDSDIO LDO configuration register (`soc/rtc_cntl_reg.h`).
+pub const RTC_CNTL_SDIO_CONF_REG: u32 = 0x3FF4_8074;
+
+/// `RTC_CNTL_SDIO_TIEH` bit (`0` = 1.8 V, `1` = 3.3 V) in `SDIO_CONF_REG`.
+pub const RTC_CNTL_SDIO_TIEH: u32 = 1 << 23;
+
+/// `RTC_CNTL_SDIO_FORCE` bit (`1` = eFuse/SW override) in `SDIO_CONF_REG`.
+pub const RTC_CNTL_SDIO_FORCE: u32 = 1 << 22;
+
+/// Combined `DREFH/DREFM/DREFL` mask (`[30:25]`) for 1.9 V VDDSDIO boost.
+pub const RTC_CNTL_SDIO_DREF_MASK: u32 = 0x3F << 25;
+
+/// Timer Group 1 WDT configuration register 0 (`soc/timer_group_reg.h`).
+pub const TIMG1_WDTCONFIG0_REG: u32 = 0x3FF6_0048;
+
+/// Timer Group 1 WDT write-protection register (`soc/timer_group_reg.h`).
+pub const TIMG1_WDTWPROTECT_REG: u32 = 0x3FF6_0064;
+
+/// Super-WDT configuration register (`soc/rtc_cntl_reg.h`).
+pub const RTC_CNTL_SWD_CONF_REG: u32 = 0x3FF4_80D8;
+
+/// Super-WDT write-protection register (`soc/rtc_cntl_reg.h`).
+pub const RTC_CNTL_SWD_WPROTECT_REG: u32 = 0x3FF4_80DC;
+
+/// Super-WDT write-protection unlock key.
+pub const RTC_CNTL_SWD_WKEY: u32 = 0x8F1D_312A;
+
+/// Super-WDT auto-feed enable bit.
+pub const RTC_CNTL_SWD_AUTO_FEED_EN: u32 = 1 << 31;
+
+/// Analog FIB / clock-glitch reset select register (`soc/rtc_cntl_reg.h`).
+pub const RTC_CNTL_FIB_SEL_REG: u32 = 0x3FF4_80EC;
+
+/// Analog clock-glitch reset enable bit in `RTC_CNTL_FIB_SEL_REG`.
+pub const RTC_CNTL_ANA_CLK_GLITCH_RST_EN: u32 = 1 << 0;
+
 /// Timer Group 0 watchdog configuration register 0 (`soc/timer_group_reg.h`).
 pub const TIMG0_WDTCONFIG0_REG: u32 = 0x3FF5_F048;
 
@@ -261,6 +297,29 @@ pub enum WdtReg {
     Timg0WdtConfig0 = TIMG0_WDTCONFIG0_REG,
     /// Timer Group 0 watchdog write-protection register (`0x3FF5_F064`).
     Timg0WdtWprotect = TIMG0_WDTWPROTECT_REG,
+    /// RTC CNTL VDDSDIO configuration register (`0x3FF4_8074`).
+    RtcCntlSdioConf = RTC_CNTL_SDIO_CONF_REG,
+    /// Timer Group 1 watchdog configuration register 0 (`0x3FF6_0048`).
+    Timg1WdtConfig0 = TIMG1_WDTCONFIG0_REG,
+    /// Timer Group 1 watchdog write-protection register (`0x3FF6_0064`).
+    Timg1WdtWprotect = TIMG1_WDTWPROTECT_REG,
+    /// Super-WDT configuration register (`0x3FF4_80D8`).
+    RtcCntlSwdConf = RTC_CNTL_SWD_CONF_REG,
+    /// Super-WDT write-protection register (`0x3FF4_80DC`).
+    RtcCntlSwdWprotect = RTC_CNTL_SWD_WPROTECT_REG,
+    /// Analog FIB / clock-glitch reset register (`0x3FF4_80EC`).
+    RtcCntlFibSel = RTC_CNTL_FIB_SEL_REG,
+}
+
+/// Resulting `VDDSDIO` LDO configuration mode from [`configure_vddsdio_boost`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VddSdioMode {
+    /// Strap/eFuse selects 3.3 V (`SDIO_TIEH == 1`); left untouched.
+    Tieh3v3,
+    /// Strap selects 1.8 V; boosted to 1.9 V (`DREFH/M/L = 3`).
+    Boost1v9,
+    /// External/eFuse force override (`SDIO_FORCE == 1`); left untouched.
+    ExternalOverride,
 }
 
 impl WdtReg {
@@ -349,6 +408,56 @@ pub fn configure_watchdogs_and_isolation<M: WdtMmio>(mmio: &mut M) {
     hold_app_cpu_in_reset(mmio);
     configure_watchdogs(mmio);
     configure_brownout_and_isolation(mmio);
+}
+
+/// Boosts `VDDSDIO` LDO to 1.9 V when strap/eFuse selects 1.8 V
+/// (`SDIO_TIEH == 0`) and leaves `3.3 V` or force-override boards untouched.
+pub fn configure_vddsdio_boost<W: WdtMmio>(
+    wdt: &mut W,
+    mut delay_us: impl FnMut(u32),
+) -> VddSdioMode {
+    let sdio = wdt.read_u32(WdtReg::RtcCntlSdioConf);
+    if (sdio & RTC_CNTL_SDIO_FORCE) != 0 {
+        return VddSdioMode::ExternalOverride;
+    }
+    if (sdio & RTC_CNTL_SDIO_TIEH) != 0 {
+        return VddSdioMode::Tieh3v3;
+    }
+    let next = (sdio & !(RTC_CNTL_SDIO_DREF_MASK | RTC_CNTL_SDIO_TIEH)) | RTC_CNTL_SDIO_DREF_MASK;
+    wdt.write_u32(WdtReg::RtcCntlSdioConf, next);
+    delay_us(200);
+    VddSdioMode::Boost1v9
+}
+
+/// Disables `MWDT0` and `MWDT1`, enables `SWD` auto-feed and analog
+/// clock-glitch reset, and arms `RTC_WDT` stage 0 for `9_000` ms using
+/// `slow_clk_hz`.
+pub fn configure_all_watchdogs_and_glitch<W: WdtMmio>(wdt: &mut W, slow_clk_hz: u32) {
+    wdt.write_u32(WdtReg::Timg0WdtWprotect, RTC_WDT_WKEY);
+    wdt.write_u32(WdtReg::Timg0WdtConfig0, 0);
+    wdt.write_u32(WdtReg::Timg0WdtWprotect, 0);
+
+    wdt.write_u32(WdtReg::Timg1WdtWprotect, RTC_WDT_WKEY);
+    wdt.write_u32(WdtReg::Timg1WdtConfig0, 0);
+    wdt.write_u32(WdtReg::Timg1WdtWprotect, 0);
+
+    wdt.write_u32(WdtReg::RtcCntlSwdWprotect, RTC_CNTL_SWD_WKEY);
+    let swd = wdt.read_u32(WdtReg::RtcCntlSwdConf);
+    wdt.write_u32(WdtReg::RtcCntlSwdConf, swd | RTC_CNTL_SWD_AUTO_FEED_EN);
+    wdt.write_u32(WdtReg::RtcCntlSwdWprotect, 0);
+
+    let fib = wdt.read_u32(WdtReg::RtcCntlFibSel);
+    wdt.write_u32(WdtReg::RtcCntlFibSel, fib | RTC_CNTL_ANA_CLK_GLITCH_RST_EN);
+
+    let ticks = rtc_wdt_timeout_ticks(RTC_WDT_BOOT_TIMEOUT_MS, slow_clk_hz)
+        .unwrap_or(RTC_WDT_BOOT_STG0_TICKS);
+    wdt.write_u32(WdtReg::RtcCntlWdtWprotect, RTC_WDT_WKEY);
+    wdt.write_u32(WdtReg::RtcCntlWdtConfig0, 0);
+    wdt.write_u32(WdtReg::RtcCntlWdtConfig1, ticks);
+    wdt.write_u32(WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED);
+    wdt.write_u32(WdtReg::RtcCntlWdtConfig0, RTC_WDT_BOOT_CFG0);
+    wdt.write_u32(WdtReg::RtcCntlWdtFeed, RTC_CNTL_WDT_FEED);
+    wdt.write_u32(WdtReg::RtcCntlWdtWprotect, 0);
 }
 
 /// Feeds (restarts) the RTC watchdog stage-0 timer.
@@ -512,7 +621,8 @@ mod tests {
         pwc_val: u32,
         opt_val: u32,
         stall_val: u32,
-        log: [(WdtReg, u32); 20],
+        sdio_conf: u32,
+        log: [(WdtReg, u32); 32],
         log_len: usize,
     }
 
@@ -523,7 +633,8 @@ mod tests {
                 pwc_val: PWC_UNRELATED_BITS | (1 << 18), // WIFI_FORCE_PU initially set
                 opt_val: OPT_UNRELATED_BITS | 0x2,       // stale APPCPU_C0 stall bits set
                 stall_val: STALL_UNRELATED_BITS | (0x21 << 20), // stale APPCPU_C1 stall bits set
-                log: [(WdtReg::RtcCntlStore0, 0); 20],
+                sdio_conf: 0,
+                log: [(WdtReg::RtcCntlStore0, 0); 32],
                 log_len: 0,
             }
         }
@@ -536,6 +647,7 @@ mod tests {
                 WdtReg::RtcCntlDigPwc => self.pwc_val,
                 WdtReg::RtcCntlOptions0 => self.opt_val,
                 WdtReg::RtcCntlSwCpuStall => self.stall_val,
+                WdtReg::RtcCntlSdioConf => self.sdio_conf,
                 _ => 0,
             }
         }
@@ -861,5 +973,71 @@ mod tests {
                 assert_ne!(addr, res_addr);
             }
         }
+    }
+
+    #[test]
+    fn test_configure_vddsdio_boost_modes_and_delay() {
+        // 1.8V strap (SDIO_TIEH == 0, SDIO_FORCE == 0) -> Boost1v9 + 200us delay.
+        let mut mock = MockWdtMmio::new();
+        mock.sdio_conf = 0x0000_0001;
+        let mut waited_us = 0u32;
+        let mode = configure_vddsdio_boost(&mut mock, |us| waited_us += us);
+        assert_eq!(mode, VddSdioMode::Boost1v9);
+        assert_eq!(waited_us, 200);
+        assert_eq!(mock.log_len, 1);
+        let (_, written) = mock.log[0];
+        assert_eq!(written & RTC_CNTL_SDIO_DREF_MASK, RTC_CNTL_SDIO_DREF_MASK);
+        assert_eq!(written & RTC_CNTL_SDIO_TIEH, 0);
+
+        // 3.3V strap (SDIO_TIEH == 1) -> Tieh3v3, untouched.
+        let mut mock33 = MockWdtMmio::new();
+        mock33.sdio_conf = RTC_CNTL_SDIO_TIEH;
+        let mut waited33 = 0u32;
+        assert_eq!(
+            configure_vddsdio_boost(&mut mock33, |us| waited33 += us),
+            VddSdioMode::Tieh3v3
+        );
+        assert_eq!(waited33, 0);
+        assert_eq!(mock33.log_len, 0);
+
+        // External force override (SDIO_FORCE == 1) -> ExternalOverride, untouched.
+        let mut mock_ext = MockWdtMmio::new();
+        mock_ext.sdio_conf = RTC_CNTL_SDIO_FORCE;
+        let mut waited_ext = 0u32;
+        assert_eq!(
+            configure_vddsdio_boost(&mut mock_ext, |us| waited_ext += us),
+            VddSdioMode::ExternalOverride
+        );
+        assert_eq!(waited_ext, 0);
+        assert_eq!(mock_ext.log_len, 0);
+    }
+
+    #[test]
+    fn test_configure_all_watchdogs_and_glitch() {
+        let mut mock = MockWdtMmio::new();
+        configure_all_watchdogs_and_glitch(&mut mock, 160_000);
+        let mut saw_timg1_disable = false;
+        let mut saw_swd_autofeed = false;
+        let mut saw_glitch_rst = false;
+        let mut rtc_wdt_ticks = 0u32;
+        for &(reg, val) in &mock.log[..mock.log_len] {
+            if reg == WdtReg::Timg1WdtConfig0 && val == 0 {
+                saw_timg1_disable = true;
+            }
+            if reg == WdtReg::RtcCntlSwdConf && (val & RTC_CNTL_SWD_AUTO_FEED_EN) != 0 {
+                saw_swd_autofeed = true;
+            }
+            if reg == WdtReg::RtcCntlFibSel && (val & RTC_CNTL_ANA_CLK_GLITCH_RST_EN) != 0 {
+                saw_glitch_rst = true;
+            }
+            if reg == WdtReg::RtcCntlWdtConfig1 {
+                rtc_wdt_ticks = val;
+            }
+        }
+        assert!(saw_timg1_disable);
+        assert!(saw_swd_autofeed);
+        assert!(saw_glitch_rst);
+        // 9000 ms * 160_000 Hz / 1000 = 1_440_000 ticks
+        assert_eq!(rtc_wdt_ticks, 1_440_000);
     }
 }

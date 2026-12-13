@@ -691,12 +691,11 @@ pub const fn validate_rom_erase_sector(sector: u32, chip_size: u32) -> Result<()
     validate_rom_erase_sector_with_floor(sector, chip_size, MIN_WRITABLE_FLASH_SECTOR)
 }
 
-/// ESP32 flash MMU page granularity in bytes (64 KiB).
-pub const ROM_MMU_PAGE_SIZE: u32 = 0x1_0000;
+/// Flash MMU page granularity in bytes for the active SoC.
+pub const ROM_MMU_PAGE_SIZE: u32 = crate::soc::ACTIVE_SOC.mmu_page_size;
 
-/// Maximum physical SPI flash span addressable by the 8-bit ESP32 flash MMU
-/// page entry field (256 pages of 64 KiB = 16 MiB).
-pub const ROM_MMU_MAX_FLASH_BYTES: u32 = 16 * 1024 * 1024;
+/// Maximum physical SPI flash span addressable by the active SoC flash MMU.
+pub const ROM_MMU_MAX_FLASH_BYTES: u32 = crate::soc::ACTIVE_SOC.max_xip_flash_bytes;
 
 /// Inclusive start of the ESP32 DROM0 flash cache MMU aperture (slots `0..64`).
 pub const ROM_MMU_DROM0_START: u32 = 0x3F40_0000;

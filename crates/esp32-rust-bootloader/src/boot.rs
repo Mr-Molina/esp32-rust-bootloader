@@ -136,12 +136,15 @@ use crate::secure_boot::RsaModExp;
 use crate::secure_boot::SecureBootImageParams;
 use crate::secure_boot::SoftwareRsa;
 use crate::secure_boot::ECDSA_P256_PUBKEY_BYTES;
-use crate::wdt::configure_watchdogs_and_isolation;
 use crate::wdt::record_boot_stage;
 use crate::wdt::rtc_wdt_feed;
 use crate::wdt::trigger_sw_reset;
 use crate::wdt::WdtMmio;
 use crate::wdt::WdtReg;
+use crate::wdt::{
+    configure_all_watchdogs_and_glitch, configure_vddsdio_boost, configure_watchdogs_and_isolation,
+    RTC_SLOW_CLK_RC_HZ,
+};
 // DEVIATION R8-8: Bare-metal WDT/brownout MMIO helpers are target-arch gated.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
@@ -1181,7 +1184,11 @@ where
     L: BootLogSink,
 {
     let _ = init_gpio16_psram_cs(hw.gpio); // Diagnostic-only bool.
+    let mut mem_protect = crate::mem_protect::StaticMemProtect::default();
+    let _ = crate::mem_protect::apply_region_protection(&mut mem_protect);
     configure_watchdogs_and_isolation(hw.wdt);
+    let _ = configure_vddsdio_boost(hw.wdt, |_| {});
+    configure_all_watchdogs_and_glitch(hw.wdt, RTC_SLOW_CLK_RC_HZ);
     record_boot_stage(hw.wdt, BOOT_STAGE_EARLY_HW);
     emit_boot_log(log, BootLogLevel::Info, "I: boot: early hw");
     let _ = configure_ticks_apb(hw.clk, 40, 80, 80); // Diagnostic-only bool.

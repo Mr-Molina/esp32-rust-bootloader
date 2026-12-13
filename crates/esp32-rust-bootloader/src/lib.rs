@@ -7,11 +7,14 @@ pub mod boot;
 pub mod clock_spi_psram;
 pub mod config;
 pub mod console;
+pub mod flash_vendor;
 pub mod gpio16;
 pub mod image_verify;
+pub mod mem_protect;
 pub mod mmu_jump;
 pub mod otadata;
 pub mod partitions;
+pub mod rng;
 pub mod rom_boundary;
 pub mod rtc_retain;
 pub mod secure_boot;
@@ -35,7 +38,9 @@ pub use clock_spi_psram::{
     attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, TargetClockMmio, XtensaClockMmio,
 };
 pub use clock_spi_psram::{
-    configure_ticks, uart0_clkdiv_for_115200, ClockMmio, ClockReadReg, ClockWriteReg,
+    calibrate_rtc_slow_clk_hz, clamp_target_cpu_freq, configure_system_clocks, configure_ticks,
+    estimate_xtal_mhz, uart0_clkdiv_for_115200, ClockError, ClockMmio, ClockReadReg, ClockWriteReg,
+    CpuFreqMhz, XtalFreqMhz,
 };
 pub use config::{
     encode_boot_cfg_note, BootCompileConfig, ConfigError, EraseOtaPolicy, FlashEncReleaseMode,
@@ -46,6 +51,10 @@ pub use console::{
     configure_console_uart, fmt_dec_u32, fmt_hex_u32, should_emit_log, write_usb_jtag_bounded,
     BootLogLevel, ConsoleError, ConsoleMmio, ACTIVE_BOOT_LOG_LEVEL, USB_JTAG_MAX_FIFO_POLLS,
 };
+pub use flash_vendor::{
+    configure_qio_wp_pin, detect_flash_capacity_bytes, is_xmc_chip_strict, xmc_startup_flow,
+    FlashAddrWidth, FlashVendorError,
+};
 pub use gpio16::{init_gpio16_psram_cs, Gpio16ReadReg, Gpio16WriteReg, GpioMmio};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use gpio16::{init_gpio16_xtensa, TargetGpioMmio, XtensaGpioMmio};
@@ -53,9 +62,13 @@ pub use image_verify::{
     parse_app_image_for_fast_wake, verify_app_image, ImageLoadMode, ImageVerifyError, SegmentKind,
     VerifiedImage, VerifiedSegment,
 };
+pub use mem_protect::{
+    apply_region_protection, validate_region_table, MemProtectOps, MpuRegion, MpuRegionAttr,
+    StaticMemProtect, BOOTLOADER_PROTECT_REGIONS,
+};
 pub use mmu_jump::{
-    compute_mmu_mapping, load_ram_and_map_mmu, BootJumpError, CacheMaskControl, MmuMappingPlan,
-    RamSink,
+    compute_mmu_mapping, compute_mmu_mapping_for_soc, load_ram_and_map_mmu, BootJumpError,
+    CacheMaskControl, MmuMappingPlan, RamSink,
 };
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use mmu_jump::{jump_to_entry, XtensaDportMask, XtensaRamSink};
@@ -69,6 +82,7 @@ pub use partitions::{
     DataPartitionEntry, Md5Hasher, PartitionError, PartitionLayout, PartitionParseOpts,
     PartitionSpan, MAX_DATA_PARTITIONS, PART_FLAG_ENCRYPTED, PART_SUBTYPE_TEST,
 };
+pub use rng::{BootloaderRng, RngError, RngMmio, TargetRngMmio, MAX_RNG_BYTES};
 pub use rom_boundary::{
     is_flash_encryption_enabled, min_writable_flash_offset, next_flash_crypt_cnt_bit,
     AlignedBounce64, AlignedSectorBuf, CacheControl, CpuId, EfuseControl, FlashError, FlashIo,
@@ -100,9 +114,10 @@ pub use strap::{
     StrapPullMode,
 };
 pub use wdt::{
-    configure_brownout_and_isolation, configure_watchdogs, configure_watchdogs_and_isolation,
-    hold_app_cpu_in_reset, record_boot_stage, rtc_wdt_feed, sw_reset_and_halt, trigger_sw_reset,
-    WdtMmio, WdtReg, BOOT_BREADCRUMB_REG,
+    configure_all_watchdogs_and_glitch, configure_brownout_and_isolation, configure_vddsdio_boost,
+    configure_watchdogs, configure_watchdogs_and_isolation, hold_app_cpu_in_reset,
+    record_boot_stage, rtc_wdt_feed, sw_reset_and_halt, trigger_sw_reset, VddSdioMode, WdtMmio,
+    WdtReg, BOOT_BREADCRUMB_REG,
 };
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use wdt::{TargetWdtMmio, XtensaWdtMmio};

@@ -97,6 +97,12 @@ pub const SPI1_EXT2_REG: u32 = 0x3FF4_20F8;
 /// DPORT CPU clock configuration register (`soc/dport_reg.h`).
 pub const DPORT_CPU_PER_CONF_REG: u32 = 0x3FF0_003C;
 
+/// TIMG0 RTC slow-clock calibration config 0 (`soc/timer_group_reg.h`).
+pub const TIMG0_RTCCALICFG_REG: u32 = 0x3FF5_F068;
+
+/// TIMG0 RTC slow-clock calibration result 1 (`soc/timer_group_reg.h`).
+pub const TIMG0_RTCCALICFG1_REG: u32 = 0x3FF5_F06C;
+
 /// RTC controller options 0 register (`soc/rtc_cntl_reg.h`).
 pub const RTC_CNTL_OPTIONS0_REG: u32 = 0x3FF4_8000;
 
@@ -157,8 +163,20 @@ pub const RTC_SOC_CLK_PLL: u32 = 1;
 /// Mask for CPU period selection in `DPORT_CPU_PER_CONF_REG`.
 pub const DPORT_CPUPERIOD_SEL_MASK: u32 = 0x3;
 
+/// CPU period selection value for 80 MHz PLL operation.
+pub const DPORT_CPUPERIOD_80M: u32 = 0;
+
+/// CPU period selection value for 160 MHz PLL operation.
+pub const DPORT_CPUPERIOD_160M: u32 = 1;
+
 /// CPU period selection value for 240 MHz PLL operation.
 pub const DPORT_CPUPERIOD_240M: u32 = 2;
+
+/// eFuse `CHIP_CPU_FREQ_LOW` bit in `EFUSE_BLK0_RDATA3_REG`.
+pub const EFUSE_RD_CHIP_CPU_FREQ_LOW: u32 = 1 << 12;
+
+/// eFuse `CHIP_CPU_FREQ_RATED` bit in `EFUSE_BLK0_RDATA3_REG`.
+pub const EFUSE_RD_CHIP_CPU_FREQ_RATED: u32 = 1 << 13;
 
 /// Shift offset for MCU pin function selection in IO MUX registers.
 pub const IO_MUX_MCU_SEL_SHIFT: u32 = 12;
@@ -380,6 +398,51 @@ pub enum ClockSpiError {
     UnsupportedFlashSize,
     /// Mask ROM SPI flash helper returned a non-zero error status.
     RomSpiError,
+    /// XTAL calibration did not finish within the bounded poll count.
+    XtalCalibrationTimeout,
+    /// Measured XTAL cycle count fell outside all supported frequency buckets.
+    XtalOutOfRange,
+}
+
+/// Alias for clock subsystem errors.
+pub type ClockError = ClockSpiError;
+
+/// Supported external main crystal frequencies in MHz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XtalFreqMhz {
+    /// 26 MHz crystal (ESP32 / ESP32-C2).
+    Mhz26 = 26,
+    /// 32 MHz crystal (ESP32-H2).
+    Mhz32 = 32,
+    /// 40 MHz crystal (standard across ESP32 family).
+    Mhz40 = 40,
+    /// 48 MHz crystal (ESP32-C5).
+    Mhz48 = 48,
+}
+
+/// Supported CPU target frequencies in MHz.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CpuFreqMhz {
+    /// 48 MHz.
+    Mhz48 = 48,
+    /// 64 MHz.
+    Mhz64 = 64,
+    /// 80 MHz.
+    Mhz80 = 80,
+    /// 90 MHz.
+    Mhz90 = 90,
+    /// 96 MHz.
+    Mhz96 = 96,
+    /// 120 MHz.
+    Mhz120 = 120,
+    /// 160 MHz.
+    Mhz160 = 160,
+    /// 240 MHz.
+    Mhz240 = 240,
+    /// 360 MHz.
+    Mhz360 = 360,
+    /// 400 MHz.
+    Mhz400 = 400,
 }
 
 /// Result of checking and optionally switching the SOC clock from PLL to XTAL.
@@ -481,12 +544,16 @@ pub enum ClockReadReg {
     IoMuxGpio10 = verified_clock_mmio_addr(IO_MUX_GPIO10_REG),
     /// IO MUX configuration register for GPIO11 (`0x3FF4_905C`).
     IoMuxGpio11 = verified_clock_mmio_addr(IO_MUX_GPIO11_REG),
+    /// TIMG0 RTC calibration config 0 (`0x3FF5_F068`).
+    Timg0RtcCaliCfg = verified_clock_mmio_addr(TIMG0_RTCCALICFG_REG),
+    /// TIMG0 RTC calibration result 1 (`0x3FF5_F06C`, read-only).
+    Timg0RtcCaliCfg1 = verified_clock_mmio_addr(TIMG0_RTCCALICFG1_REG),
 }
 
 impl ClockReadReg {
     /// All readable Clock/SPI MMIO registers, verified exhaustively at compile
     /// time.
-    pub const ALL: [Self; 28] = [
+    pub const ALL: [Self; 30] = [
         Self::EfuseBlk0Rdata3,
         Self::EfuseBlk0Rdata5,
         Self::RtcCntlClkConf,
@@ -515,6 +582,8 @@ impl ClockReadReg {
         Self::IoMuxGpio9,
         Self::IoMuxGpio10,
         Self::IoMuxGpio11,
+        Self::Timg0RtcCaliCfg,
+        Self::Timg0RtcCaliCfg1,
     ];
 
     /// Returns the verified 4-byte-aligned physical MMIO address for this
@@ -551,6 +620,8 @@ impl ClockReadReg {
             Self::IoMuxGpio9 => IO_MUX_GPIO9_REG,
             Self::IoMuxGpio10 => IO_MUX_GPIO10_REG,
             Self::IoMuxGpio11 => IO_MUX_GPIO11_REG,
+            Self::Timg0RtcCaliCfg => TIMG0_RTCCALICFG_REG,
+            Self::Timg0RtcCaliCfg1 => TIMG0_RTCCALICFG1_REG,
         }
     }
 }
@@ -619,12 +690,14 @@ pub enum ClockWriteReg {
     IoMuxGpio10 = verified_clock_mmio_addr(IO_MUX_GPIO10_REG),
     /// IO MUX configuration register for GPIO11 (`0x3FF4_905C`).
     IoMuxGpio11 = verified_clock_mmio_addr(IO_MUX_GPIO11_REG),
+    /// TIMG0 RTC calibration config 0 (`0x3FF5_F068`).
+    Timg0RtcCaliCfg = verified_clock_mmio_addr(TIMG0_RTCCALICFG_REG),
 }
 
 impl ClockWriteReg {
     /// All writable Clock/SPI MMIO registers, verified exhaustively at compile
     /// time.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::RtcCntlClkConf,
         Self::RtcCntl,
         Self::SysconXtalTickConf,
@@ -652,6 +725,7 @@ impl ClockWriteReg {
         Self::IoMuxGpio9,
         Self::IoMuxGpio10,
         Self::IoMuxGpio11,
+        Self::Timg0RtcCaliCfg,
     ];
 
     /// Returns the verified 4-byte-aligned physical MMIO address for this
@@ -687,6 +761,7 @@ impl ClockWriteReg {
             Self::IoMuxGpio9 => IO_MUX_GPIO9_REG,
             Self::IoMuxGpio10 => IO_MUX_GPIO10_REG,
             Self::IoMuxGpio11 => IO_MUX_GPIO11_REG,
+            Self::Timg0RtcCaliCfg => TIMG0_RTCCALICFG_REG,
         }
     }
 }
@@ -1268,6 +1343,120 @@ pub fn switch_cpu_240m_pll_mmio<M: ClockMmio>(mmio: &mut M) -> bool {
     drained_pre && drained_ticks
 }
 
+/// Runs TIMG0 RTC calibration over 100 slow-clock cycles and returns raw XTAL
+/// cycles.
+fn measure_xtal_cycles_100<K: ClockMmio>(clk: &mut K) -> Result<u32, ClockError> {
+    const CAL_CYCLES: u32 = 100;
+    const RTC_CALI_START: u32 = 1 << 31;
+    const RTC_CALI_RDY: u32 = 1 << 15;
+    const MAX_POLLS: u32 = 100_000;
+
+    clk.write_u32(
+        ClockWriteReg::Timg0RtcCaliCfg,
+        (CAL_CYCLES << 16) | RTC_CALI_START,
+    );
+    let mut ready = false;
+    for _ in 0..MAX_POLLS {
+        if (clk.read_u32(ClockReadReg::Timg0RtcCaliCfg) & RTC_CALI_RDY) != 0 {
+            ready = true;
+            break;
+        }
+    }
+    if !ready {
+        return Err(ClockError::XtalCalibrationTimeout);
+    }
+    Ok(clk.read_u32(ClockReadReg::Timg0RtcCaliCfg1) >> 7)
+}
+
+/// Estimates external XTAL frequency (`26`, `32`, `40`, or `48` MHz) with
+/// `±8%` RC oscillator tolerance.
+///
+/// # Errors
+/// Returns `ClockError::XtalCalibrationTimeout` if TIMG0 calibration stalls, or
+/// `ClockError::XtalOutOfRange` if the measured count fits no supported bucket.
+pub fn estimate_xtal_mhz<K: ClockMmio>(clk: &mut K) -> Result<XtalFreqMhz, ClockError> {
+    let cycles = measure_xtal_cycles_100(clk)?;
+    const BUCKETS: [(u32, u32, XtalFreqMhz); 4] = [
+        (15_946, 18_720, XtalFreqMhz::Mhz26),
+        (19_626, 23_040, XtalFreqMhz::Mhz32),
+        (24_533, 28_800, XtalFreqMhz::Mhz40),
+        (29_440, 34_560, XtalFreqMhz::Mhz48),
+    ];
+    for (lo, hi, freq) in BUCKETS {
+        if cycles >= lo && cycles <= hi {
+            return Ok(freq);
+        }
+    }
+    Err(ClockError::XtalOutOfRange)
+}
+
+/// Clamps `requested` CPU frequency to the SoC eFuse `CHIP_CPU_FREQ_RATED`
+/// ceiling.
+#[must_use]
+pub fn clamp_target_cpu_freq<K: ClockMmio>(clk: &K, requested: CpuFreqMhz) -> CpuFreqMhz {
+    let rdata3 = clk.read_u32(ClockReadReg::EfuseBlk0Rdata3);
+    let rated = (rdata3 & EFUSE_RD_CHIP_CPU_FREQ_RATED) != 0;
+    let low = (rdata3 & EFUSE_RD_CHIP_CPU_FREQ_LOW) != 0;
+    let max_freq = if rated && low {
+        CpuFreqMhz::Mhz160
+    } else {
+        CpuFreqMhz::Mhz240
+    };
+    if (requested as u32) <= (max_freq as u32) {
+        requested
+    } else {
+        max_freq
+    }
+}
+
+/// Calibrates the RTC slow clock frequency in Hz against `xtal`.
+#[must_use]
+pub fn calibrate_rtc_slow_clk_hz<K: ClockMmio>(clk: &mut K, xtal: XtalFreqMhz) -> u32 {
+    const DEFAULT_SLOW_CLK_HZ: u32 = 150_000;
+    let Ok(cycles) = measure_xtal_cycles_100(clk) else {
+        return DEFAULT_SLOW_CLK_HZ;
+    };
+    if cycles == 0 {
+        return DEFAULT_SLOW_CLK_HZ;
+    }
+    let num = (xtal as u64) * 1_000_000 * 100;
+    (num / (cycles as u64)) as u32
+}
+
+/// Configures XTAL estimation, eFuse-clamped CPU PLL clock, and RTC slow clock
+/// calibration.
+///
+/// # Errors
+/// Returns `ClockError` if XTAL frequency estimation fails.
+pub fn configure_system_clocks<K: ClockMmio, W: crate::wdt::WdtMmio>(
+    clk: &mut K,
+    wdt: &mut W,
+) -> Result<(XtalFreqMhz, CpuFreqMhz, u32), ClockError> {
+    let xtal = estimate_xtal_mhz(clk)?;
+    let cpu = clamp_target_cpu_freq(clk, CpuFreqMhz::Mhz240);
+    let _ = switch_cpu_to_xtal_if_pll_mmio(clk);
+    bbpll_clear_pd_mmio(wdt);
+    bbpll_set_dbias_240m_mmio(clk);
+    let cpu_sel = match cpu {
+        CpuFreqMhz::Mhz160 => DPORT_CPUPERIOD_160M,
+        CpuFreqMhz::Mhz80 => DPORT_CPUPERIOD_80M,
+        _ => DPORT_CPUPERIOD_240M,
+    };
+    let dport = clk.read_u32(ClockReadReg::DportCpuPerConf);
+    clk.write_u32(
+        ClockWriteReg::DportCpuPerConf,
+        (dport & !DPORT_CPUPERIOD_SEL_MASK) | cpu_sel,
+    );
+    let _ = configure_ticks_apb(clk, xtal as u32, 80, 80);
+    let clk_conf = clk.read_u32(ClockReadReg::RtcCntlClkConf);
+    clk.write_u32(
+        ClockWriteReg::RtcCntlClkConf,
+        (clk_conf & !RTC_SOC_CLK_SEL_MASK) | (RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT),
+    );
+    let slow_hz = calibrate_rtc_slow_clk_hz(clk, xtal);
+    Ok((xtal, cpu, slow_hz))
+}
+
 /// Configures IO MUX pin routing and drive strength for SPI flash interface.
 pub fn configure_flash_iomux_mmio<M: ClockMmio>(mmio: &mut M) {
     for (read_reg, write_reg) in [
@@ -1377,7 +1566,7 @@ pub fn spi1_read_rdid_mmio<M: ClockMmio>(
 
 /// Executes a bounded 8-bit SPI1 user command with optional MOSI/MISO payload,
 /// saving and restoring `SPI1_CTRL`, `SPI1_USER*`, and `SPI1_*_DLEN`.
-fn spi1_user_cmd_mmio<M: ClockMmio>(
+pub(crate) fn spi1_user_cmd_mmio<M: ClockMmio>(
     mmio: &mut M,
     cmd: u8,
     mosi_bits: u32,
@@ -2905,5 +3094,101 @@ mod tests {
                 assert_ne!(addr, ro_reg);
             }
         }
+    }
+
+    struct RtcCaliMock {
+        inner: MockClockMmio,
+        cycles: u32,
+    }
+
+    impl RtcCaliMock {
+        fn new(cycles: u32) -> Self {
+            let mut inner = MockClockMmio::new();
+            inner.seed(ClockReadReg::Timg0RtcCaliCfg1.addr(), cycles << 7);
+            Self { inner, cycles }
+        }
+    }
+
+    impl ClockMmio for RtcCaliMock {
+        fn read_u32(&self, reg: ClockReadReg) -> u32 {
+            match reg {
+                ClockReadReg::Timg0RtcCaliCfg => 1 << 15,
+                ClockReadReg::Timg0RtcCaliCfg1 => self.cycles << 7,
+                _ => self.inner.read_u32(reg),
+            }
+        }
+
+        fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
+            self.inner.write_u32(reg, val);
+        }
+    }
+
+    #[test]
+    fn test_estimate_xtal_mhz_buckets_and_tolerance() {
+        // 150 kHz internal RC over 100 cycles:
+        // 26 MHz -> 17_333, 32 MHz -> 21_333, 40 MHz -> 26_666, 48 MHz -> 32_000.
+        let cases = [
+            (17_333u32, XtalFreqMhz::Mhz26),
+            (15_946, XtalFreqMhz::Mhz26), // -8%
+            (18_720, XtalFreqMhz::Mhz26), // +8%
+            (21_333, XtalFreqMhz::Mhz32),
+            (19_626, XtalFreqMhz::Mhz32), // -8%
+            (23_040, XtalFreqMhz::Mhz32), // +8%
+            (26_666, XtalFreqMhz::Mhz40),
+            (24_533, XtalFreqMhz::Mhz40), // -8%
+            (28_800, XtalFreqMhz::Mhz40), // +8%
+            (32_000, XtalFreqMhz::Mhz48),
+            (29_440, XtalFreqMhz::Mhz48), // -8%
+            (34_560, XtalFreqMhz::Mhz48), // +8%
+        ];
+        for (cycles, expected) in cases {
+            let mut mock = RtcCaliMock::new(cycles);
+            assert_eq!(estimate_xtal_mhz(&mut mock), Ok(expected));
+        }
+
+        // Out-of-range XTAL count fails closed.
+        let mut bad = RtcCaliMock::new(5_000);
+        assert_eq!(
+            estimate_xtal_mhz(&mut bad),
+            Err(ClockSpiError::XtalOutOfRange)
+        );
+    }
+
+    #[test]
+    fn test_clamp_target_cpu_freq_efuse_rating() {
+        let mut mock = MockClockMmio::new();
+        // Unrated (bit 13 = 0): keeps 240 MHz.
+        mock.seed(ClockReadReg::EfuseBlk0Rdata3.addr(), 0);
+        assert_eq!(
+            clamp_target_cpu_freq(&mock, CpuFreqMhz::Mhz240),
+            CpuFreqMhz::Mhz240
+        );
+        // Rated 160 MHz (bit 13 = 1, bit 12 = 1): clamps 240 -> 160 MHz.
+        mock.seed(ClockReadReg::EfuseBlk0Rdata3.addr(), (1 << 13) | (1 << 12));
+        assert_eq!(
+            clamp_target_cpu_freq(&mock, CpuFreqMhz::Mhz240),
+            CpuFreqMhz::Mhz160
+        );
+        assert_eq!(
+            clamp_target_cpu_freq(&mock, CpuFreqMhz::Mhz80),
+            CpuFreqMhz::Mhz80
+        );
+        // Rated 240 MHz (bit 13 = 1, bit 12 = 0): allows 240 MHz.
+        mock.seed(ClockReadReg::EfuseBlk0Rdata3.addr(), 1 << 13);
+        assert_eq!(
+            clamp_target_cpu_freq(&mock, CpuFreqMhz::Mhz240),
+            CpuFreqMhz::Mhz240
+        );
+    }
+
+    #[test]
+    fn test_uart0_clkdiv_and_calibrate_rtc_slow_clk() {
+        for xtal_mhz in [26u32, 32, 40, 48] {
+            let div = uart0_clkdiv_for_115200(xtal_mhz * 1_000_000);
+            assert_ne!(div, 0);
+        }
+        let mut mock = RtcCaliMock::new(26_666);
+        let slow_hz = calibrate_rtc_slow_clk_hz(&mut mock, XtalFreqMhz::Mhz40);
+        assert!((149_000..=151_000).contains(&slow_hz));
     }
 }

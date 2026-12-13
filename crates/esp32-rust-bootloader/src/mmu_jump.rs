@@ -216,11 +216,11 @@ impl WakeStubSource for XtensaWakeStubSource {
     }
 }
 
-/// MMU page granularity in bytes (64 KiB).
-pub const MMU_PAGE_SIZE: u32 = 0x1_0000;
+/// Flash MMU page granularity in bytes for the active SoC.
+pub const MMU_PAGE_SIZE: u32 = crate::soc::ACTIVE_SOC.mmu_page_size;
 
-/// Maximum ESP32-WROVER SPI flash size in bytes (4 MiB).
-pub const MAX_MMU_FLASH_BYTES: u64 = 4 * 1024 * 1024;
+/// Maximum physical SPI flash span mapped via MMU for the active SoC.
+pub const MAX_MMU_FLASH_BYTES: u64 = crate::soc::ACTIVE_SOC.max_xip_flash_bytes as u64;
 
 /// MMU mapping plan calculated for a virtual memory segment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -307,66 +307,92 @@ pub const fn validate_ram_write_span(addr: u32, len: usize) -> Result<(), BootJu
 ///
 /// # Errors
 ///
+/// Computes aligned MMU mapping parameters for an explicit SoC page size,
+/// detected flash capacity, and SoC XIP window limit.
+///
+/// # Errors
+/// Returns [`BootJumpError::MmuMappingInvalid`] if page size is unsupported,
+/// intra-page offsets differ, virtual bounds fall outside DROM/IROM, or
+/// physical bounds exceed `min(flash_cap, max_xip_bytes)`.
+pub const fn compute_mmu_mapping_for_soc(
+    vaddr: u32,
+    paddr: u32,
+    len: u32,
+    page_size: u32,
+    flash_cap: u32,
+    max_xip_bytes: u32,
+) -> Result<MmuMappingPlan, BootJumpError> {
+    if page_size != 16_384 && page_size != 32_768 && page_size != 65_536 {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
+    let page_mask = page_size - 1;
+    let offset_in_page = vaddr & page_mask;
+    if offset_in_page != (paddr & page_mask) {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
+    let (v_u64, p_u64, l_u64) = (vaddr as u64, paddr as u64, len as u64);
+    let region_hi = if v_u64 >= SOC_DROM_LOW as u64
+        && (v_u64 + l_u64) <= SOC_DROM_HIGH as u64
+        && (len > 0 || v_u64 < SOC_DROM_HIGH as u64)
+    {
+        SOC_DROM_HIGH as u64
+    } else if v_u64 >= SOC_IROM_LOW as u64
+        && (v_u64 + l_u64) <= SOC_IROM_HIGH as u64
+        && (len > 0 || v_u64 < SOC_IROM_HIGH as u64)
+    {
+        SOC_IROM_HIGH as u64
+    } else {
+        return Err(BootJumpError::MmuMappingInvalid);
+    };
+    let limit = if flash_cap < max_xip_bytes {
+        flash_cap
+    } else {
+        max_xip_bytes
+    } as u64;
+    if (p_u64 + l_u64) > limit || (len == 0 && p_u64 >= limit) {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
+    let page_u64 = page_size as u64;
+    let pages = if len == 0 {
+        0
+    } else {
+        (offset_in_page as u64 + l_u64).div_ceil(page_u64)
+    };
+    let (v_al, p_al, mapped) = (vaddr & !page_mask, paddr & !page_mask, pages * page_u64);
+    if (v_al as u64) + mapped > region_hi
+        || (p_al as u64) + mapped > limit
+        || pages > u32::MAX as u64
+    {
+        return Err(BootJumpError::MmuMappingInvalid);
+    }
+    let [b0, b1, b2, b3, ..] = pages.to_le_bytes();
+    Ok(MmuMappingPlan {
+        vaddr_aligned: v_al,
+        paddr_aligned: p_al,
+        page_count: u32::from_le_bytes([b0, b1, b2, b3]),
+    })
+}
+
+/// Computes aligned MMU mapping parameters for a flash-mapped DROM or IROM
+/// segment using the active SoC's page size and XIP flash window.
+///
+/// # Errors
+///
 /// Returns [`BootJumpError::MmuMappingInvalid`] if intra-page offsets differ,
-/// virtual bounds fall outside DROM/IROM, or flash bounds exceed 4 MiB.
+/// virtual bounds fall outside DROM/IROM, or flash bounds exceed `ACTIVE_SOC`.
 pub const fn compute_mmu_mapping(
     flash_offset: u32,
     vaddr: u32,
     len: u32,
 ) -> Result<MmuMappingPlan, BootJumpError> {
-    let page_mask = MMU_PAGE_SIZE - 1;
-    let offset_in_page = vaddr & page_mask;
-    if offset_in_page != (flash_offset & page_mask) {
-        return Err(BootJumpError::MmuMappingInvalid);
-    }
-
-    let vaddr_u64 = vaddr as u64;
-    let flash_u64 = flash_offset as u64;
-    let len_u64 = len as u64;
-    let v_end = vaddr_u64 + len_u64;
-    let p_end = flash_u64 + len_u64;
-
-    let drom_lo = SOC_DROM_LOW as u64;
-    let drom_hi = SOC_DROM_HIGH as u64;
-    let irom_lo = SOC_IROM_LOW as u64;
-    let irom_hi = SOC_IROM_HIGH as u64;
-
-    let region_hi = if vaddr_u64 >= drom_lo && v_end <= drom_hi && (len > 0 || vaddr_u64 < drom_hi)
-    {
-        drom_hi
-    } else if vaddr_u64 >= irom_lo && v_end <= irom_hi && (len > 0 || vaddr_u64 < irom_hi) {
-        irom_hi
-    } else {
-        return Err(BootJumpError::MmuMappingInvalid);
-    };
-
-    if p_end > MAX_MMU_FLASH_BYTES || (len == 0 && flash_u64 >= MAX_MMU_FLASH_BYTES) {
-        return Err(BootJumpError::MmuMappingInvalid);
-    }
-
-    let vaddr_aligned = vaddr & !page_mask;
-    let paddr_aligned = flash_offset & !page_mask;
-    let page_count_u64 = if len == 0 {
-        0
-    } else {
-        let page_size_u64 = MMU_PAGE_SIZE as u64;
-        ((offset_in_page as u64) + len_u64 + page_size_u64 - 1) >> 16
-    };
-
-    let mapped_bytes = page_count_u64 * (MMU_PAGE_SIZE as u64);
-    if (vaddr_aligned as u64) + mapped_bytes > region_hi
-        || (paddr_aligned as u64) + mapped_bytes > MAX_MMU_FLASH_BYTES
-        || page_count_u64 > u32::MAX as u64
-    {
-        return Err(BootJumpError::MmuMappingInvalid);
-    }
-
-    let [b0, b1, b2, b3, ..] = page_count_u64.to_le_bytes();
-    Ok(MmuMappingPlan {
-        vaddr_aligned,
-        paddr_aligned,
-        page_count: u32::from_le_bytes([b0, b1, b2, b3]),
-    })
+    compute_mmu_mapping_for_soc(
+        vaddr,
+        flash_offset,
+        len,
+        MMU_PAGE_SIZE,
+        crate::soc::ACTIVE_SOC.max_xip_flash_bytes,
+        crate::soc::ACTIVE_SOC.max_xip_flash_bytes,
+    )
 }
 
 /// Abstraction for writing loaded segment bytes to destination RAM.
@@ -1343,9 +1369,9 @@ mod tests {
             Err(BootJumpError::MmuMappingInvalid)
         );
 
-        // Exceeds 4 MiB flash bound rejected
+        // Exceeds 16 MiB flash bound rejected
         assert_eq!(
-            compute_mmu_mapping(0x3F_0000, 0x3F40_0000, 0x2_0000),
+            compute_mmu_mapping(0xFF_0000, 0x3F40_0000, 0x2_0000),
             Err(BootJumpError::MmuMappingInvalid)
         );
 
@@ -2513,5 +2539,91 @@ mod tests {
                 computed_crc: 0x3333_4444
             }
         );
+    }
+
+    #[test]
+    fn test_compute_mmu_mapping_for_soc_full_capacity_and_page_sizes() {
+        // ESP32 16 MiB flash: ota_1 at 0x0042_0000 (> 4 MiB) and 0x00F0_0000 succeed.
+        let p_ota1 = compute_mmu_mapping_for_soc(
+            0x3F40_0000,
+            0x0042_0000,
+            0x2_0000,
+            65_536,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .expect("ota_1 above 4 MiB must map on 16 MiB flash");
+        assert_eq!(p_ota1.paddr_aligned, 0x0042_0000);
+        assert_eq!(p_ota1.page_count, 2);
+
+        let p_high = compute_mmu_mapping_for_soc(
+            0x3F40_0000,
+            0x00F0_0000,
+            0x1_0000,
+            65_536,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .expect("15 MiB offset must map on 16 MiB flash");
+        assert_eq!(p_high.page_count, 1);
+
+        // S3/P4 64 MiB flash: 0x0200_0000 (32 MiB) succeeds.
+        let p_s3 = compute_mmu_mapping_for_soc(
+            0x3F40_0000,
+            0x0200_0000,
+            0x4_0000,
+            65_536,
+            64 * 1024 * 1024,
+            64 * 1024 * 1024,
+        )
+        .expect("32 MiB offset must map on 64 MiB flash");
+        assert_eq!(p_s3.page_count, 4);
+
+        // Rejects offsets >= min(flash_cap, max_xip_bytes).
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                0x3F40_0000,
+                0x0080_0000,
+                0x1_0000,
+                65_536,
+                8 * 1024 * 1024,
+                16 * 1024 * 1024,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                0x3F40_0000,
+                0x0100_0000,
+                0x1_0000,
+                65_536,
+                32 * 1024 * 1024,
+                16 * 1024 * 1024,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
+
+        // 16 KiB (C2) and 32 KiB (C6) page sizes.
+        let p_16k = compute_mmu_mapping_for_soc(
+            0x3F40_4000,
+            0x0010_4000,
+            0x8000,
+            16_384,
+            4 * 1024 * 1024,
+            4 * 1024 * 1024,
+        )
+        .expect("16 KiB pages must map");
+        assert_eq!(p_16k.page_count, 2);
+
+        let p_32k = compute_mmu_mapping_for_soc(
+            0x3F40_8000,
+            0x0020_8000,
+            0x1_0000,
+            32_768,
+            16 * 1024 * 1024,
+            16 * 1024 * 1024,
+        )
+        .expect("32 KiB pages must map");
+        assert_eq!(p_32k.page_count, 2);
     }
 }

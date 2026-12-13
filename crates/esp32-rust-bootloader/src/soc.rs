@@ -110,6 +110,10 @@ pub struct SocProfile {
     pub rom_cache_invalidate: u32,
     /// Mask ROM `esp_rom_spiflash_read` entrypoint (`0` if ROM uses attach).
     pub rom_spiflash_read: u32,
+    /// MMU page granularity in bytes (`16_384`, `32_768`, or `65_536`).
+    pub mmu_page_size: u32,
+    /// Maximum physical XIP flash span in bytes (`4 MiB..=64 MiB`).
+    pub max_xip_flash_bytes: u32,
 }
 
 /// Hardware profile for ESP32 (`xtensa-esp32-none-elf`).
@@ -146,6 +150,8 @@ pub const ESP32_PROFILE: SocProfile = SocProfile {
     rom_cache_enable: 0x4000_9A84,
     rom_cache_invalidate: 0x4000_9A14,
     rom_spiflash_read: 0x4006_2ED8,
+    mmu_page_size: 65_536,
+    max_xip_flash_bytes: 16 * 1024 * 1024,
 };
 
 /// Hardware profile for ESP32-S2 (`xtensa-esp32s2-none-elf`).
@@ -182,6 +188,8 @@ pub const ESP32S2_PROFILE: SocProfile = SocProfile {
     rom_cache_enable: 0x4001_8CF8,
     rom_cache_invalidate: 0x4001_8420,
     rom_spiflash_read: 0,
+    mmu_page_size: 65_536,
+    max_xip_flash_bytes: 16 * 1024 * 1024,
 };
 
 /// Hardware profile for ESP32-S3 (`xtensa-esp32s3-none-elf`).
@@ -218,6 +226,8 @@ pub const ESP32S3_PROFILE: SocProfile = SocProfile {
     rom_cache_enable: 0x4000_1878,
     rom_cache_invalidate: 0x4000_16D4,
     rom_spiflash_read: 0x4000_0A20,
+    mmu_page_size: 65_536,
+    max_xip_flash_bytes: 64 * 1024 * 1024,
 };
 
 /// Hardware profile for ESP32-C3 (`riscv32imc-unknown-none-elf`).
@@ -254,6 +264,8 @@ pub const ESP32C3_PROFILE: SocProfile = SocProfile {
     rom_cache_enable: 0x4000_0520,
     rom_cache_invalidate: 0x4000_04D8,
     rom_spiflash_read: 0x4000_0130,
+    mmu_page_size: 65_536,
+    max_xip_flash_bytes: 8 * 1024 * 1024,
 };
 
 /// Hardware profile for ESP32-C6 (`riscv32imac-unknown-none-elf`).
@@ -290,6 +302,8 @@ pub const ESP32C6_PROFILE: SocProfile = SocProfile {
     rom_cache_enable: 0x4000_0694,
     rom_cache_invalidate: 0x4000_064C,
     rom_spiflash_read: 0x4000_0150,
+    mmu_page_size: 32_768,
+    max_xip_flash_bytes: 16 * 1024 * 1024,
 };
 
 // DEVIATION R8-8: Mutually exclusive SoC feature guard requires compile-time

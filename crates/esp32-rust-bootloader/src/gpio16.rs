@@ -174,6 +174,11 @@ pub trait GpioMmio {
         crate::soc::ensure(pin <= 39, crate::strap::StrapError::InvalidPin)?;
         Ok(())
     }
+
+    /// Routes a custom SPI flash `WP` pin for `QIO`/`QOUT` modes.
+    fn configure_spi_wp_pin(&mut self, pin: u8) {
+        let _ = pin;
+    }
 }
 
 /// Returns the ESP32 `IO_MUX` register address for `pin`, or `None`.
