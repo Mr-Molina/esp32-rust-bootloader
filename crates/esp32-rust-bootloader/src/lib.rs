@@ -5,22 +5,26 @@
 
 pub mod boot;
 pub mod clock_spi_psram;
+pub mod config;
+pub mod console;
 pub mod gpio16;
 pub mod image_verify;
 pub mod mmu_jump;
 pub mod otadata;
 pub mod partitions;
 pub mod rom_boundary;
+pub mod rtc_retain;
 pub mod secure_boot;
 pub mod soc;
+pub mod strap;
 pub mod wdt;
 
 pub use boot::{
-    ensure_flash_encryption, prepare_boot_image, prepare_boot_image_with_config,
-    prepare_boot_image_with_encryption, prepare_boot_image_with_hooks, prepare_boot_image_with_log,
-    prepare_boot_image_with_security, BoardInitHooks, BootEncryptionPolicy, BootError, BootHw,
-    BootLogSink, BootSecureConfig, BootSecurityCtx, BootStrapConfig, FlashEncryptionStatus,
-    NoopBoardHooks, BOOT_FAIL_PANIC,
+    check_efuse_profile_compatibility, ensure_flash_encryption, prepare_boot_image,
+    prepare_boot_image_with_config, prepare_boot_image_with_encryption,
+    prepare_boot_image_with_hooks, prepare_boot_image_with_log, prepare_boot_image_with_security,
+    BoardInitHooks, BootEncryptionPolicy, BootError, BootHw, BootLogSink, BootSecureConfig,
+    BootSecurityCtx, BootStrapConfig, FlashEncryptionStatus, NoopBoardHooks, BOOT_FAIL_PANIC,
 };
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use boot::{run_bootloader, run_bootloader_with_hooks};
@@ -33,11 +37,21 @@ pub use clock_spi_psram::{
 pub use clock_spi_psram::{
     configure_ticks, uart0_clkdiv_for_115200, ClockMmio, ClockReadReg, ClockWriteReg,
 };
+pub use config::{
+    encode_boot_cfg_note, BootCompileConfig, ConfigError, EraseOtaPolicy, FlashEncReleaseMode,
+    Md5Policy, PinTriggerLevel, SkipValidatePolicy, ACTIVE_BOOT_CONFIG, BOOT_CFG_NOTE_MAGIC,
+    MAX_ERASE_LABELS,
+};
+pub use console::{
+    configure_console_uart, fmt_dec_u32, fmt_hex_u32, should_emit_log, write_usb_jtag_bounded,
+    BootLogLevel, ConsoleError, ConsoleMmio, ACTIVE_BOOT_LOG_LEVEL, USB_JTAG_MAX_FIFO_POLLS,
+};
 pub use gpio16::{init_gpio16_psram_cs, Gpio16ReadReg, Gpio16WriteReg, GpioMmio};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use gpio16::{init_gpio16_xtensa, TargetGpioMmio, XtensaGpioMmio};
 pub use image_verify::{
-    verify_app_image, ImageVerifyError, SegmentKind, VerifiedImage, VerifiedSegment,
+    parse_app_image_for_fast_wake, verify_app_image, ImageLoadMode, ImageVerifyError, SegmentKind,
+    VerifiedImage, VerifiedSegment,
 };
 pub use mmu_jump::{
     compute_mmu_mapping, load_ram_and_map_mmu, BootJumpError, CacheMaskControl, MmuMappingPlan,
@@ -51,18 +65,23 @@ pub use otadata::{
     OtaSelectError, OtaSelection, MAX_BOOT_CANDIDATES,
 };
 pub use partitions::{
-    encode_md5_entry, md5_digest, parse_partition_table, Md5Hasher, PartitionError,
-    PartitionLayout, PartitionSpan, PART_FLAG_ENCRYPTED, PART_SUBTYPE_TEST,
+    encode_md5_entry, md5_digest, parse_partition_table, parse_partition_table_with_opts,
+    DataPartitionEntry, Md5Hasher, PartitionError, PartitionLayout, PartitionParseOpts,
+    PartitionSpan, MAX_DATA_PARTITIONS, PART_FLAG_ENCRYPTED, PART_SUBTYPE_TEST,
 };
 pub use rom_boundary::{
-    is_flash_encryption_enabled, next_flash_crypt_cnt_bit, AlignedBounce64, AlignedSectorBuf,
-    CacheControl, CpuId, EfuseControl, FlashError, FlashIo, NoopEfuse, SecureBootMode,
-    FLASH_SECTOR_SIZE,
+    is_flash_encryption_enabled, min_writable_flash_offset, next_flash_crypt_cnt_bit,
+    AlignedBounce64, AlignedSectorBuf, CacheControl, CpuId, EfuseControl, FlashError, FlashIo,
+    NoopEfuse, SecureBootMode, FLASH_SECTOR_SIZE,
 };
 #[cfg(test)]
 pub use rom_boundary::{MockCache, MockFlash};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use rom_boundary::{RomCache, RomFlash};
+pub use rtc_retain::{
+    crc32_rtc_retain, update_rtc_retain_on_boot, NoopRtcRetain, RtcRetainError, RtcRetainIo,
+    RtcRetainRecord, RESET_REASON_DEEPSLEEP, RESET_REASON_POWERON,
+};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use secure_boot::RomRsa;
 #[cfg(any(
@@ -75,6 +94,10 @@ pub use secure_boot::{
     verify_rsa3072_pss_sha256, verify_v1_signature, verify_v2_signature_block,
     verify_v2_signature_sector, EcdsaP256Verifier, RejectEcdsaP256, Rsa3072PubKey, RsaModExp,
     SecureBootError, SecureBootImageParams, SecureBootV2Block, SoftwareRsa,
+};
+pub use strap::{
+    check_long_hold_gpio, erase_factory_reset_partitions, StrapError, StrapHoldOutcome,
+    StrapPullMode,
 };
 pub use wdt::{
     configure_brownout_and_isolation, configure_watchdogs, configure_watchdogs_and_isolation,

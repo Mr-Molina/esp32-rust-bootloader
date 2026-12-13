@@ -1212,6 +1212,94 @@ fn verify_all_segments<F: FlashIo>(
     Ok(())
 }
 
+/// Verification mode for loading an application image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImageLoadMode {
+    /// Run full flash SHA-256 and trailing-sector verification.
+    FullVerify,
+    /// Skip full flash SHA-256 while still enforcing header, segment,
+    /// memory-allowlist, and entry-point checks.
+    SkipHashVerify,
+}
+
+/// Parses an application image header and segment table for fast deep-sleep
+/// wake without hashing full flash contents.
+///
+/// # Errors
+/// Returns [`ImageVerifyError`] if flash reads fail or any header, segment,
+/// memory-allowlist, or entry-point invariant fails.
+pub fn parse_app_image_for_fast_wake<F: FlashIo>(
+    flash: &mut F,
+    part: crate::partitions::PartitionSpan,
+) -> Result<VerifiedImage, ImageVerifyError> {
+    crate::soc::ensure(part.size >= 24, ImageVerifyError::OutOfBounds)?;
+    let _part_end = part
+        .offset
+        .checked_add(part.size)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    let mut bounce = AlignedBounce64::new();
+    let header_buf = bounce
+        .bytes
+        .get_mut(..24)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    flash.read(part.offset, header_buf)?;
+    let (segment_count, entry_addr, min_chip_rev_full, max_chip_rev_full) =
+        parse_image_header(header_buf)?;
+    let mut rel_cursor = 24u32;
+    let mut sha256_scratch = Sha256::new();
+    let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+    for seg_idx in 0..MAX_SEGMENTS {
+        if seg_idx >= segment_count {
+            break;
+        }
+        let (load_addr, data_len) = read_segment_header(
+            flash,
+            &mut bounce,
+            part.offset,
+            part.size,
+            &mut rel_cursor,
+            &mut sha256_scratch,
+        )?;
+        let kind = classify_and_check_overlap(load_addr, data_len)?;
+        let seg_flash_offset = part
+            .offset
+            .checked_add(rel_cursor)
+            .ok_or(ImageVerifyError::OutOfBounds)?;
+        let candidate = VerifiedSegment {
+            flash_offset: seg_flash_offset,
+            load_addr,
+            data_len,
+            kind,
+        };
+        check_segment_pairwise_overlap(segments.get(..seg_idx).unwrap_or(&[]), &candidate)?;
+        rel_cursor = rel_cursor
+            .checked_add(data_len)
+            .ok_or(ImageVerifyError::OutOfBounds)?;
+        crate::soc::ensure(rel_cursor <= part.size, ImageVerifyError::OutOfBounds)?;
+        if let Some(slot) = segments.get_mut(seg_idx) {
+            *slot = Some(candidate);
+        }
+    }
+    let image_end_offset = part
+        .offset
+        .checked_add(rel_cursor)
+        .ok_or(ImageVerifyError::OutOfBounds)?;
+    crate::soc::ensure(
+        entry_in_verified_executable_segment(entry_addr, &segments),
+        ImageVerifyError::InvalidEntryAddress,
+    )?;
+    Ok(VerifiedImage {
+        entry_addr,
+        segment_count,
+        segments,
+        image_end_offset,
+        loadable_digest: [0u8; 32],
+        image_sha256: [0u8; 32],
+        min_chip_rev_full,
+        max_chip_rev_full,
+    })
+}
+
 /// Verifies an ESP32 application image from flash, enforcing strict ESP32
 /// memory allowlists, mandatory SHA-256 verification, executable entry point
 /// bounds, inter-segment isolation, and clean trailing flash state.

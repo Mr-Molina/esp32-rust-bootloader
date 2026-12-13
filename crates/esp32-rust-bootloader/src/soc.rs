@@ -378,6 +378,35 @@ const fn select_active_soc() -> SocProfile {
 /// Active compile-time hardware profile for the current build target.
 pub const ACTIVE_SOC: SocProfile = select_active_soc();
 
+impl SocProfile {
+    /// Returns the ESP-IDF `chip_id` header value for this `SoC`.
+    #[must_use]
+    pub const fn chip_id(&self) -> u16 {
+        match self.family {
+            SocFamily::Esp32 => 0x0000,
+            SocFamily::Esp32S2 => 0x0002,
+            SocFamily::Esp32S3 => 0x0009,
+            SocFamily::Esp32C3 => 0x0005,
+            SocFamily::Esp32C6 => 0x000D,
+        }
+    }
+
+    /// Returns the SPI flash byte offset where the 2nd-stage bootloader resides.
+    #[must_use]
+    pub const fn bootloader_flash_offset(&self) -> u32 {
+        match self.family {
+            SocFamily::Esp32 | SocFamily::Esp32S2 => 0x1000,
+            SocFamily::Esp32S3 | SocFamily::Esp32C3 | SocFamily::Esp32C6 => 0x0000,
+        }
+    }
+
+    /// Returns `true` when this `SoC` retains RTC/LP SRAM across deep sleep.
+    #[must_use]
+    pub const fn has_rtc_ram(&self) -> bool {
+        true
+    }
+}
+
 /// Returns the static profile for any supported `SocFamily`.
 #[must_use]
 pub const fn profile_for(family: SocFamily) -> &'static SocProfile {

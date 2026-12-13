@@ -2672,13 +2672,32 @@ fn workspace_root() -> Result<PathBuf, String> {
 struct BuildBootloaderArgs {
     elf_override: Option<PathBuf>,
     out_override: Option<PathBuf>,
+    partition_offset: u32,
+}
+
+fn parse_partition_offset_hex(raw: &OsString) -> Result<u32, String> {
+    let text = raw
+        .to_str()
+        .ok_or_else(|| "Invalid non-UTF-8 --partition-offset value".to_string())?;
+    let hex = text
+        .strip_prefix("0x")
+        .or_else(|| text.strip_prefix("0X"))
+        .unwrap_or(text);
+    let val = u32::from_str_radix(hex, 16)
+        .map_err(|_| format!("Invalid --partition-offset hex '{text}'"))?;
+    ensure(
+        val.is_multiple_of(0x1000) && (0x3000..=0x2_0000).contains(&val),
+        format!("--partition-offset 0x{val:X} must be 4 KiB aligned in 0x3000..=0x20000"),
+    )?;
+    Ok(val)
 }
 
 fn parse_build_bootloader_args(args: &[OsString]) -> Result<Option<BuildBootloaderArgs>, String> {
     let mut elf_override: Option<PathBuf> = None;
     let mut out_override: Option<PathBuf> = None;
+    let mut partition_offset: u32 = 0x8000;
     let mut i = 0;
-    ensure(args.len() <= 8, "Too many arguments for build-bootloader")?;
+    ensure(args.len() <= 10, "Too many arguments for build-bootloader")?;
 
     while let Some(arg) = args.get(i) {
         let Some(flag) = arg.to_str() else {
@@ -2702,11 +2721,20 @@ fn parse_build_bootloader_args(args: &[OsString]) -> Result<Option<BuildBootload
                     .ok_or_else(|| "Missing argument for --out".to_string())?;
                 out_override = Some(PathBuf::from(val));
             }
+            "--partition-offset" => {
+                i += 1;
+                let val = args
+                    .get(i)
+                    .ok_or_else(|| "Missing argument for --partition-offset".to_string())?;
+                partition_offset = parse_partition_offset_hex(val)?;
+            }
             "--help" | "-h" => {
                 println!(
-                    "Usage: cargo xtask build-bootloader [--elf <PATH>] [--out <PATH>]\n\
-                     \x20 --elf <PATH>  pack and verify a prebuilt ELF; skips `cargo +esp build`\n\
-                     \x20 --out <PATH>  output .bin (default: next to the ELF)"
+                    "Usage: cargo xtask build-bootloader [--elf <PATH>] [--out <PATH>] \
+                     [--partition-offset <HEX>]\n\
+                     \x20 --elf <PATH>               pack and verify a prebuilt ELF\n\
+                     \x20 --out <PATH>               output .bin (default: next to ELF)\n\
+                     \x20 --partition-offset <HEX>   partition table offset (default: 0x8000)"
                 );
                 return Ok(None);
             }
@@ -2720,6 +2748,7 @@ fn parse_build_bootloader_args(args: &[OsString]) -> Result<Option<BuildBootload
     Ok(Some(BuildBootloaderArgs {
         elf_override,
         out_override,
+        partition_offset,
     }))
 }
 
@@ -3038,7 +3067,45 @@ fn resolve_elf_and_out(
     Ok((elf_path, source, out_path))
 }
 
-fn write_verified_bootloader(out_path: &Path, bin_bytes: &[u8]) -> Result<(), String> {
+fn validate_boot_cfg_note(elf_bytes: &[u8], expected_part_offset: u32) -> Result<usize, String> {
+    let hdr = parse_elf32_header(elf_bytes)?;
+    let shdrs = read_section_headers(elf_bytes, &hdr)?;
+    let shstr_hdr = shdrs
+        .get(hdr.shstrndx)
+        .ok_or_else(|| "Invalid e_shstrndx".to_string())?;
+    let shstrtab = section_data(elf_bytes, shstr_hdr, ".shstrtab")?;
+    for sh in &shdrs {
+        let name = cstr_at(shstrtab, sh.name)?;
+        if name == b".note.esp_boot_cfg" {
+            let note = section_data(elf_bytes, sh, ".note.esp_boot_cfg")?;
+            ensure(note.len() == 16, "Invalid .note.esp_boot_cfg length")?;
+            let magic = read_u32_le(note, 0)?;
+            ensure(magic == 0x4553_5042, "Invalid .note.esp_boot_cfg magic")?;
+            let boot_offset = read_u32_le(note, 6)?;
+            let part_offset = read_u32_le(note, 10)?;
+            let journal_sectors = u32::from(note.get(14).copied().unwrap_or(0));
+            ensure(
+                part_offset == expected_part_offset,
+                format!(
+                    "ELF .note.esp_boot_cfg part_offset 0x{part_offset:X} != \
+                     expected 0x{expected_part_offset:X}"
+                ),
+            )?;
+            let reserved = boot_offset.saturating_add(journal_sectors.saturating_mul(0x1000));
+            let max_bytes = part_offset
+                .checked_sub(reserved)
+                .ok_or_else(|| "Partition offset below boot + journal floor".to_string())?;
+            return Ok(max_bytes as usize);
+        }
+    }
+    Ok(BOOTLOADER_MAX_BYTES)
+}
+
+fn write_verified_bootloader(
+    out_path: &Path,
+    bin_bytes: &[u8],
+    max_bytes: usize,
+) -> Result<(), String> {
     ensure(
         bin_bytes.len() >= BOOTLOADER_MIN_BYTES,
         format!(
@@ -3047,9 +3114,9 @@ fn write_verified_bootloader(out_path: &Path, bin_bytes: &[u8]) -> Result<(), St
         ),
     )?;
     ensure(
-        bin_bytes.len() <= BOOTLOADER_MAX_BYTES,
+        bin_bytes.len() <= max_bytes,
         format!(
-            "Packed bootloader size {} bytes exceeds {BOOTLOADER_MAX_BYTES} (0x7000) limit",
+            "Packed bootloader size {} bytes exceeds {max_bytes} byte limit",
             bin_bytes.len()
         ),
     )?;
@@ -3079,6 +3146,7 @@ pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
     let Some(parsed) = parse_build_bootloader_args(args)? else {
         return Ok(());
     };
+    let expected_part_offset = parsed.partition_offset;
     let (elf_path, source, out_path) = resolve_elf_and_out(parsed)?;
     ensure(!source.is_empty(), "Missing ELF source description")?;
 
@@ -3086,9 +3154,10 @@ pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
         .map_err(|e| format!("Failed to read {source} '{}': {e}", elf_path.display()))?;
     ensure(!elf_bytes.is_empty(), "Bootloader ELF file is empty")?;
     verify_elf_no_gcc_comment(&elf_bytes)?;
+    let max_bytes = validate_boot_cfg_note(&elf_bytes, expected_part_offset)?;
     let gpio16 = verify_gpio16_pullup_in_elf(&elf_bytes)?;
     let bin_bytes = pack_esp_bootloader_bin(&elf_bytes)?;
-    write_verified_bootloader(&out_path, &bin_bytes)?;
+    write_verified_bootloader(&out_path, &bin_bytes, max_bytes)?;
 
     let where_found = if gpio16.named_symbol {
         "named init function"
@@ -3097,7 +3166,7 @@ pub fn run_build_bootloader(args: &[OsString]) -> Result<(), String> {
     };
     println!(
         "Packed pure-Rust bootloader: {} <- {} [{source}] ({} B ELF -> {} B / \
-         {BOOTLOADER_MAX_BYTES} B max)\n\
+         {max_bytes} B max)\n\
          \x20 0 'GCC:' tags in ELF; segments within IRAM/DRAM windows, aligned, non-overlapping\n\
          \x20 GPIO16: s32i of {GPIO16_PULLUP_CFG_VALUE:#06x} to {IO_MUX_GPIO16_REG_ADDR:#010x} \
          found in code at {:#010x} in '{}' ({where_found}).\n\
@@ -5415,5 +5484,45 @@ mod tests {
         ])
         .expect_err("missing non-UTF-8 prebuilt ELF must fail cleanly");
         assert!(missing_err.contains("prebuilt"), "{missing_err}");
+    }
+
+    #[test]
+    fn boot_cfg_note_and_partition_offset_validation() {
+        let parsed = parse_build_bootloader_args(&[
+            OsString::from("--partition-offset"),
+            OsString::from("0xD000"),
+        ])
+        .expect("valid offset")
+        .expect("args");
+        assert_eq!(parsed.partition_offset, 0xD000);
+
+        assert!(parse_build_bootloader_args(&[
+            OsString::from("--partition-offset"),
+            OsString::from("0x8500"),
+        ])
+        .is_err());
+
+        let mut note = [0u8; 16];
+        note[0..4].copy_from_slice(&0x4553_5042u32.to_le_bytes());
+        note[4..6].copy_from_slice(&0x0000u16.to_le_bytes());
+        note[6..10].copy_from_slice(&0x1000u32.to_le_bytes());
+        note[10..14].copy_from_slice(&0xD000u32.to_le_bytes());
+        note[14] = 1;
+
+        let mut elf = ElfFixture::new(0x4007_8000);
+        elf.extra.push(FixtureSec {
+            name: ".note.esp_boot_cfg",
+            sh_type: 1,
+            flags: 0,
+            data: note.to_vec(),
+        });
+        let bytes = elf.build();
+
+        let max_bytes = validate_boot_cfg_note(&bytes, 0xD000).expect("matching note");
+        assert_eq!(max_bytes, 0xD000 - 0x1000 - 0x1000);
+
+        let mismatch = validate_boot_cfg_note(&bytes, 0x8000)
+            .expect_err("mismatched partition offset must fail");
+        assert!(mismatch.contains("0xD000"), "{mismatch}");
     }
 }

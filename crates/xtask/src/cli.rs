@@ -7,7 +7,7 @@ use crate::elf_wrap;
 const USAGE: &str = concat!(
     "Usage: cargo xtask <subcommand> [args...]\n\n",
     "Subcommands:\n",
-    "  build-bootloader [--out <PATH>]                                    ",
+    "  build-bootloader [--out <PATH>] [--partition-offset <HEX>]         ",
     "Build, pack, and verify esp32-rust-bootloader.bin\n",
     "  build-bootloader --elf <PATH> [--out <PATH>]                       ",
     "Pack and verify a prebuilt ELF (no cargo build)\n",

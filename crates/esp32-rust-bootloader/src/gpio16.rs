@@ -159,6 +159,59 @@ pub trait GpioMmio {
         let _ = pin;
         None
     }
+
+    /// Configures `pin` as a digital input with internal pull-up or pull-down.
+    ///
+    /// # Errors
+    /// Returns [`crate::strap::StrapError::InvalidPin`] if `pin` is invalid or
+    /// reserved.
+    fn configure_strap_input(
+        &mut self,
+        pin: u8,
+        pull: crate::strap::StrapPullMode,
+    ) -> Result<(), crate::strap::StrapError> {
+        let _ = pull;
+        crate::soc::ensure(pin <= 39, crate::strap::StrapError::InvalidPin)?;
+        Ok(())
+    }
+}
+
+/// Returns the ESP32 `IO_MUX` register address for `pin`, or `None`.
+#[must_use]
+pub const fn io_mux_reg_for_pin(pin: u8) -> Option<u32> {
+    const BASE: u32 = 0x3FF4_9000;
+    let off: u32 = match pin {
+        0 => 0x44,
+        1 => 0x88,
+        2 => 0x40,
+        3 => 0x84,
+        4 => 0x48,
+        5 => 0x6C,
+        12 => 0x34,
+        13 => 0x38,
+        14 => 0x30,
+        15 => 0x3C,
+        16 => 0x4C,
+        17 => 0x50,
+        18 => 0x70,
+        19 => 0x74,
+        21 => 0x7C,
+        22 => 0x80,
+        23 => 0x8C,
+        25 => 0x24,
+        26 => 0x28,
+        27 => 0x2C,
+        32 => 0x1C,
+        33 => 0x20,
+        34 => 0x14,
+        35 => 0x18,
+        36 => 0x04,
+        37 => 0x08,
+        38 => 0x0C,
+        39 => 0x10,
+        _ => return None,
+    };
+    Some(BASE + off)
 }
 
 /// Returns `true` if `pin` is a safe ESP32 user GPIO for boot strap sampling
@@ -377,6 +430,40 @@ impl GpioMmio for XtensaGpioMmio {
         // 4-byte-aligned APB MMIO; writing only `GPIO16_BIT` (`1 << 16`) cannot
         // affect any other GPIO pin.
         unsafe { core::ptr::write_volatile(GPIO_ENABLE_W1TS_REG as *mut u32, GPIO16_BIT) }
+    }
+
+    fn configure_strap_input(
+        &mut self,
+        pin: u8,
+        pull: crate::strap::StrapPullMode,
+    ) -> Result<(), crate::strap::StrapError> {
+        let rdata3 = self.read_u32(Gpio16ReadReg::EfuseBlk0Rdata3);
+        let pkg_ver = crate::clock_spi_psram::decode_efuse_pkg_ver(rdata3);
+        crate::soc::ensure(
+            is_valid_strap_gpio(pin, pkg_ver),
+            crate::strap::StrapError::InvalidPin,
+        )?;
+        let mux_addr = io_mux_reg_for_pin(pin).ok_or(crate::strap::StrapError::InvalidPin)?;
+        let pull_bit = match pull {
+            crate::strap::StrapPullMode::PullUp => 1u32 << 8,
+            crate::strap::StrapPullMode::PullDown => 1u32 << 7,
+        };
+        let cfg = (2u32 << 12) | (1u32 << 9) | pull_bit;
+        let (en_clear_reg, bit) = if pin < 32 {
+            (GPIO_ENABLE_W1TC_REG, 1u32 << pin)
+        } else {
+            (GPIO_ENABLE1_W1TC_REG, 1u32 << (pin - 32))
+        };
+        // DEVIATION R9-1: Volatile MMIO write to IO_MUX and GPIO_ENABLE_W1TC.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Configure strap pin as pulled digital input.
+        // SAFETY: `mux_addr` and `en_clear_reg` are verified 4-byte-aligned
+        // APB MMIO registers, and `is_valid_strap_gpio` excludes flash/PSRAM.
+        unsafe {
+            core::ptr::write_volatile(en_clear_reg as *mut u32, bit);
+            core::ptr::write_volatile(mux_addr as *mut u32, cfg);
+        }
+        Ok(())
     }
 
     fn read_gpio_level(&mut self, pin: u8) -> Option<bool> {

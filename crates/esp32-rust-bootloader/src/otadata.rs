@@ -1022,7 +1022,7 @@ mod tests {
 
     #[test]
     fn max_boot_candidates_at_least_17() {
-        assert!(MAX_BOOT_CANDIDATES >= 17);
+        const { assert!(MAX_BOOT_CANDIDATES >= 17) };
     }
 
     #[test]

@@ -95,12 +95,14 @@ SECTIONS
   ASSERT(_stack_top <= 0x3FFF8000, "_stack_top must stay inside bootloader DRAM")
   ASSERT(_data_start >= 0x3FFF0030, ".dram.data starts below reserved DRAM floor")
   ASSERT(_data_end <= _bss_start, ".dram.data overlaps .bss")
-  ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, "dram_seg overlaps the bootloader stack")
+  ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom,
+    "dram_seg overlaps the bootloader stack")
   ASSERT(_bss_end <= _stack_bottom, ".bss collides with the bootloader stack")
   ASSERT(_data_end <= _stack_bottom, ".dram.data collides with the bootloader stack")
   /* Non-allocatable compiler metadata and DWARF sections mapped explicitly
      so --orphan-handling=error rejects any unexpected allocatable section. */
   .comment 0 : { KEEP(*(.comment)) }
+  .note.esp_boot_cfg 0 (INFO) : { KEEP(*(.note.esp_boot_cfg)) }
   .xtensa.info 0 : { *(.xtensa.info) }
   .xt.lit 0 : { *(.xt.lit .xt.lit.* .gnu.linkonce.p.*) }
   .xt.prop 0 : { *(.xt.prop .xt.prop.* .gnu.linkonce.prop.*) }
@@ -283,6 +285,33 @@ enum TargetAction {
     EmitLinkerScript(SocTarget),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+struct BootFeatures {
+    flash_enc: bool,
+    factory_reset: bool,
+    fast_deepsleep: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedBootEnv {
+    part_offset: u32,
+    md5_policy: &'static str,
+    factory_gpio: Option<u8>,
+    factory_level: &'static str,
+    test_gpio: Option<u8>,
+    test_level: &'static str,
+    hold_time_sec: u8,
+    erase_ota: &'static str,
+    erase_labels: [[u8; 16]; 8],
+    erase_label_count: u8,
+    skip_validate: &'static str,
+    enc_release_mode: &'static str,
+    uart_num: u8,
+    uart_tx_gpio: Option<u8>,
+    uart_rx_gpio: Option<u8>,
+    uart_baud: u32,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum BuildError {
     MissingTarget,
@@ -295,6 +324,7 @@ enum BuildError {
     MissingDramFloorAssert,
     MissingStackBoundAssert,
     MissingCommentSection,
+    InvalidBootEnv(String),
     WriteLinkerScript { path: PathBuf, detail: String },
 }
 
@@ -329,6 +359,7 @@ impl fmt::Display for BuildError {
                 write!(f, "linker script is missing bootloader stack bound asserts")
             }
             Self::MissingCommentSection => write!(f, "linker script is missing .comment mapping"),
+            Self::InvalidBootEnv(msg) => write!(f, "invalid ESP_BOOT_* config: {msg}"),
             Self::WriteLinkerScript { path, detail } => {
                 write!(
                     f,
@@ -429,12 +460,14 @@ fn render_linker_script(soc: SocTarget) -> String {
          \x20 _stack_size = 0x2000;\n\
          \x20 _stack_bottom = _stack_top - _stack_size;\n\
          \x20 ASSERT((_stack_top & 0xF) == 0, \"_stack_top must be 16-byte aligned\")\n\
-         \x20 ASSERT(_data_start >= 0x{dram_orig:08X}, \".dram.data starts below reserved DRAM floor\")\n\
+         \x20 ASSERT(_data_start >= 0x{dram_orig:08X}, \".dram.data below DRAM floor\")\n\
          \x20 ASSERT(_data_end <= _bss_start, \".dram.data overlaps .bss\")\n\
-         \x20 ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, \"dram_seg overlaps the bootloader stack\")\n\
+         \x20 ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, \
+\"dram_seg stack\")\n\
          \x20 ASSERT(_bss_end <= _stack_bottom, \".bss collides with the bootloader stack\")\n\
-         \x20 ASSERT(_data_end <= _stack_bottom, \".dram.data collides with the bootloader stack\")\n\
+         \x20 ASSERT(_data_end <= _stack_bottom, \".dram.data collides with stack\")\n\
          \x20 .comment 0 : {{ KEEP(*(.comment)) }}\n\
+         \x20 .note.esp_boot_cfg 0 (INFO) : {{ KEEP(*(.note.esp_boot_cfg)) }}\n\
          {extra_arch}\
          \x20 .debug_abbrev 0 : {{ *(.debug_abbrev) }}\n\
          \x20 .debug_frame 0 : {{ *(.debug_frame) }}\n\
@@ -546,36 +579,411 @@ fn validate_soc_linker_script(soc: SocTarget, script: &str) -> Result<(), BuildE
     Ok(())
 }
 
+const BOOT_ENV_VARS: [&str; 13] = [
+    "ESP_BOOT_PART_OFFSET",
+    "ESP_BOOT_MD5_POLICY",
+    "ESP_BOOT_FACTORY_GPIO",
+    "ESP_BOOT_FACTORY_LEVEL",
+    "ESP_BOOT_TEST_GPIO",
+    "ESP_BOOT_TEST_LEVEL",
+    "ESP_BOOT_HOLD_TIME_SEC",
+    "ESP_BOOT_ERASE_OTA",
+    "ESP_BOOT_ERASE_LABELS",
+    "ESP_BOOT_SKIP_VALIDATE",
+    "ESP_BOOT_ENC_RELEASE_MODE",
+    "ESP_BOOT_UART_NUM",
+    "ESP_BOOT_UART_TX_GPIO",
+];
+
+fn parse_u32_hex_or_dec(raw: &str, name: &str) -> Result<u32, BuildError> {
+    let trimmed = raw.trim();
+    ensure(
+        !trimmed.is_empty(),
+        BuildError::InvalidBootEnv(format!("{name} is empty")),
+    )?;
+    let val = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u32::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse::<u32>()
+    };
+    val.map_err(|_| BuildError::InvalidBootEnv(format!("invalid {name}: '{trimmed}'")))
+}
+
+fn parse_opt_gpio(
+    get: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+    factory_reset_enabled: bool,
+) -> Result<Option<u8>, BuildError> {
+    let Some(raw) = get(name) else {
+        return Ok(None);
+    };
+    ensure(
+        factory_reset_enabled,
+        BuildError::InvalidBootEnv(format!("{name} requires feature profile-factory-reset")),
+    )?;
+    let pin = parse_u32_hex_or_dec(&raw, name)?;
+    ensure(
+        pin <= 48,
+        BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")),
+    )?;
+    Ok(Some(pin as u8))
+}
+
+fn parse_opt_uart_gpio(
+    get: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+) -> Result<Option<u8>, BuildError> {
+    let Some(raw) = get(name) else {
+        return Ok(None);
+    };
+    let pin = parse_u32_hex_or_dec(&raw, name)?;
+    ensure(
+        pin <= 48,
+        BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")),
+    )?;
+    Ok(Some(pin as u8))
+}
+
+fn parse_trigger_level(
+    get: &dyn Fn(&str) -> Option<String>,
+    name: &str,
+) -> Result<&'static str, BuildError> {
+    let Some(raw) = get(name) else {
+        return Ok("PinTriggerLevel::ActiveLow");
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "activelow" | "active_low" | "low" | "0" => Ok("PinTriggerLevel::ActiveLow"),
+        "activehigh" | "active_high" | "high" | "1" => Ok("PinTriggerLevel::ActiveHigh"),
+        other => Err(BuildError::InvalidBootEnv(format!(
+            "invalid {name}: '{other}'"
+        ))),
+    }
+}
+
+fn parse_erase_labels(
+    raw: Option<String>,
+    factory_reset_enabled: bool,
+) -> Result<([[u8; 16]; 8], u8), BuildError> {
+    let mut labels = [[0u8; 16]; 8];
+    let Some(text) = raw else {
+        return Ok((labels, 0));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok((labels, 0));
+    }
+    ensure(
+        factory_reset_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_ERASE_LABELS requires feature profile-factory-reset".to_owned(),
+        ),
+    )?;
+    let mut count = 0usize;
+    for part in trimmed.split(',') {
+        let item = part.trim();
+        ensure(
+            !item.is_empty(),
+            BuildError::InvalidBootEnv("empty erase label".to_owned()),
+        )?;
+        ensure(
+            count < 8,
+            BuildError::InvalidBootEnv("more than 8 ESP_BOOT_ERASE_LABELS".to_owned()),
+        )?;
+        let bytes = item.as_bytes();
+        ensure(
+            bytes.len() <= 16,
+            BuildError::InvalidBootEnv(format!("erase label '{item}' > 16 bytes")),
+        )?;
+        if let Some(dst) = labels.get_mut(count).and_then(|r| r.get_mut(..bytes.len())) {
+            dst.copy_from_slice(bytes);
+        }
+        count += 1;
+    }
+    Ok((labels, count as u8))
+}
+
+fn parse_boot_env(
+    boot_offset: u32,
+    feats: BootFeatures,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<ParsedBootEnv, BuildError> {
+    let part_offset = match get("ESP_BOOT_PART_OFFSET") {
+        Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_PART_OFFSET")?,
+        None => 0x8000,
+    };
+    let min_offset = boot_offset.saturating_add(0x2000);
+    ensure(
+        part_offset % 0x1000 == 0 && part_offset >= min_offset && part_offset <= 0x20000,
+        BuildError::InvalidBootEnv(format!(
+            "ESP_BOOT_PART_OFFSET=0x{part_offset:X} out of range"
+        )),
+    )?;
+    let md5_policy = match get("ESP_BOOT_MD5_POLICY").as_deref().map(str::trim) {
+        None => "Md5Policy::Mandatory",
+        Some(s) if s.eq_ignore_ascii_case("mandatory") => "Md5Policy::Mandatory",
+        Some(s) if s.eq_ignore_ascii_case("optional") => "Md5Policy::Optional",
+        Some(other) => {
+            return Err(BuildError::InvalidBootEnv(format!(
+                "invalid MD5 policy '{other}'"
+            )));
+        }
+    };
+    let factory_gpio = parse_opt_gpio(get, "ESP_BOOT_FACTORY_GPIO", feats.factory_reset)?;
+    let test_gpio = parse_opt_gpio(get, "ESP_BOOT_TEST_GPIO", feats.factory_reset)?;
+    let factory_level = parse_trigger_level(get, "ESP_BOOT_FACTORY_LEVEL")?;
+    let test_level = parse_trigger_level(get, "ESP_BOOT_TEST_LEVEL")?;
+    let hold_time_sec = parse_hold_time_sec(get)?;
+    let erase_ota = parse_erase_ota(get, feats.factory_reset)?;
+    let (erase_labels, erase_label_count) =
+        parse_erase_labels(get("ESP_BOOT_ERASE_LABELS"), feats.factory_reset)?;
+    let skip_validate = parse_skip_validate(get, feats.fast_deepsleep)?;
+    let enc_release_mode = parse_enc_release_mode(get, feats.flash_enc)?;
+    let (uart_num, uart_tx_gpio, uart_rx_gpio, uart_baud) = parse_uart_env(get)?;
+    Ok(ParsedBootEnv {
+        part_offset,
+        md5_policy,
+        factory_gpio,
+        factory_level,
+        test_gpio,
+        test_level,
+        hold_time_sec,
+        erase_ota,
+        erase_labels,
+        erase_label_count,
+        skip_validate,
+        enc_release_mode,
+        uart_num,
+        uart_tx_gpio,
+        uart_rx_gpio,
+        uart_baud,
+    })
+}
+
+fn parse_hold_time_sec(get: &dyn Fn(&str) -> Option<String>) -> Result<u8, BuildError> {
+    let Some(raw) = get("ESP_BOOT_HOLD_TIME_SEC") else {
+        return Ok(5);
+    };
+    let sec = parse_u32_hex_or_dec(&raw, "ESP_BOOT_HOLD_TIME_SEC")?;
+    ensure(
+        (1..=60).contains(&sec),
+        BuildError::InvalidBootEnv(format!("ESP_BOOT_HOLD_TIME_SEC={sec} not in 1..=60")),
+    )?;
+    Ok(sec as u8)
+}
+
+fn parse_erase_ota(
+    get: &dyn Fn(&str) -> Option<String>,
+    factory_reset_enabled: bool,
+) -> Result<&'static str, BuildError> {
+    let Some(raw) = get("ESP_BOOT_ERASE_OTA") else {
+        return Ok("EraseOtaPolicy::KeepOtadata");
+    };
+    ensure(
+        factory_reset_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_ERASE_OTA requires feature profile-factory-reset".to_owned(),
+        ),
+    )?;
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "keepotadata" | "keep" | "0" => Ok("EraseOtaPolicy::KeepOtadata"),
+        "eraseotadata" | "erase" | "1" => Ok("EraseOtaPolicy::EraseOtadata"),
+        other => Err(BuildError::InvalidBootEnv(format!(
+            "invalid ESP_BOOT_ERASE_OTA '{other}'"
+        ))),
+    }
+}
+
+fn parse_skip_validate(
+    get: &dyn Fn(&str) -> Option<String>,
+    fast_deepsleep_enabled: bool,
+) -> Result<&'static str, BuildError> {
+    let Some(raw) = get("ESP_BOOT_SKIP_VALIDATE") else {
+        return Ok("SkipValidatePolicy::Never");
+    };
+    let policy = match raw.trim().to_ascii_lowercase().as_str() {
+        "never" => "SkipValidatePolicy::Never",
+        "deepsleep" | "deep_sleep" => "SkipValidatePolicy::DeepSleep",
+        "poweron" | "power_on" => "SkipValidatePolicy::PowerOn",
+        "always" => "SkipValidatePolicy::Always",
+        other => {
+            return Err(BuildError::InvalidBootEnv(format!(
+                "invalid SKIP_VALIDATE '{other}'"
+            )));
+        }
+    };
+    ensure(
+        policy == "SkipValidatePolicy::Never" || fast_deepsleep_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_SKIP_VALIDATE requires feature profile-fast-deepsleep".to_owned(),
+        ),
+    )?;
+    Ok(policy)
+}
+
+fn parse_enc_release_mode(
+    get: &dyn Fn(&str) -> Option<String>,
+    flash_enc_enabled: bool,
+) -> Result<&'static str, BuildError> {
+    let Some(raw) = get("ESP_BOOT_ENC_RELEASE_MODE") else {
+        return Ok("FlashEncReleaseMode::Disabled");
+    };
+    let mode = match raw.trim().to_ascii_lowercase().as_str() {
+        "disabled" => "FlashEncReleaseMode::Disabled",
+        "development" | "dev" => "FlashEncReleaseMode::Development",
+        "release" => "FlashEncReleaseMode::Release",
+        other => {
+            return Err(BuildError::InvalidBootEnv(format!(
+                "invalid ENC_RELEASE_MODE '{other}'"
+            )));
+        }
+    };
+    ensure(
+        mode == "FlashEncReleaseMode::Disabled" || flash_enc_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_ENC_RELEASE_MODE requires feature profile-flash-enc".to_owned(),
+        ),
+    )?;
+    Ok(mode)
+}
+
+fn parse_uart_env(
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<(u8, Option<u8>, Option<u8>, u32), BuildError> {
+    let uart_num = match get("ESP_BOOT_UART_NUM") {
+        Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_UART_NUM")?,
+        None => 0,
+    };
+    ensure(
+        uart_num <= 1,
+        BuildError::InvalidBootEnv(format!("UART num {uart_num} > 1")),
+    )?;
+    let tx = parse_opt_uart_gpio(get, "ESP_BOOT_UART_TX_GPIO")?;
+    let rx = parse_opt_uart_gpio(get, "ESP_BOOT_UART_RX_GPIO")?;
+    let baud = match get("ESP_BOOT_UART_BAUD") {
+        Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_UART_BAUD")?,
+        None => 115_200,
+    };
+    ensure(
+        (9_600..=5_000_000).contains(&baud),
+        BuildError::InvalidBootEnv(format!("UART baud {baud} out of range")),
+    )?;
+    Ok((uart_num as u8, tx, rx, baud))
+}
+
+fn render_boot_cfg_rs(cfg: &ParsedBootEnv) -> String {
+    let mut labels_src = String::from("[\n");
+    for row in cfg.erase_labels {
+        labels_src.push_str("        [");
+        for (idx, b) in row.iter().enumerate() {
+            if idx > 0 {
+                labels_src.push_str(", ");
+            }
+            labels_src.push_str(&format!("{b}"));
+        }
+        labels_src.push_str("],\n");
+    }
+    labels_src.push_str("    ]");
+    format!(
+        "BootCompileConfig {{\n\
+         \x20   part_offset: 0x{:X},\n\
+         \x20   md5_policy: {},\n\
+         \x20   factory_gpio: {:?},\n\
+         \x20   factory_level: {},\n\
+         \x20   test_gpio: {:?},\n\
+         \x20   test_level: {},\n\
+         \x20   hold_time_sec: {},\n\
+         \x20   erase_ota: {},\n\
+         \x20   erase_labels: {labels_src},\n\
+         \x20   erase_label_count: {},\n\
+         \x20   skip_validate: {},\n\
+         \x20   enc_release_mode: {},\n\
+         \x20   uart_num: {},\n\
+         \x20   uart_tx_gpio: {:?},\n\
+         \x20   uart_rx_gpio: {:?},\n\
+         \x20   uart_baud: {},\n\
+         }}\n",
+        cfg.part_offset,
+        cfg.md5_policy,
+        cfg.factory_gpio,
+        cfg.factory_level,
+        cfg.test_gpio,
+        cfg.test_level,
+        cfg.hold_time_sec,
+        cfg.erase_ota,
+        cfg.erase_label_count,
+        cfg.skip_validate,
+        cfg.enc_release_mode,
+        cfg.uart_num,
+        cfg.uart_tx_gpio,
+        cfg.uart_rx_gpio,
+        cfg.uart_baud,
+    )
+}
+
+fn write_boot_cfg_rs(out_dir: &Path, cfg: &ParsedBootEnv) -> Result<(), BuildError> {
+    let cfg_path = out_dir.join("boot_cfg.rs");
+    let body = render_boot_cfg_rs(cfg);
+    fs::write(&cfg_path, body).map_err(|err| BuildError::WriteLinkerScript {
+        path: cfg_path,
+        detail: err.to_string(),
+    })
+}
+
+fn active_boot_features() -> BootFeatures {
+    BootFeatures {
+        flash_enc: env::var_os("CARGO_FEATURE_PROFILE_FLASH_ENC").is_some(),
+        factory_reset: env::var_os("CARGO_FEATURE_PROFILE_FACTORY_RESET").is_some(),
+        fast_deepsleep: env::var_os("CARGO_FEATURE_PROFILE_FAST_DEEPSLEEP").is_some(),
+    }
+}
+
 fn run() -> Result<(), BuildError> {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-env-changed=TARGET");
+    for key in BOOT_ENV_VARS {
+        println!("cargo:rerun-if-env-changed={key}");
+    }
+    println!("cargo:rerun-if-env-changed=ESP_BOOT_UART_RX_GPIO");
+    println!("cargo:rerun-if-env-changed=ESP_BOOT_UART_BAUD");
 
+    let out_dir_raw = env::var("OUT_DIR").map_err(|_| BuildError::MissingOutDir)?;
+    let out_dir = validate_out_dir(&out_dir_raw)?;
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_triple = env::var("TARGET").ok();
-    match resolve_target_action(&target_arch, target_triple.as_deref())? {
-        TargetAction::SkipHost => {}
-        TargetAction::EmitLinkerScript(soc) => {
-            let out_dir_raw = env::var("OUT_DIR").map_err(|_| BuildError::MissingOutDir)?;
-            let out_dir = validate_out_dir(&out_dir_raw)?;
-            let script = render_linker_script(soc);
-            validate_soc_linker_script(soc, &script)?;
-
-            let _linkall_path = write_linker_script(&out_dir, &script)?;
-            let search_directive = format_link_search_directive(&out_dir)?;
-            println!("{search_directive}");
-            if soc.is_riscv() {
-                println!("cargo:rustc-link-arg-bin={BOOTLOADER_BIN_NAME}={LINKER_SCRIPT_LINK_ARG}");
-                println!("cargo:rustc-link-arg={RISCV_ORPHAN_HANDLING_LINK_ARG}");
-            } else {
-                for directive in bootloader_bin_link_arg_directives() {
-                    println!("{directive}");
-                }
-                println!("cargo:rustc-link-arg={ORPHAN_HANDLING_LINK_ARG}");
-            }
-        }
+    let action = resolve_target_action(&target_arch, target_triple.as_deref())?;
+    let boot_offset = match action {
+        TargetAction::EmitLinkerScript(
+            SocTarget::Esp32S3 | SocTarget::Esp32C3 | SocTarget::Esp32C6,
+        ) => 0x0000,
+        _ => 0x1000,
+    };
+    let parsed_cfg = parse_boot_env(boot_offset, active_boot_features(), &|k| env::var(k).ok())?;
+    write_boot_cfg_rs(&out_dir, &parsed_cfg)?;
+    if let TargetAction::EmitLinkerScript(soc) = action {
+        let script = render_linker_script(soc);
+        validate_soc_linker_script(soc, &script)?;
+        let _linkall_path = write_linker_script(&out_dir, &script)?;
+        let search_directive = format_link_search_directive(&out_dir)?;
+        println!("{search_directive}");
+        emit_target_link_args(soc);
     }
     Ok(())
+}
+
+fn emit_target_link_args(soc: SocTarget) {
+    if soc.is_riscv() {
+        println!("cargo:rustc-link-arg-bin={BOOTLOADER_BIN_NAME}={LINKER_SCRIPT_LINK_ARG}");
+        println!("cargo:rustc-link-arg={RISCV_ORPHAN_HANDLING_LINK_ARG}");
+    } else {
+        for directive in bootloader_bin_link_arg_directives() {
+            println!("{directive}");
+        }
+        println!("cargo:rustc-link-arg={ORPHAN_HANDLING_LINK_ARG}");
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -787,5 +1195,43 @@ mod tests {
                 "cargo:rustc-link-arg-bin=esp32-rust-bootloader=-Tlinkall.x".to_owned(),
             ]
         );
+    }
+
+    #[test]
+    fn config_parse_boot_env_defaults_and_rejects_invalid() {
+        let empty = |_k: &str| -> Option<String> { None };
+        let cfg = parse_boot_env(0x1000, BootFeatures::default(), &empty)
+            .expect("default boot env should parse");
+        assert_eq!(cfg.part_offset, 0x8000);
+        assert_eq!(cfg.hold_time_sec, 5);
+        assert_eq!(cfg.erase_label_count, 0);
+
+        let unaligned = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_PART_OFFSET").then(|| "0x8500".to_owned())
+        };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &unaligned).is_err());
+
+        let too_low = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_PART_OFFSET").then(|| "0x2000".to_owned())
+        };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &too_low).is_err());
+
+        let too_high = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_PART_OFFSET").then(|| "0x21000".to_owned())
+        };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &too_high).is_err());
+
+        let too_many_labels = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_ERASE_LABELS").then(|| "a,b,c,d,e,f,g,h,i".to_owned())
+        };
+        let reset_feats = BootFeatures {
+            factory_reset: true,
+            ..BootFeatures::default()
+        };
+        assert!(parse_boot_env(0x1000, reset_feats, &too_many_labels).is_err());
+
+        let inactive_factory =
+            |k: &str| -> Option<String> { (k == "ESP_BOOT_FACTORY_GPIO").then(|| "0".to_owned()) };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_factory).is_err());
     }
 }

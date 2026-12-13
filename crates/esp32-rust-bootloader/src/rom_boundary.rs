@@ -157,6 +157,9 @@ pub trait FlashIo {
         let _ = sector;
         Err(FlashError::EraseFailed)
     }
+
+    /// Raises or updates the minimum writable flash offset.
+    fn set_write_floor(&mut self, _floor: u32) {}
 }
 
 /// Flash byte offset where the 2nd-stage bootloader image starts (`0x1000`).
@@ -486,6 +489,12 @@ pub const MIN_WRITABLE_FLASH_OFFSET: u32 = 0x9000;
 
 /// Minimum 4 KiB flash sector index permitted for bootloader erase operations.
 pub const MIN_WRITABLE_FLASH_SECTOR: u32 = MIN_WRITABLE_FLASH_OFFSET / FLASH_SECTOR_SIZE_U32;
+
+/// Computes the minimum writable flash byte offset (`table_offset + 0x1000`).
+#[must_use]
+pub const fn min_writable_flash_offset(table_offset: u32) -> u32 {
+    table_offset.saturating_add(FLASH_SECTOR_SIZE_U32)
+}
 
 /// Maximum SPI NOR flash capacity addressable by ESP32 Mask ROM 24-bit flash
 /// commands (`0x00_0000..=0xFF_FFFF`, 16 MiB).
@@ -1025,6 +1034,7 @@ where
 pub struct MockFlash<const SLOTS: usize> {
     sectors: [[u8; FLASH_SECTOR_SIZE]; SLOTS],
     capacity_bytes: u32,
+    write_floor: u32,
 }
 
 #[cfg(test)]
@@ -1043,6 +1053,7 @@ impl<const SLOTS: usize> MockFlash<SLOTS> {
         Self {
             sectors: [[0xFFu8; FLASH_SECTOR_SIZE]; SLOTS],
             capacity_bytes,
+            write_floor: MIN_WRITABLE_FLASH_OFFSET,
         }
     }
 
@@ -1136,10 +1147,14 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
         Ok(())
     }
 
+    fn set_write_floor(&mut self, floor: u32) {
+        self.write_floor = floor.max(MIN_WRITABLE_FLASH_OFFSET);
+    }
+
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
         let total_bytes = SLOTS.saturating_mul(FLASH_SECTOR_SIZE);
         let chip_size = u32::try_from(total_bytes).map_err(|_| FlashError::OutOfBounds)?;
-        validate_rom_write_bounds(offset, data.len(), chip_size)?;
+        validate_rom_write_bounds_with_floor(offset, data.len(), chip_size, self.write_floor, 3)?;
         let start = offset as usize;
         for (i, &byte) in data.iter().enumerate() {
             let curr = start + i;
@@ -1151,7 +1166,7 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
     }
 
     fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
-        self.write_encrypted_inner(offset, data, MIN_WRITABLE_FLASH_OFFSET)
+        self.write_encrypted_inner(offset, data, self.write_floor)
     }
 
     fn write_encrypted_boot_region(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
@@ -1159,7 +1174,7 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
     }
 
     fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
-        self.erase_sector_inner(sector, MIN_WRITABLE_FLASH_SECTOR)
+        self.erase_sector_inner(sector, self.write_floor / FLASH_SECTOR_SIZE_U32)
     }
 
     fn erase_sector_for_encryption(&mut self, sector: u32) -> Result<(), FlashError> {
@@ -1407,6 +1422,7 @@ fn wait_flash_wip_clear(err: FlashError) -> Result<(), FlashError> {
 #[derive(Debug)]
 pub struct RomFlash {
     _not_send_sync: PhantomData<*mut ()>,
+    write_floor: u32,
 }
 
 // DEVIATION R8-8: Bare-metal Mask ROM and eFuse wrappers are target-arch gated.
@@ -1421,6 +1437,9 @@ impl RomFlash {
         if crate::soc::claim_singleton(&ROM_FLASH_TAKEN) {
             Some(Self {
                 _not_send_sync: PhantomData,
+                write_floor: min_writable_flash_offset(
+                    crate::config::ACTIVE_BOOT_CONFIG.part_offset,
+                ),
             })
         } else {
             None
@@ -1875,7 +1894,13 @@ impl FlashIo for RomFlash {
         with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_read(offset, buf))
     }
 
+    fn set_write_floor(&mut self, floor: u32) {
+        self.write_floor = floor.max(MIN_WRITABLE_FLASH_OFFSET);
+    }
+
     fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+        let chip_size = rom_flash_chip_size();
+        validate_rom_write_bounds_with_floor(offset, data.len(), chip_size, self.write_floor, 3)?;
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::WriteFailed);
         };
@@ -1886,8 +1911,9 @@ impl FlashIo for RomFlash {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::WriteFailed);
         };
+        let floor = self.write_floor;
         with_flash_cache_suspended_checked(&mut cache_ops, |_| {
-            rom_spi1_write_encrypted(offset, data, MIN_WRITABLE_FLASH_OFFSET)
+            rom_spi1_write_encrypted(offset, data, floor)
         })
     }
 
@@ -1904,8 +1930,9 @@ impl FlashIo for RomFlash {
         let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
             return Err(FlashError::EraseFailed);
         };
+        let min_sector = self.write_floor / FLASH_SECTOR_SIZE_U32;
         with_flash_cache_suspended_checked(&mut cache_ops, |_| {
-            rom_spi1_erase_sector_with_floor(sector, MIN_WRITABLE_FLASH_SECTOR)
+            rom_spi1_erase_sector_with_floor(sector, min_sector)
         })
     }
 
@@ -2940,5 +2967,22 @@ mod tests {
             busy_feeds,
             FLASH_WIP_MAX_POLLS / FLASH_WIP_WDT_FEED_INTERVAL
         );
+    }
+
+    #[test]
+    fn dynamic_write_floor_blocks_writes_and_erases_below_table_plus_4k() {
+        assert_eq!(min_writable_flash_offset(0xD000), 0xE000);
+        let mut flash = MockFlash::<16>::with_capacity_bytes(4 * 1024 * 1024);
+        flash.set_write_floor(min_writable_flash_offset(0xD000));
+        assert_eq!(
+            flash.write(0xD000, &[0xAA, 0xBB, 0xCC, 0xDD]),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(
+            flash.erase_sector(0xD000 / FLASH_SECTOR_SIZE_U32),
+            Err(FlashError::OutOfBounds)
+        );
+        assert_eq!(flash.erase_sector(0xE000 / FLASH_SECTOR_SIZE_U32), Ok(()));
+        assert_eq!(flash.write(0xE000, &[0xAA, 0xBB, 0xCC, 0xDD]), Ok(()));
     }
 }
