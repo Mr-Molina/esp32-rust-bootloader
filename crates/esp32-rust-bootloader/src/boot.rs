@@ -1651,11 +1651,20 @@ fn prepare_boot_image_for_entry(
         emit_boot_log(log, BootLogLevel::Error, "E: boot: profile");
         return Err(err);
     }
+    let part_sig_off = if (compiled_profile_mask() & PROFILE_SECBOOT_V2_BIT) != 0 {
+        Some(cfg.part_offset.saturating_add(0x1000))
+    } else {
+        None
+    };
     let mut sec = BootSecurityCtx {
         efuse: &mut efuse,
         rsa: &mut rsa,
         ecdsa: &mut ecdsa,
-        config: BootSecureConfig::FROM_EFUSE,
+        config: BootSecureConfig {
+            partition_sig_offset: part_sig_off,
+            v1_pubkey: crate::config::ACTIVE_SBV1_PUBKEY,
+            ..BootSecureConfig::FROM_EFUSE
+        },
     };
     let strap = BootStrapConfig {
         factory_gpio: cfg.factory_gpio,

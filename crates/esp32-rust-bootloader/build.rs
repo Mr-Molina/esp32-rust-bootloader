@@ -290,6 +290,7 @@ struct BootFeatures {
     flash_enc: bool,
     factory_reset: bool,
     fast_deepsleep: bool,
+    secboot_v1: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,6 +311,7 @@ struct ParsedBootEnv {
     uart_tx_gpio: Option<u8>,
     uart_rx_gpio: Option<u8>,
     uart_baud: u32,
+    sbv1_pubkey: Option<[u8; 64]>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -579,7 +581,7 @@ fn validate_soc_linker_script(soc: SocTarget, script: &str) -> Result<(), BuildE
     Ok(())
 }
 
-const BOOT_ENV_VARS: [&str; 13] = [
+const BOOT_ENV_VARS: [&str; 14] = [
     "ESP_BOOT_PART_OFFSET",
     "ESP_BOOT_MD5_POLICY",
     "ESP_BOOT_FACTORY_GPIO",
@@ -593,6 +595,7 @@ const BOOT_ENV_VARS: [&str; 13] = [
     "ESP_BOOT_ENC_RELEASE_MODE",
     "ESP_BOOT_UART_NUM",
     "ESP_BOOT_UART_TX_GPIO",
+    "ESP_BOOT_SBV1_PUBKEY_PATH",
 ];
 
 fn parse_u32_hex_or_dec(raw: &str, name: &str) -> Result<u32, BuildError> {
@@ -742,6 +745,7 @@ fn parse_boot_env(
     let skip_validate = parse_skip_validate(get, feats.fast_deepsleep)?;
     let enc_release_mode = parse_enc_release_mode(get, feats.flash_enc)?;
     let (uart_num, uart_tx_gpio, uart_rx_gpio, uart_baud) = parse_uart_env(get)?;
+    let sbv1_pubkey = parse_sbv1_pubkey_env(get, feats.secboot_v1)?;
     Ok(ParsedBootEnv {
         part_offset,
         md5_policy,
@@ -759,6 +763,7 @@ fn parse_boot_env(
         uart_tx_gpio,
         uart_rx_gpio,
         uart_baud,
+        sbv1_pubkey,
     })
 }
 
@@ -873,6 +878,60 @@ fn parse_uart_env(
     Ok((uart_num as u8, tx, rx, baud))
 }
 
+const P256_SPKI_DER_PREFIX: [u8; 27] = [
+    0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01, 0x06, 0x08, 0x2A,
+    0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00, 0x04,
+];
+
+fn parse_sbv1_pubkey_bytes(bytes: &[u8]) -> Result<[u8; 64], BuildError> {
+    let raw = if bytes.len() == 64 {
+        bytes
+    } else if bytes.len() == 91 {
+        let prefix = bytes
+            .get(..27)
+            .ok_or_else(|| BuildError::InvalidBootEnv("malformed SPKI DER header".to_owned()))?;
+        ensure(
+            prefix == P256_SPKI_DER_PREFIX,
+            BuildError::InvalidBootEnv("invalid P-256 SPKI DER header".to_owned()),
+        )?;
+        bytes
+            .get(27..91)
+            .ok_or_else(|| BuildError::InvalidBootEnv("truncated P-256 SPKI DER key".to_owned()))?
+    } else {
+        return Err(BuildError::InvalidBootEnv(format!(
+            "ESP_BOOT_SBV1_PUBKEY_PATH length {} is not 64 or 91",
+            bytes.len()
+        )));
+    };
+    let mut out = [0u8; 64];
+    out.copy_from_slice(raw);
+    Ok(out)
+}
+
+fn parse_sbv1_pubkey_env(
+    get: &dyn Fn(&str) -> Option<String>,
+    secboot_v1_enabled: bool,
+) -> Result<Option<[u8; 64]>, BuildError> {
+    let Some(path_raw) = get("ESP_BOOT_SBV1_PUBKEY_PATH") else {
+        return Ok(None);
+    };
+    ensure(
+        secboot_v1_enabled,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_SBV1_PUBKEY_PATH requires feature profile-secboot-v1".to_owned(),
+        ),
+    )?;
+    let trimmed = path_raw.trim();
+    ensure(
+        !trimmed.is_empty(),
+        BuildError::InvalidBootEnv("ESP_BOOT_SBV1_PUBKEY_PATH is empty".to_owned()),
+    )?;
+    println!("cargo:rerun-if-changed={trimmed}");
+    let bytes = fs::read(trimmed)
+        .map_err(|err| BuildError::InvalidBootEnv(format!("failed to read '{trimmed}': {err}")))?;
+    Ok(Some(parse_sbv1_pubkey_bytes(&bytes)?))
+}
+
 fn render_boot_cfg_rs(cfg: &ParsedBootEnv) -> String {
     let mut labels_src = String::from("[\n");
     for row in cfg.erase_labels {
@@ -886,6 +945,20 @@ fn render_boot_cfg_rs(cfg: &ParsedBootEnv) -> String {
         labels_src.push_str("],\n");
     }
     labels_src.push_str("    ]");
+    let sbv1_src = match cfg.sbv1_pubkey {
+        None => String::from("None"),
+        Some(key) => {
+            let mut s = String::from("Some([");
+            for (idx, b) in key.iter().enumerate() {
+                if idx > 0 {
+                    s.push_str(", ");
+                }
+                s.push_str(&format!("{b}"));
+            }
+            s.push_str("])");
+            s
+        }
+    };
     format!(
         "BootCompileConfig {{\n\
          \x20   part_offset: 0x{:X},\n\
@@ -904,6 +977,7 @@ fn render_boot_cfg_rs(cfg: &ParsedBootEnv) -> String {
          \x20   uart_tx_gpio: {:?},\n\
          \x20   uart_rx_gpio: {:?},\n\
          \x20   uart_baud: {},\n\
+         \x20   sbv1_pubkey: {sbv1_src},\n\
          }}\n",
         cfg.part_offset,
         cfg.md5_policy,
@@ -937,6 +1011,7 @@ fn active_boot_features() -> BootFeatures {
         flash_enc: env::var_os("CARGO_FEATURE_PROFILE_FLASH_ENC").is_some(),
         factory_reset: env::var_os("CARGO_FEATURE_PROFILE_FACTORY_RESET").is_some(),
         fast_deepsleep: env::var_os("CARGO_FEATURE_PROFILE_FAST_DEEPSLEEP").is_some(),
+        secboot_v1: env::var_os("CARGO_FEATURE_PROFILE_SECBOOT_V1").is_some(),
     }
 }
 
@@ -1233,5 +1308,30 @@ mod tests {
         let inactive_factory =
             |k: &str| -> Option<String> { (k == "ESP_BOOT_FACTORY_GPIO").then(|| "0".to_owned()) };
         assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_factory).is_err());
+    }
+
+    #[test]
+    fn sbv1_pubkey_parser_accepts_raw_and_spki_der_and_rejects_malformed() {
+        let mut raw = [0u8; 64];
+        for (i, b) in raw.iter_mut().enumerate() {
+            *b = (i as u8).wrapping_add(1);
+        }
+        assert_eq!(parse_sbv1_pubkey_bytes(&raw).unwrap(), raw);
+
+        let mut spki = [0u8; 91];
+        spki[..27].copy_from_slice(&P256_SPKI_DER_PREFIX);
+        spki[27..91].copy_from_slice(&raw);
+        assert_eq!(parse_sbv1_pubkey_bytes(&spki).unwrap(), raw);
+
+        let mut bad_spki = spki;
+        bad_spki[0] = 0x31;
+        assert!(parse_sbv1_pubkey_bytes(&bad_spki).is_err());
+        assert!(parse_sbv1_pubkey_bytes(&[0u8; 63]).is_err());
+        assert!(parse_sbv1_pubkey_bytes(&[0u8; 92]).is_err());
+
+        let inactive_sbv1 = |k: &str| -> Option<String> {
+            (k == "ESP_BOOT_SBV1_PUBKEY_PATH").then(|| "k.der".to_owned())
+        };
+        assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_sbv1).is_err());
     }
 }

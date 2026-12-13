@@ -7,11 +7,13 @@ pub mod boot;
 pub mod clock_spi_psram;
 pub mod config;
 pub mod console;
+pub mod ecdsa_curves;
 pub mod efuse_ecc;
 pub mod flash_enc;
 pub mod flash_mmap;
 pub mod flash_vendor;
 pub mod gpio16;
+pub mod hw_crypto;
 pub mod image_verify;
 pub mod mem_protect;
 pub mod mmu_jump;
@@ -21,6 +23,7 @@ pub mod rng;
 pub mod rom_boundary;
 pub mod rtc_retain;
 pub mod secure_boot;
+pub mod secure_boot_v1;
 pub mod soc;
 pub mod strap;
 pub mod wdt;
@@ -47,13 +50,14 @@ pub use clock_spi_psram::{
 };
 pub use config::{
     encode_boot_cfg_note, BootCompileConfig, ConfigError, EraseOtaPolicy, FlashEncReleaseMode,
-    Md5Policy, PinTriggerLevel, SkipValidatePolicy, ACTIVE_BOOT_CONFIG, BOOT_CFG_NOTE_MAGIC,
-    MAX_ERASE_LABELS,
+    Md5Policy, PinTriggerLevel, SkipValidatePolicy, ACTIVE_BOOT_CONFIG, ACTIVE_SBV1_PUBKEY,
+    BOOT_CFG_NOTE_MAGIC, MAX_ERASE_LABELS,
 };
 pub use console::{
     configure_console_uart, fmt_dec_u32, fmt_hex_u32, should_emit_log, write_usb_jtag_bounded,
     BootLogLevel, ConsoleError, ConsoleMmio, ACTIVE_BOOT_LOG_LEVEL, USB_JTAG_MAX_FIFO_POLLS,
 };
+pub use ecdsa_curves::{SoftwareEcdsaP192, SoftwareEcdsaP384};
 pub use efuse_ecc::{
     encode_efuse_esp32_3_4, encode_efuse_rs_44_32, next_spi_boot_crypt_cnt_bit, EfuseError,
     FlashCryptScheme,
@@ -69,6 +73,10 @@ pub use flash_vendor::{
 pub use gpio16::{init_gpio16_psram_cs, Gpio16ReadReg, Gpio16WriteReg, GpioMmio};
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 pub use gpio16::{init_gpio16_xtensa, TargetGpioMmio, XtensaGpioMmio};
+pub use hw_crypto::{
+    CryptoHwError, EccPointVerifier, EcdsaCurve, HwEcc, HwSha256, Sha256Accelerator, ShaMmioOps,
+    SoftwareSha256Accel, TargetHwSha256, TargetShaMmio, MAX_SHA_BUSY_POLLS,
+};
 pub use image_verify::{
     parse_app_image_for_fast_wake, verify_app_image, ImageLoadMode, ImageVerifyError, SegmentKind,
     VerifiedImage, VerifiedSegment,
@@ -98,7 +106,8 @@ pub use rng::{BootloaderRng, RngError, RngMmio, TargetRngMmio, MAX_RNG_BYTES};
 pub use rom_boundary::{
     is_flash_encryption_enabled, min_writable_flash_offset, next_flash_crypt_cnt_bit,
     AlignedBounce64, AlignedSectorBuf, CacheControl, CpuId, EfuseControl, EfuseSecurityLockouts,
-    FlashDecryptState, FlashError, FlashIo, NoopEfuse, SecureBootMode, FLASH_SECTOR_SIZE,
+    FlashDecryptState, FlashError, FlashIo, NoopEfuse, RevokePolicy, SecureBootDigestSlot,
+    SecureBootMode, FLASH_SECTOR_SIZE,
 };
 #[cfg(test)]
 pub use rom_boundary::{MockCache, MockFlash};
@@ -116,11 +125,14 @@ pub use secure_boot::RomRsa;
 ))]
 pub use secure_boot::SoftwareEcdsaP256;
 pub use secure_boot::{
-    enforce_anti_rollback, parse_v2_sig_block, read_app_secure_version, verify_image_secure_boot,
+    enable_secure_boot_v2_first_boot, enforce_anti_rollback, enforce_anti_rollback_with_bits,
+    parse_v2_sig_block, read_app_secure_version, verify_image_secure_boot,
     verify_rsa3072_pss_sha256, verify_v1_signature, verify_v2_signature_block,
-    verify_v2_signature_sector, EcdsaP256Verifier, RejectEcdsaP256, Rsa3072PubKey, RsaModExp,
-    SecureBootError, SecureBootImageParams, SecureBootV2Block, SoftwareRsa,
+    verify_v2_signature_sector, verify_v2_signature_sector_slots, EcdsaP256Verifier,
+    RejectEcdsaP256, Rsa3072PubKey, RsaModExp, SecureBootError, SecureBootImageParams,
+    SecureBootV2Algo, SecureBootV2Block, SoftwareRsa,
 };
+pub use secure_boot_v1::{ensure_secure_boot_v1_provisioned, SecureBootV1IvDigest};
 pub use strap::{
     check_long_hold_gpio, erase_factory_reset_partitions, StrapError, StrapHoldOutcome,
     StrapPullMode,

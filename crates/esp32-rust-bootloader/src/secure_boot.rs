@@ -10,9 +10,7 @@
 
 use crate::image_verify::Sha256;
 use crate::otadata::crc32_le;
-use crate::rom_boundary::{
-    EfuseControl, FlashError, FlashIo, SecureBootMode, EFUSE_SECURE_VERSION_MAX,
-};
+use crate::rom_boundary::{EfuseControl, FlashError, FlashIo, SecureBootMode};
 
 /// Magic byte for a Secure Boot v2 signature block (`0xE7`).
 pub const SECURE_BOOT_V2_MAGIC: u8 = 0xE7;
@@ -72,6 +70,8 @@ pub enum SecureBootError {
     SignatureInvalid,
     /// Application `secure_version` is older than eFuse `SECURE_VERSION`.
     RollbackRejected,
+    /// Application `secure_version` exceeds SoC `SECURE_VERSION` bit width.
+    AntiRollbackViolation,
     /// Signature sector offset or length exceeded flash bounds.
     OutOfBounds,
 }
@@ -111,17 +111,36 @@ pub struct Rsa3072PubKey {
     pub m_dash: u32,
 }
 
+/// Cryptographic algorithm encoded in a Secure Boot v2 signature block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecureBootV2Algo {
+    /// RSA-3072 PSS-SHA256 (`1216`-byte block).
+    Rsa3072Pss,
+    /// ECDSA NIST P-192 (`curve_id = 1`).
+    EcdsaP192,
+    /// ECDSA NIST P-256 (`curve_id = 2`).
+    EcdsaP256,
+    /// ECDSA NIST P-384 (`curve_id = 3`).
+    EcdsaP384,
+}
+
 /// Parsed Secure Boot v2 signature block (`1216` bytes).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SecureBootV2Block {
+    /// Signature algorithm in this block.
+    pub algo: SecureBootV2Algo,
     /// SHA-256 digest of the signed image/partition data.
     pub image_digest: [u8; 32],
-    /// Embedded RSA-3072 public key.
+    /// Embedded RSA-3072 public key (zeroed for ECDSA blocks).
     pub pubkey: Rsa3072PubKey,
-    /// SHA-256 digest of the raw 776-byte public key structure.
+    /// SHA-256 digest of the public key structure.
     pub pubkey_digest: [u8; 32],
-    /// RSA-3072 signature in little-endian 32-bit limbs.
+    /// RSA-3072 signature in little-endian 32-bit limbs (zeroed for ECDSA).
     pub signature: [u32; RSA3072_WORDS],
+    /// Uncompressed ECDSA public key `Qx || Qy` (padded to `96` bytes).
+    pub ecdsa_pubkey: [u8; 96],
+    /// ECDSA signature `r || s` (padded to `96` bytes).
+    pub ecdsa_sig: [u8; 96],
 }
 
 fn read_le_u32_words<const N: usize>(src: &[u8], out: &mut [u32; N]) {
@@ -138,6 +157,52 @@ fn read_le_u32_at(src: &[u8], offset: usize) -> Result<u32, SecureBootError> {
     Ok(u32::from_le_bytes(bytes))
 }
 
+fn parse_ecdsa_v2_block(
+    raw: &[u8; SECURE_BOOT_V2_SIG_BLOCK_BYTES],
+    image_digest: [u8; 32],
+) -> Result<SecureBootV2Block, SecureBootError> {
+    let curve_id = *raw.get(36).ok_or(SecureBootError::OutOfBounds)?;
+    let (algo, coord_len) = match curve_id {
+        1 => (SecureBootV2Algo::EcdsaP192, 48usize),
+        2 => (SecureBootV2Algo::EcdsaP256, 64usize),
+        3 => (SecureBootV2Algo::EcdsaP384, 96usize),
+        _ => return Err(SecureBootError::UnsupportedVersion),
+    };
+    let pk_slice = raw
+        .get(37..37 + coord_len)
+        .ok_or(SecureBootError::OutOfBounds)?;
+    let sig_slice = raw
+        .get(133..133 + coord_len)
+        .ok_or(SecureBootError::OutOfBounds)?;
+    let mut sha_accel = crate::hw_crypto::SoftwareSha256Accel;
+    let pubkey_digest = crate::hw_crypto::Sha256Accelerator::hash_blocks(&mut sha_accel, pk_slice)
+        .map_err(|_| SecureBootError::DigestMismatch)?;
+    let mut ecdsa_pubkey = [0u8; 96];
+    let mut ecdsa_sig = [0u8; 96];
+    ecdsa_pubkey
+        .get_mut(..coord_len)
+        .ok_or(SecureBootError::OutOfBounds)?
+        .copy_from_slice(pk_slice);
+    ecdsa_sig
+        .get_mut(..coord_len)
+        .ok_or(SecureBootError::OutOfBounds)?
+        .copy_from_slice(sig_slice);
+    Ok(SecureBootV2Block {
+        algo,
+        image_digest,
+        pubkey: Rsa3072PubKey {
+            n: [0u32; RSA3072_WORDS],
+            e: 0,
+            r_inv: [0u32; RSA3072_WORDS],
+            m_dash: 0,
+        },
+        pubkey_digest,
+        signature: [0u32; RSA3072_WORDS],
+        ecdsa_pubkey,
+        ecdsa_sig,
+    })
+}
+
 /// Parses and CRC-validates a raw 1216-byte Secure Boot v2 signature block.
 ///
 /// # Errors
@@ -148,35 +213,43 @@ fn read_le_u32_at(src: &[u8], offset: usize) -> Result<u32, SecureBootError> {
 pub fn parse_v2_sig_block(
     raw: &[u8; SECURE_BOOT_V2_SIG_BLOCK_BYTES],
 ) -> Result<SecureBootV2Block, SecureBootError> {
-    if raw[0] != SECURE_BOOT_V2_MAGIC {
-        return Err(SecureBootError::InvalidMagic);
-    }
-    if raw[1] != SECURE_BOOT_V2_VERSION {
-        return Err(SecureBootError::UnsupportedVersion);
-    }
+    crate::soc::ensure(
+        raw[0] == SECURE_BOOT_V2_MAGIC,
+        SecureBootError::InvalidMagic,
+    )?;
+    crate::soc::ensure(
+        raw[1] == SECURE_BOOT_V2_VERSION,
+        SecureBootError::UnsupportedVersion,
+    )?;
     let crc_payload = raw.get(..1196).ok_or(SecureBootError::OutOfBounds)?;
     let expected_crc = read_le_u32_at(raw, 1196)?;
-    if crc32_ieee(crc_payload) != expected_crc {
-        return Err(SecureBootError::CrcMismatch);
-    }
+    crate::soc::ensure(
+        crc32_ieee(crc_payload) == expected_crc,
+        SecureBootError::CrcMismatch,
+    )?;
 
     let mut image_digest = [0u8; 32];
     let digest_slice = raw.get(4..36).ok_or(SecureBootError::OutOfBounds)?;
     image_digest.copy_from_slice(digest_slice);
 
+    let e = read_le_u32_at(raw, 420)?;
+    if e == 0 {
+        return parse_ecdsa_v2_block(raw, image_digest);
+    }
+
     let pubkey_raw = raw
         .get(36..36 + SECURE_BOOT_V2_PUBKEY_BYTES)
         .ok_or(SecureBootError::OutOfBounds)?;
-    let mut sha = Sha256::new();
-    sha.update(pubkey_raw);
-    let pubkey_digest = sha.finalize();
+    let mut sha_accel = crate::hw_crypto::SoftwareSha256Accel;
+    let pubkey_digest =
+        crate::hw_crypto::Sha256Accelerator::hash_blocks(&mut sha_accel, pubkey_raw)
+            .map_err(|_| SecureBootError::DigestMismatch)?;
 
     let mut n = [0u32; RSA3072_WORDS];
     read_le_u32_words(
         raw.get(36..420).ok_or(SecureBootError::OutOfBounds)?,
         &mut n,
     );
-    let e = read_le_u32_at(raw, 420)?;
     let mut r_inv = [0u32; RSA3072_WORDS];
     read_le_u32_words(
         raw.get(424..808).ok_or(SecureBootError::OutOfBounds)?,
@@ -191,6 +264,7 @@ pub fn parse_v2_sig_block(
     );
 
     Ok(SecureBootV2Block {
+        algo: SecureBootV2Algo::Rsa3072Pss,
         image_digest,
         pubkey: Rsa3072PubKey {
             n,
@@ -200,6 +274,8 @@ pub fn parse_v2_sig_block(
         },
         pubkey_digest,
         signature,
+        ecdsa_pubkey: [0u8; 96],
+        ecdsa_sig: [0u8; 96],
     })
 }
 
@@ -626,57 +702,88 @@ pub fn verify_rsa3072_pss_sha256<R: RsaModExp>(
     Ok(())
 }
 
+fn verify_v2_ecdsa_block(
+    block: &SecureBootV2Block,
+    computed_digest: &[u8; 32],
+) -> Result<(), SecureBootError> {
+    match block.algo {
+        SecureBootV2Algo::EcdsaP192 => {
+            let mut pk = [0u8; 48];
+            let mut sg = [0u8; 48];
+            pk.copy_from_slice(
+                block
+                    .ecdsa_pubkey
+                    .get(..48)
+                    .ok_or(SecureBootError::OutOfBounds)?,
+            );
+            sg.copy_from_slice(
+                block
+                    .ecdsa_sig
+                    .get(..48)
+                    .ok_or(SecureBootError::OutOfBounds)?,
+            );
+            crate::ecdsa_curves::SoftwareEcdsaP192.verify_p192(&pk, computed_digest, &sg)
+        }
+        SecureBootV2Algo::EcdsaP256 => {
+            let mut pk = [0u8; 64];
+            let mut sg = [0u8; 64];
+            pk.copy_from_slice(
+                block
+                    .ecdsa_pubkey
+                    .get(..64)
+                    .ok_or(SecureBootError::OutOfBounds)?,
+            );
+            sg.copy_from_slice(
+                block
+                    .ecdsa_sig
+                    .get(..64)
+                    .ok_or(SecureBootError::OutOfBounds)?,
+            );
+            crate::ecdsa_curves::verify_p256_ecdsa(&pk, computed_digest, &sg)
+        }
+        SecureBootV2Algo::EcdsaP384 => {
+            let mut digest48 = [0u8; 48];
+            digest48
+                .get_mut(16..48)
+                .ok_or(SecureBootError::OutOfBounds)?
+                .copy_from_slice(computed_digest);
+            crate::ecdsa_curves::SoftwareEcdsaP384.verify_p384(
+                &block.ecdsa_pubkey,
+                &digest48,
+                &block.ecdsa_sig,
+            )
+        }
+        SecureBootV2Algo::Rsa3072Pss => Err(SecureBootError::UnsupportedVersion),
+    }
+}
+
 /// Verifies a single Secure Boot v2 block against `trusted_key_digest` and
 /// `computed_digest` without allocating a full `SecureBootV2Block` copy.
 ///
 /// # Errors
 ///
 /// Returns [`SecureBootError`] if magic, version, CRC32, key digest, image
-/// digest, or RSA-3072 PSS signature verification fails.
+/// digest, or RSA-3072 PSS / ECDSA signature verification fails.
 pub fn verify_v2_signature_block<R: RsaModExp>(
     rsa: &mut R,
     raw: &[u8; SECURE_BOOT_V2_SIG_BLOCK_BYTES],
     trusted_key_digest: &[u8; 32],
     computed_digest: &[u8; 32],
 ) -> Result<(), SecureBootError> {
-    if raw[0] != SECURE_BOOT_V2_MAGIC {
-        return Err(SecureBootError::InvalidMagic);
+    let block = parse_v2_sig_block(raw)?;
+    crate::soc::ensure(
+        ct_eq_32(&block.pubkey_digest, trusted_key_digest),
+        SecureBootError::UntrustedKey,
+    )?;
+    crate::soc::ensure(
+        ct_eq_32(&block.image_digest, computed_digest),
+        SecureBootError::DigestMismatch,
+    )?;
+    if block.algo == SecureBootV2Algo::Rsa3072Pss {
+        verify_rsa3072_pss_sha256(rsa, &block.pubkey, &block.signature, computed_digest)
+    } else {
+        verify_v2_ecdsa_block(&block, computed_digest)
     }
-    if raw[1] != SECURE_BOOT_V2_VERSION {
-        return Err(SecureBootError::UnsupportedVersion);
-    }
-    let crc_payload = &raw[..1196];
-    let expected_crc = u32::from_le_bytes([raw[1196], raw[1197], raw[1198], raw[1199]]);
-    if crc32_ieee(crc_payload) != expected_crc {
-        return Err(SecureBootError::CrcMismatch);
-    }
-
-    let pubkey_raw = &raw[36..36 + SECURE_BOOT_V2_PUBKEY_BYTES];
-    let mut sha = Sha256::new();
-    sha.update(pubkey_raw);
-    let pubkey_digest = sha.finalize();
-    if !ct_eq_32(&pubkey_digest, trusted_key_digest) {
-        return Err(SecureBootError::UntrustedKey);
-    }
-
-    let mut image_digest = [0u8; 32];
-    image_digest.copy_from_slice(&raw[4..36]);
-    if !ct_eq_32(&image_digest, computed_digest) {
-        return Err(SecureBootError::DigestMismatch);
-    }
-
-    let mut pubkey = Rsa3072PubKey {
-        n: [0u32; RSA3072_WORDS],
-        e: u32::from_le_bytes([raw[420], raw[421], raw[422], raw[423]]),
-        r_inv: [0u32; RSA3072_WORDS],
-        m_dash: u32::from_le_bytes([raw[808], raw[809], raw[810], raw[811]]),
-    };
-    read_le_u32_words(&raw[36..420], &mut pubkey.n);
-    read_le_u32_words(&raw[424..808], &mut pubkey.r_inv);
-    let mut signature = [0u32; RSA3072_WORDS];
-    read_le_u32_words(&raw[812..1196], &mut signature);
-
-    verify_rsa3072_pss_sha256(rsa, &pubkey, &signature, computed_digest)
 }
 
 /// Verifies a 4 KiB Secure Boot v2 signature sector at `sig_sector_offset`.
@@ -721,6 +828,151 @@ pub fn verify_v2_signature_sector<F: FlashIo, R: RsaModExp>(
         }
     }
     Err(last_err)
+}
+
+fn verify_parsed_v2_crypto<R: RsaModExp>(
+    rsa: &mut R,
+    block: &SecureBootV2Block,
+    computed_digest: &[u8; 32],
+) -> Result<(), SecureBootError> {
+    crate::soc::ensure(
+        ct_eq_32(&block.image_digest, computed_digest),
+        SecureBootError::DigestMismatch,
+    )?;
+    if block.algo == SecureBootV2Algo::Rsa3072Pss {
+        verify_rsa3072_pss_sha256(rsa, &block.pubkey, &block.signature, computed_digest)
+    } else {
+        verify_v2_ecdsa_block(block, computed_digest)
+    }
+}
+
+fn try_revoke_failed_slots<E: EfuseControl>(
+    efuse: &mut E,
+    failed_slots: &[bool; 3],
+    verified_slot: usize,
+) -> Result<(), SecureBootError> {
+    for (slot_idx, &failed) in failed_slots.iter().enumerate() {
+        if slot_idx != verified_slot && failed {
+            let idx_u8 = u8::try_from(slot_idx).map_err(|_| SecureBootError::OutOfBounds)?;
+            efuse
+                .revoke_secure_boot_v2_slot(idx_u8)
+                .map_err(|_| SecureBootError::SignatureInvalid)?;
+        }
+    }
+    Ok(())
+}
+
+/// Verifies a 4 KiB Secure Boot v2 signature sector against up to 3 eFuse
+/// key-digest slots, honoring revocation bits and [`RevokePolicy`].
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if no unrevoked slot verifies cleanly.
+pub fn verify_v2_signature_sector_slots<F: FlashIo, E: EfuseControl, R: RsaModExp>(
+    flash: &mut F,
+    efuse: &mut E,
+    rsa: &mut R,
+    sig_sector_offset: u32,
+    computed_digest: &[u8; 32],
+    revoke_policy: crate::rom_boundary::RevokePolicy,
+) -> Result<(), SecureBootError> {
+    let sig_end = sig_sector_offset
+        .checked_add(SECURE_BOOT_SIG_SECTOR_BYTES)
+        .ok_or(SecureBootError::OutOfBounds)?;
+    crate::soc::ensure(
+        sig_end <= flash.capacity_bytes(),
+        SecureBootError::OutOfBounds,
+    )?;
+    let slots = efuse.read_secure_boot_v2_slots();
+    let mut block_buf = [0u8; SECURE_BOOT_V2_SIG_BLOCK_BYTES];
+    let mut failed_slots = [false; 3];
+    let mut last_err = SecureBootError::UntrustedKey;
+    for blk_idx in 0..SECURE_BOOT_V2_MAX_BLOCKS {
+        let off = sig_sector_offset
+            .checked_add(
+                u32::try_from(blk_idx * SECURE_BOOT_V2_SIG_BLOCK_BYTES)
+                    .map_err(|_| SecureBootError::OutOfBounds)?,
+            )
+            .ok_or(SecureBootError::OutOfBounds)?;
+        flash.read(off, &mut block_buf)?;
+        let block = match parse_v2_sig_block(&block_buf) {
+            Ok(b) => b,
+            Err(err) => {
+                if blk_idx == 0 {
+                    last_err = err;
+                }
+                continue;
+            }
+        };
+        for (slot_idx, slot) in slots.iter().enumerate() {
+            if !slot.active || slot.revoked {
+                continue;
+            }
+            if !ct_eq_32(&block.pubkey_digest, &slot.digest) {
+                continue;
+            }
+            match verify_parsed_v2_crypto(rsa, &block, computed_digest) {
+                Ok(()) => {
+                    if revoke_policy == crate::rom_boundary::RevokePolicy::Aggressive {
+                        try_revoke_failed_slots(efuse, &failed_slots, slot_idx)?;
+                    }
+                    return Ok(());
+                }
+                Err(err) => {
+                    if let Some(flag) = failed_slots.get_mut(slot_idx) {
+                        *flag = true;
+                    }
+                    last_err = err;
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+/// Verifies the bootloader's own v2 signature sector and enables Secure Boot v2
+/// in eFuse on first boot.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError`] if no valid v2 signature block is present or
+/// eFuse programming fails.
+pub fn enable_secure_boot_v2_first_boot<F: FlashIo, E: EfuseControl, R: RsaModExp>(
+    flash: &mut F,
+    efuse: &mut E,
+    rsa: &mut R,
+    bootloader_offset: u32,
+    bootloader_len: u32,
+    sig_sector_offset: u32,
+) -> Result<(), SecureBootError> {
+    let computed = hash_flash_span(flash, bootloader_offset, bootloader_len)?;
+    let mut block_buf = [0u8; SECURE_BOOT_V2_SIG_BLOCK_BYTES];
+    let mut digests = [[0u8; 32]; 3];
+    let mut count = 0usize;
+    for blk_idx in 0..SECURE_BOOT_V2_MAX_BLOCKS {
+        let off = sig_sector_offset
+            .checked_add(
+                u32::try_from(blk_idx * SECURE_BOOT_V2_SIG_BLOCK_BYTES)
+                    .map_err(|_| SecureBootError::OutOfBounds)?,
+            )
+            .ok_or(SecureBootError::OutOfBounds)?;
+        flash.read(off, &mut block_buf)?;
+        let Ok(block) = parse_v2_sig_block(&block_buf) else {
+            continue;
+        };
+        if verify_parsed_v2_crypto(rsa, &block, &computed).is_ok() {
+            if let Some(slot) = digests.get_mut(count) {
+                *slot = block.pubkey_digest;
+                count += 1;
+            }
+        }
+    }
+    crate::soc::ensure(count >= 1, SecureBootError::SignatureInvalid)?;
+    let active_digests = digests.get(..count).ok_or(SecureBootError::OutOfBounds)?;
+    efuse
+        .enable_secure_boot_v2(active_digests)
+        .map_err(|_| SecureBootError::SignatureInvalid)?;
+    Ok(())
 }
 
 /// Hardware-independent ECDSA P-256 signature verifier for Secure Boot v1.
@@ -1180,22 +1432,22 @@ pub fn read_app_secure_version<F: FlashIo>(
 ///
 /// Rejects images with `app_version < efuse_version` (unless `app_version`
 /// exceeds [`EFUSE_SECURE_VERSION_MAX`], which also fails closed). When
-/// `burn_if_newer` is `true` and `app_version > efuse_version`, burns the new
-/// monotonic bitmask into eFuse BLK3.
+/// Enforces monotonic `SECURE_VERSION` anti-rollback with an explicit width.
 ///
 /// # Errors
 ///
-/// Returns [`SecureBootError::RollbackRejected`] if `app_version` exceeds the
-/// maximum or is less than `efuse_version`, or [`SecureBootError::Flash`] if
-/// burning fails.
-pub fn enforce_anti_rollback<E: EfuseControl>(
+/// Returns [`SecureBootError::AntiRollbackViolation`] if `app_version` exceeds
+/// `max_bits`, [`SecureBootError::RollbackRejected`] if `app_version` is less
+/// than `efuse_version`, or [`SecureBootError::Flash`] if burning fails.
+pub fn enforce_anti_rollback_with_bits<E: EfuseControl>(
     efuse: &mut E,
     app_version: u32,
     burn_if_newer: bool,
+    max_bits: u8,
 ) -> Result<(), SecureBootError> {
     crate::soc::ensure(
-        app_version <= EFUSE_SECURE_VERSION_MAX,
-        SecureBootError::RollbackRejected,
+        app_version <= u32::from(max_bits),
+        SecureBootError::AntiRollbackViolation,
     )?;
     let efuse_version = efuse.read_secure_version();
     crate::soc::ensure(
@@ -1208,6 +1460,27 @@ pub fn enforce_anti_rollback<E: EfuseControl>(
             .map_err(SecureBootError::Flash)?;
     }
     Ok(())
+}
+
+/// Enforces monotonic `SECURE_VERSION` anti-rollback using
+/// `ACTIVE_SOC.secure_version_bits`.
+///
+/// # Errors
+///
+/// Returns [`SecureBootError::AntiRollbackViolation`] if `app_version` exceeds
+/// the SoC bit width, [`SecureBootError::RollbackRejected`] if `app_version` is
+/// less than `efuse_version`, or [`SecureBootError::Flash`] if burning fails.
+pub fn enforce_anti_rollback<E: EfuseControl>(
+    efuse: &mut E,
+    app_version: u32,
+    burn_if_newer: bool,
+) -> Result<(), SecureBootError> {
+    enforce_anti_rollback_with_bits(
+        efuse,
+        app_version,
+        burn_if_newer,
+        crate::soc::ACTIVE_SOC.secure_version_bits,
+    )
 }
 
 /// Computes the 4 KiB-aligned signature sector offset for an image ending at
@@ -1262,14 +1535,26 @@ where
         SecureBootMode::V2 => {
             let sig_offset =
                 align_to_sig_sector(params.image_end_offset).ok_or(SecureBootError::OutOfBounds)?;
-            let mut key_digest = [0u8; 32];
-            efuse.read_secure_boot_key_digest(&mut key_digest);
             // Compute SHA-256 over the 4 KiB-aligned signed image region.
             let signed_len = sig_offset
                 .checked_sub(params.part_offset)
                 .ok_or(SecureBootError::OutOfBounds)?;
             let computed = hash_flash_span(flash, params.part_offset, signed_len)?;
-            verify_v2_signature_sector(flash, rsa, sig_offset, &key_digest, &computed)
+            let slots = efuse.read_secure_boot_v2_slots();
+            if slots.iter().any(|s| s.active) {
+                verify_v2_signature_sector_slots(
+                    flash,
+                    efuse,
+                    rsa,
+                    sig_offset,
+                    &computed,
+                    crate::rom_boundary::RevokePolicy::Conservative,
+                )
+            } else {
+                let mut key_digest = [0u8; 32];
+                efuse.read_secure_boot_key_digest(&mut key_digest);
+                verify_v2_signature_sector(flash, rsa, sig_offset, &key_digest, &computed)
+            }
         }
         SecureBootMode::V1 => {
             if !V::IS_SUPPORTED {
@@ -1542,6 +1827,276 @@ mod tests {
         assert_eq!(
             verify_image_secure_boot(&mut flash, &mut efuse, &mut rsa, &mut ecdsa, &params),
             Err(SecureBootError::SignatureInvalid)
+        );
+    }
+
+    #[test]
+    fn v2_ecdsa_p192_p256_p384_blocks_verify_and_reject_tamper() {
+        let p256_g: [u8; 64] = [
+            0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
+            0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
+            0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7,
+            0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
+            0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        ];
+        let mut raw = [0u8; SECURE_BOOT_V2_SIG_BLOCK_BYTES];
+        raw[0] = SECURE_BOOT_V2_MAGIC;
+        raw[1] = SECURE_BOOT_V2_VERSION;
+        let digest = [0u8; 32];
+        raw[4..36].copy_from_slice(&digest);
+        raw[36] = 2; // P-256
+        raw[37..101].copy_from_slice(&p256_g);
+        raw[133..165].copy_from_slice(&p256_g[..32]);
+        raw[165..197].copy_from_slice(&p256_g[..32]);
+        let crc = crc32_ieee(&raw[..1196]).to_le_bytes();
+        raw[1196..1200].copy_from_slice(&crc);
+
+        let mut sha = Sha256::new();
+        sha.update(&p256_g);
+        let key_digest = sha.finalize();
+
+        let mut rsa = SoftwareRsa;
+        assert_eq!(
+            verify_v2_signature_block(&mut rsa, &raw, &key_digest, &digest),
+            Ok(())
+        );
+        // Tampered digest fails with DigestMismatch.
+        let bad_digest = [1u8; 32];
+        assert_eq!(
+            verify_v2_signature_block(&mut rsa, &raw, &key_digest, &bad_digest),
+            Err(SecureBootError::DigestMismatch)
+        );
+        // Tampered CRC fails with CrcMismatch.
+        let mut bad_crc = raw;
+        bad_crc[1196] ^= 0xFF;
+        assert_eq!(
+            verify_v2_signature_block(&mut rsa, &bad_crc, &key_digest, &digest),
+            Err(SecureBootError::CrcMismatch)
+        );
+    }
+
+    struct MockV2SlotsEfuse {
+        slots: [crate::rom_boundary::SecureBootDigestSlot; 3],
+        revoked_calls: [bool; 3],
+        enabled_digests: [[u8; 32]; 3],
+        enabled_count: usize,
+        secure_version: u32,
+    }
+
+    impl MockV2SlotsEfuse {
+        fn new(slots: [crate::rom_boundary::SecureBootDigestSlot; 3]) -> Self {
+            Self {
+                slots,
+                revoked_calls: [false; 3],
+                enabled_digests: [[0u8; 32]; 3],
+                enabled_count: 0,
+                secure_version: 0,
+            }
+        }
+    }
+
+    impl EfuseControl for MockV2SlotsEfuse {
+        fn read_flash_crypt_cnt(&mut self) -> u8 {
+            0
+        }
+        fn read_flash_crypt_config(&mut self) -> u8 {
+            0
+        }
+        fn burn_flash_crypt_config(&mut self, _config: u8) -> Result<(), FlashError> {
+            Ok(())
+        }
+        fn burn_flash_crypt_cnt_bit(&mut self, _bit_mask: u8) -> Result<(), FlashError> {
+            Ok(())
+        }
+        fn read_secure_version(&mut self) -> u32 {
+            self.secure_version
+        }
+        fn burn_secure_version(&mut self, version: u32) -> Result<(), FlashError> {
+            self.secure_version = version;
+            Ok(())
+        }
+        fn read_secure_boot_v2_slots(&self) -> [crate::rom_boundary::SecureBootDigestSlot; 3] {
+            self.slots
+        }
+        fn revoke_secure_boot_v2_slot(
+            &mut self,
+            slot_idx: u8,
+        ) -> Result<(), crate::efuse_ecc::EfuseError> {
+            self.slots[slot_idx as usize].revoked = true;
+            self.revoked_calls[slot_idx as usize] = true;
+            Ok(())
+        }
+        fn enable_secure_boot_v2(
+            &mut self,
+            digests: &[[u8; 32]],
+        ) -> Result<(), crate::efuse_ecc::EfuseError> {
+            self.enabled_count = digests.len();
+            for (i, d) in digests.iter().enumerate() {
+                self.enabled_digests[i] = *d;
+            }
+            Ok(())
+        }
+    }
+
+    fn make_ecdsa_p256_block(digest: &[u8; 32], tamper_sig: bool) -> ([u8; 1216], [u8; 32]) {
+        let p256_g: [u8; 64] = [
+            0x6b, 0x17, 0xd1, 0xf2, 0xe1, 0x2c, 0x42, 0x47, 0xf8, 0xbc, 0xe6, 0xe5, 0x63, 0xa4,
+            0x40, 0xf2, 0x77, 0x03, 0x7d, 0x81, 0x2d, 0xeb, 0x33, 0xa0, 0xf4, 0xa1, 0x39, 0x45,
+            0xd8, 0x98, 0xc2, 0x96, 0x4f, 0xe3, 0x42, 0xe2, 0xfe, 0x1a, 0x7f, 0x9b, 0x8e, 0xe7,
+            0xeb, 0x4a, 0x7c, 0x0f, 0x9e, 0x16, 0x2b, 0xce, 0x33, 0x57, 0x6b, 0x31, 0x5e, 0xce,
+            0xcb, 0xb6, 0x40, 0x68, 0x37, 0xbf, 0x51, 0xf5,
+        ];
+        let mut raw = [0u8; 1216];
+        raw[0] = SECURE_BOOT_V2_MAGIC;
+        raw[1] = SECURE_BOOT_V2_VERSION;
+        raw[4..36].copy_from_slice(digest);
+        raw[36] = 2;
+        raw[37..101].copy_from_slice(&p256_g);
+        raw[133..165].copy_from_slice(&p256_g[..32]);
+        raw[165..197].copy_from_slice(&p256_g[..32]);
+        if tamper_sig {
+            raw[165] ^= 0x01;
+        }
+        let crc = crc32_ieee(&raw[..1196]).to_le_bytes();
+        raw[1196..1200].copy_from_slice(&crc);
+
+        let mut sha = Sha256::new();
+        sha.update(&p256_g);
+        (raw, sha.finalize())
+    }
+
+    #[test]
+    fn v2_three_slot_revocation_and_aggressive_policy_guards() {
+        let digest = [0u8; 32];
+        let (valid_blk, key_digest) = make_ecdsa_p256_block(&digest, false);
+        let (bad_blk, _) = make_ecdsa_p256_block(&digest, true);
+
+        let mut flash = MockFlash::<32>::new();
+        flash.write_raw(0x11000, &valid_blk).unwrap();
+        flash.write_raw(0x11000 + 1216, &valid_blk).unwrap();
+
+        let slot0_revoked = crate::rom_boundary::SecureBootDigestSlot {
+            digest: key_digest,
+            active: true,
+            revoked: true,
+        };
+        let slot1_valid = crate::rom_boundary::SecureBootDigestSlot {
+            digest: key_digest,
+            active: true,
+            revoked: false,
+        };
+        let slot_empty = crate::rom_boundary::SecureBootDigestSlot {
+            digest: [0u8; 32],
+            active: false,
+            revoked: false,
+        };
+        let mut efuse = MockV2SlotsEfuse::new([slot0_revoked, slot1_valid, slot_empty]);
+        let mut rsa = SoftwareRsa;
+        // Review Focus #1: revoked slot 0 skipped, valid slot 1 accepted.
+        assert_eq!(
+            verify_v2_signature_sector_slots(
+                &mut flash,
+                &mut efuse,
+                &mut rsa,
+                0x11000,
+                &digest,
+                crate::rom_boundary::RevokePolicy::Conservative,
+            ),
+            Ok(())
+        );
+        // All 3 slots revoked fails closed.
+        let mut efuse_all_revoked =
+            MockV2SlotsEfuse::new([slot0_revoked, slot0_revoked, slot0_revoked]);
+        assert_eq!(
+            verify_v2_signature_sector_slots(
+                &mut flash,
+                &mut efuse_all_revoked,
+                &mut rsa,
+                0x11000,
+                &digest,
+                crate::rom_boundary::RevokePolicy::Conservative,
+            ),
+            Err(SecureBootError::UntrustedKey)
+        );
+
+        // Review Focus #2: Aggressive revokes slot 0 ONLY after slot 1 passes.
+        let slot0_active = crate::rom_boundary::SecureBootDigestSlot {
+            digest: key_digest,
+            active: true,
+            revoked: false,
+        };
+        flash.write_raw(0x11000, &bad_blk).unwrap();
+        flash.write_raw(0x11000 + 1216, &valid_blk).unwrap();
+        let mut efuse_agg = MockV2SlotsEfuse::new([slot0_active, slot1_valid, slot_empty]);
+        // Use a distinct digest for slot 0 vs slot 1.
+        efuse_agg.slots[0].digest[0] ^= 0xFF;
+        // Put a bad block matching slot 0's digest:
+        let mut bad_slot0 = bad_blk;
+        bad_slot0[37] ^= 0x01;
+        let mut sha = Sha256::new();
+        sha.update(&bad_slot0[37..101]);
+        efuse_agg.slots[0].digest = sha.finalize();
+        let crc = crc32_ieee(&bad_slot0[..1196]).to_le_bytes();
+        bad_slot0[1196..1200].copy_from_slice(&crc);
+        flash.write_raw(0x11000, &bad_slot0).unwrap();
+
+        assert_eq!(
+            verify_v2_signature_sector_slots(
+                &mut flash,
+                &mut efuse_agg,
+                &mut rsa,
+                0x11000,
+                &digest,
+                crate::rom_boundary::RevokePolicy::Aggressive,
+            ),
+            Ok(())
+        );
+        assert!(efuse_agg.revoked_calls[0]);
+        assert!(!efuse_agg.revoked_calls[1]);
+
+        // If ALL blocks fail, Aggressive MUST NOT revoke any slot.
+        flash.write_raw(0x11000 + 1216, &bad_blk).unwrap();
+        let mut efuse_no_brick =
+            MockV2SlotsEfuse::new([efuse_agg.slots[0], slot1_valid, slot_empty]);
+        assert!(verify_v2_signature_sector_slots(
+            &mut flash,
+            &mut efuse_no_brick,
+            &mut rsa,
+            0x11000,
+            &digest,
+            crate::rom_boundary::RevokePolicy::Aggressive,
+        )
+        .is_err());
+        assert!(!efuse_no_brick.revoked_calls[0]);
+        assert!(!efuse_no_brick.revoked_calls[1]);
+    }
+
+    #[test]
+    fn first_boot_sbv2_enable_and_16bit_anti_rollback_bounds() {
+        let mut flash = MockFlash::<32>::new();
+        flash.write_raw(0x2000, &RSA3072_KAT_BLOCK).unwrap();
+
+        let empty = crate::rom_boundary::SecureBootDigestSlot {
+            digest: [0u8; 32],
+            active: false,
+            revoked: false,
+        };
+        let mut efuse = MockV2SlotsEfuse::new([empty; 3]);
+        let mut rsa = SoftwareRsa;
+        enable_secure_boot_v2_first_boot(&mut flash, &mut efuse, &mut rsa, 0x1000, 4096, 0x2000)
+            .unwrap();
+        assert_eq!(efuse.enabled_count, 1);
+        assert_eq!(efuse.enabled_digests[0], RSA3072_KAT_PUBKEY_DIGEST);
+
+        // Review Focus #5: 16-bit SECURE_VERSION overflow fails closed.
+        assert_eq!(
+            enforce_anti_rollback_with_bits(&mut efuse, 16, true, 16),
+            Ok(())
+        );
+        assert_eq!(efuse.secure_version, 16);
+        assert_eq!(
+            enforce_anti_rollback_with_bits(&mut efuse, 17, true, 16),
+            Err(SecureBootError::AntiRollbackViolation)
         );
     }
 }

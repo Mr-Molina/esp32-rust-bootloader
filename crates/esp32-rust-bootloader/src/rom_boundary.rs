@@ -156,6 +156,15 @@ pub trait FlashIo {
         self.write(offset, data)
     }
 
+    /// Writes the 192-byte Secure Boot v1 IV + AES-CBC-MAC digest at flash
+    /// sector `0x0..0xC0`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] on erase, alignment, or hardware write failure.
+    fn write_secboot_v1_digest_sector0(&mut self, data: &[u8; 192]) -> Result<(), FlashError> {
+        self.write(0, data)
+    }
+
     /// Encrypts and writes 16-byte-aligned `data` starting at `offset`
     /// (`>= MIN_WRITABLE_FLASH_OFFSET`).
     ///
@@ -362,6 +371,26 @@ pub struct EfuseSecurityLockouts {
     pub write_protect_crypt_cnt: bool,
 }
 
+/// Policy for revoking Secure Boot v2 key digest slots on failed blocks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RevokePolicy {
+    /// Never burn eFuse key-revocation bits automatically during boot.
+    Conservative,
+    /// Revoke a failed slot only after another unrevoked slot verifies cleanly.
+    Aggressive,
+}
+
+/// Single eFuse Secure Boot v2 key digest slot (`0..=2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SecureBootDigestSlot {
+    /// SHA-256 digest of the trusted public key.
+    pub digest: [u8; 32],
+    /// Whether this slot is programmed and non-zero in eFuse.
+    pub active: bool,
+    /// Whether `SECURE_BOOT_KEY_REVOKEi` is burned for this slot.
+    pub revoked: bool,
+}
+
 /// Hardware-independent eFuse controller contract for flash encryption.
 pub trait EfuseControl {
     /// Reads the 7-bit `FLASH_CRYPT_CNT` field from eFuse BLK0.
@@ -390,6 +419,68 @@ pub trait EfuseControl {
     /// Reads the 256-bit Secure Boot key digest from eFuse BLK2.
     fn read_secure_boot_key_digest(&mut self, out: &mut [u8; 32]) {
         *out = [0u8; 32];
+    }
+
+    /// Returns `true` when `EFUSE_BLK2` already holds a non-zero SBv1 key.
+    fn is_secure_boot_v1_key_burned(&self) -> bool {
+        false
+    }
+
+    /// Reads the un-protected 256-bit `EFUSE_BLK2` key for SBv1 recovery.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if the key block cannot be read.
+    fn read_secure_boot_v1_key(&mut self, out: &mut [u8; 32]) -> Result<(), FlashError> {
+        self.read_secure_boot_key_digest(out);
+        Ok(())
+    }
+
+    /// Burns the 256-bit Secure Boot v1 AES key into `EFUSE_BLK2`.
+    ///
+    /// # Errors
+    /// Returns [`FlashError`] if eFuse programming fails.
+    fn burn_secure_boot_v1_key(&mut self, _key: &[u8; 32]) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Protect and enable SBv1.
+    fn protect_and_enable_secure_boot_v1(&mut self) -> Result<(), FlashError> {
+        Ok(())
+    }
+
+    /// Reads up to 3 Secure Boot v2 public-key digest slots from eFuse.
+    fn read_secure_boot_v2_slots(&self) -> [SecureBootDigestSlot; 3] {
+        let empty = SecureBootDigestSlot {
+            digest: [0u8; 32],
+            active: false,
+            revoked: false,
+        };
+        [empty; 3]
+    }
+
+    /// Burns `SECURE_BOOT_KEY_REVOKE{slot_idx}` (`0..=2`) in eFuse.
+    ///
+    /// # Errors
+    /// Returns [`crate::efuse_ecc::EfuseError`] if `slot_idx >= 3` or burn
+    /// fails.
+    fn revoke_secure_boot_v2_slot(
+        &mut self,
+        _slot_idx: u8,
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        Ok(())
+    }
+
+    /// Programs Secure Boot v2 key digests and burns `ABS_DONE_1` /
+    /// `SECURE_BOOT_EN`.
+    ///
+    /// # Errors
+    /// Returns [`crate::efuse_ecc::EfuseError`] if digest count is invalid or
+    /// eFuse programming fails.
+    fn enable_secure_boot_v2(
+        &mut self,
+        _digests: &[[u8; 32]],
+    ) -> Result<(), crate::efuse_ecc::EfuseError> {
+        Ok(())
     }
 
     /// Reads the monotonic `SECURE_VERSION` count (`0..=32`) from eFuse BLK3.
@@ -1410,6 +1501,16 @@ impl<const SLOTS: usize> FlashIo for MockFlash<SLOTS> {
         Ok(())
     }
 
+    fn write_secboot_v1_digest_sector0(&mut self, data: &[u8; 192]) -> Result<(), FlashError> {
+        crate::soc::ensure(SLOTS >= 1, FlashError::OutOfBounds)?;
+        crate::soc::ensure(data.len() == 192, FlashError::UnalignedLength)?;
+        self.sectors[0].fill(0xFF);
+        for (i, &byte) in data.iter().enumerate() {
+            self.sectors[0][i] &= byte;
+        }
+        Ok(())
+    }
+
     fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
         self.write_encrypted_inner(offset, data, self.write_floor)
     }
@@ -2254,6 +2355,22 @@ impl FlashIo for RomFlash {
             return Err(FlashError::WriteFailed);
         };
         with_flash_cache_suspended_checked(&mut cache_ops, |_| rom_spi1_write(offset, data))
+    }
+
+    fn write_secboot_v1_digest_sector0(&mut self, data: &[u8; 192]) -> Result<(), FlashError> {
+        let chip_size = rom_flash_chip_size();
+        crate::soc::ensure(chip_size >= FLASH_SECTOR_SIZE_U32, FlashError::OutOfBounds)?;
+        crate::soc::ensure(data.len() == 192, FlashError::UnalignedLength)?;
+        let Some(mut cache_ops) = RomFlashCacheOps::try_new() else {
+            return Err(FlashError::WriteFailed);
+        };
+        with_flash_cache_suspended_checked(&mut cache_ops, |_| {
+            let (erase_res, policy) = rom_spi1_erase_sector_with_floor(0, 0);
+            if let Err(err) = erase_res {
+                return (Err(err), policy);
+            }
+            rom_spi1_write(0, data)
+        })
     }
 
     fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {

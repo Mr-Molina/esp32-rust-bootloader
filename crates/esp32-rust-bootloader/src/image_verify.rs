@@ -352,6 +352,14 @@ impl Sha256 {
         self.try_finalize().unwrap_or([0u8; 32])
     }
 
+    /// Compresses a single pre-padded 64-byte block and returns the state.
+    #[cfg(test)]
+    pub(crate) fn compress_raw_block(&mut self, raw_block: &[u8; 64]) -> [u32; 8] {
+        self.block.copy_from_slice(raw_block);
+        self.process_block();
+        self.state
+    }
+
     fn process_block(&mut self) {
         let mut words = [0u32; 64];
         for (word, chunk) in words
@@ -418,6 +426,20 @@ impl Default for Sha256 {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// Computes a SHA-256 digest of `data` using the provided [`Sha256Accelerator`].
+///
+/// # Errors
+///
+/// Returns [`ImageVerifyError::Sha256Mismatch`] if the accelerator reports an error.
+pub fn hash_bytes_with_accel<A: crate::hw_crypto::Sha256Accelerator>(
+    accel: &mut A,
+    data: &[u8],
+) -> Result<[u8; 32], ImageVerifyError> {
+    accel
+        .hash_blocks(data)
+        .map_err(|_| ImageVerifyError::HashMismatch)
 }
 
 /// Target memory classification for an application segment.
