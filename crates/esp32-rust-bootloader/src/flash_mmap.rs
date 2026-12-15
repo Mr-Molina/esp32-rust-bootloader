@@ -113,11 +113,18 @@ impl BootMmapScratch {
         let paddr_aligned = paddr & !page_mask;
         let in_page = paddr & page_mask;
         let len_u32 = u32::try_from(len).map_err(|_| FlashError::OutOfBounds)?;
+        let _paddr_end = paddr.checked_add(len_u32).ok_or(FlashError::OutOfBounds)?;
         let span = in_page
             .checked_add(len_u32)
             .ok_or(FlashError::OutOfBounds)?;
-        let page_count = if span > self.page_size { 2 } else { 1 };
+        let page_count: u32 = if span > self.page_size { 2 } else { 1 };
         ensure(page_count == 1 || page_count == 2, FlashError::OutOfBounds)?;
+        let mapped_span = page_count
+            .checked_mul(self.page_size)
+            .ok_or(FlashError::OutOfBounds)?;
+        let _mapped_end = paddr_aligned
+            .checked_add(mapped_span)
+            .ok_or(FlashError::OutOfBounds)?;
 
         cache.disable_and_flush();
         let mapped_ok = cache.mmu_map_pages(CpuId::Pro, self.vaddr_base, paddr_aligned, page_count);
@@ -613,5 +620,56 @@ mod tests {
         assert!(!cache3.mapping_live);
         assert!(!cache3.cache_enabled);
         assert_eq!(cache3.mmu_init_calls, 1);
+    }
+
+    #[test]
+    fn map_window_rejects_paddr_and_mapped_span_overflow_before_cache_disable() {
+        struct CountingCache {
+            disable_calls: u32,
+            map_calls: u32,
+        }
+
+        impl CacheControl for CountingCache {
+            fn disable_and_flush(&mut self) {
+                self.disable_calls += 1;
+            }
+            fn mmu_init(&mut self, _cpu: CpuId) {}
+            fn mmu_map_pages(
+                &mut self,
+                _cpu: CpuId,
+                _vaddr: u32,
+                _paddr: u32,
+                _page_count: u32,
+            ) -> bool {
+                self.map_calls += 1;
+                true
+            }
+            fn flush_cache(&mut self, _cpu: CpuId) {}
+            fn enable_cache(&mut self, _cpu: CpuId) {}
+            fn flush_uart0(&mut self) {}
+            fn delay_us(&mut self, _us: u32) {}
+        }
+
+        let mut cache = CountingCache {
+            disable_calls: 0,
+            map_calls: 0,
+        };
+        let mut scratch = BootMmapScratch::new();
+        let page_size = scratch.page_size();
+
+        // 1. Direct paddr + len overflow near u32::MAX.
+        let err_direct = scratch.map_window(&mut cache, u32::MAX - 15, 32);
+        assert_eq!(err_direct, Err(FlashError::OutOfBounds));
+        assert_eq!(cache.disable_calls, 0);
+        assert_eq!(cache.map_calls, 0);
+        assert!(!scratch.is_mapped());
+
+        // 2. paddr + len fits in u32, but aligned page span overflows u32.
+        let top_page_aligned = u32::MAX - page_size + 1;
+        let err_aligned = scratch.map_window(&mut cache, top_page_aligned, 16);
+        assert_eq!(err_aligned, Err(FlashError::OutOfBounds));
+        assert_eq!(cache.disable_calls, 0);
+        assert_eq!(cache.map_calls, 0);
+        assert!(!scratch.is_mapped());
     }
 }

@@ -21,6 +21,42 @@ const NOSTARTFILES_LINK_ARG: &str = "-nostartfiles";
 const LINKER_SCRIPT_LINK_ARG: &str = "-Tlinkall.x";
 const ORPHAN_HANDLING_LINK_ARG: &str = "-Wl,--orphan-handling=error";
 const RISCV_ORPHAN_HANDLING_LINK_ARG: &str = "--orphan-handling=error";
+const BOOTLOADER_STACK_SIZE: u32 = 0x2000;
+const BOOTLOADER_STACK_GUARD_BYTES: u32 = 0x200;
+
+const ROM_PROVIDES_ESP32: &str = r"PROVIDE(Cache_Read_Disable_rom = 0x40009ab8);
+PROVIDE(Cache_Flush_rom = 0x40009a14);
+PROVIDE(Cache_Read_Init_rom = 0x40009950);
+PROVIDE(mmu_init = 0x400095a4);
+PROVIDE(cache_flash_mmu_set_rom = 0x400095e0);
+PROVIDE(Cache_Read_Enable_rom = 0x40009a84);
+PROVIDE(uart_tx_flush = 0x40009258);
+PROVIDE(ets_printf = 0x40007d54);
+PROVIDE(ets_delay_us = 0x40008534);
+PROVIDE(software_reset = 0x4000824c);
+PROVIDE(crc32_le = 0x4005cfec);
+PROVIDE(esp_rom_spiflash_attach = 0x40062a6c);
+PROVIDE(esp_rom_spiflash_config_readmode = 0x40062b64);
+PROVIDE(esp_rom_spiflash_config_clk = 0x40062bc8);
+PROVIDE(esp_rom_spiflash_config_param = 0x40063238);
+PROVIDE(esp_rom_spiflash_read = 0x40062ed8);
+PROVIDE(esp_rom_spiflash_write = 0x40062d50);
+PROVIDE(esp_rom_spiflash_write_encrypted = 0x40062e78);
+PROVIDE(esp_rom_spiflash_erase_sector = 0x40062ccc);
+PROVIDE(esp_rom_spiflash_read_status = 0x4006226c);
+PROVIDE(esp_rom_spiflash_write_status = 0x400622f0);
+PROVIDE(esp_rom_spiflash_wait_idle = 0x400622c0);
+PROVIDE(esp_rom_spiflash_read_user_cmd = 0x400621b0);
+PROVIDE(rom_i2c_writeReg = 0x400041a4);
+PROVIDE(ets_update_cpu_frequency_rom = 0x40008550);
+PROVIDE(ets_efuse_get_spiconfig = 0x40008658);
+PROVIDE(gpio_matrix_in = 0x40009edc);
+PROVIDE(gpio_matrix_out = 0x40009f0c);
+PROVIDE(g_rom_flashchip = 0x3ffae270);
+PROVIDE(g_rom_spiflash_dummy_len_plus = 0x3ffae290);
+PROVIDE(rtc_get_reset_reason = 0x400081d4);
+PROVIDE(calc_rtc_memory_crc = 0x40008170);
+";
 
 const LINKER_SCRIPT: &str = r#"MEMORY
 {
@@ -86,13 +122,15 @@ SECTIONS
   /* Bootloader stack: grows down from _stack_top inside bootloader-reserved
      DRAM (0x3FFF0000..0x3FFF8000). dram_seg starts at 0x3FFF0030 (reserving
      the lower 0x30 bytes) and ends at _stack_bottom (0x3FFF5FF0) so MEMORY
-     overflow catches any section encroaching on the stack.
+     overflow catches any section encroaching on the stack, with an additional
+     0x200-byte guard gap required between .dram.data/.bss and _stack_bottom.
      _start loads _stack_top into a1 before any Rust code runs and discards
      the ROM register-window frames, so nothing is ever written to the ROM
      stack once app segments are being copied. At least _stack_size bytes
      are guaranteed free below _stack_top. */
   _stack_top = 0x3FFF7FF0;
   _stack_size = 0x2000;
+  _stack_guard = 0x200;
   _stack_bottom = _stack_top - _stack_size;
   ASSERT((_stack_top & 0xF) == 0, "_stack_top must be 16-byte aligned")
   ASSERT(_stack_top <= 0x3FFF8000, "_stack_top must stay inside bootloader DRAM")
@@ -100,8 +138,10 @@ SECTIONS
   ASSERT(_data_end <= _bss_start, ".dram.data overlaps .bss")
   ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom,
     "dram_seg overlaps the bootloader stack")
-  ASSERT(_bss_end <= _stack_bottom, ".bss collides with the bootloader stack")
-  ASSERT(_data_end <= _stack_bottom, ".dram.data collides with the bootloader stack")
+  ASSERT(_bss_end <= _stack_bottom - _stack_guard,
+    ".bss encroaches on bootloader stack guard")
+  ASSERT(_data_end <= _stack_bottom - _stack_guard,
+    ".dram.data encroaches on bootloader stack guard")
   /* Non-allocatable compiler metadata and DWARF sections mapped explicitly
      so --orphan-handling=error rejects any unexpected allocatable section. */
   .comment 0 : { KEEP(*(.comment)) }
@@ -519,22 +559,22 @@ impl SocTarget {
     }
 
     const fn stack_top(self) -> u32 {
+        self.dram_origin() + self.dram_len() + BOOTLOADER_STACK_SIZE
+    }
+
+    const fn iram_to_dram_alias_offset(self) -> Option<u32> {
         match self {
-            Self::Esp32 => 0x3FFF_7FF0,
-            Self::Esp32S2 => 0x3FFE_CB00,
-            Self::Esp32S3 => 0x3FCE_9700,
-            Self::Esp32C2 => 0x3FCD_CB70,
-            Self::Esp32C3 => 0x3FCD_C710,
-            Self::Esp32C5 => 0x4085_C5A0,
-            Self::Esp32C6 => 0x4087_C610,
-            Self::Esp32H2 => 0x4084_DFD0,
-            Self::Esp32P4 => 0x4FFB_CFC0,
+            Self::Esp32S2 => Some(0x0007_0000),
+            Self::Esp32S3 => Some(0x006F_0000),
+            Self::Esp32C2 => Some(0x006D_C000),
+            Self::Esp32C3 => Some(0x0070_0000),
+            Self::Esp32 | Self::Esp32C5 | Self::Esp32C6 | Self::Esp32H2 | Self::Esp32P4 => None,
         }
     }
 
     const fn rom_provides(self) -> &'static str {
         match self {
-            Self::Esp32 => "",
+            Self::Esp32 => ROM_PROVIDES_ESP32,
             Self::Esp32S2 => ROM_PROVIDES_ESP32S2,
             Self::Esp32S3 => ROM_PROVIDES_ESP32S3,
             Self::Esp32C2 => ROM_PROVIDES_ESP32C2,
@@ -697,7 +737,7 @@ impl fmt::Display for BuildError {
             Self::WritableIramSeg => write!(f, "iram_seg must be read/execute-only (RX), not RWX"),
             Self::UnboundedDramSeg => write!(
                 f,
-                "dram_seg must start at 0x3FFF0030 with LENGTH = 0x5FC0 bounded below _stack_bottom"
+                "dram_seg must sit above _stack_top with checked non-overlapping bounds inside bootloader DRAM"
             ),
             Self::InvalidDramSectionOrder => write!(
                 f,
@@ -705,7 +745,7 @@ impl fmt::Display for BuildError {
             ),
             Self::MissingDramFloorAssert => write!(
                 f,
-                "linker script must assert _data_start >= 0x3FFF0030 and _data_end <= _bss_start"
+                "linker script is missing reserved DRAM floor, stack floor, or section order asserts"
             ),
             Self::MissingStackBoundAssert => {
                 write!(f, "linker script is missing bootloader stack bound asserts")
@@ -832,14 +872,15 @@ fn render_linker_script(soc: SocTarget) -> String {
          \x20   _bss_end = ABSOLUTE(.);\n\
          \x20 }} > dram_seg\n\
          \x20 _stack_top = 0x{stack_top:08X};\n\
-         \x20 _stack_size = 0x2000;\n\
+         \x20 _stack_size = 0x{BOOTLOADER_STACK_SIZE:X};\n\
+         \x20 _stack_guard = 0x{BOOTLOADER_STACK_GUARD_BYTES:X};\n\
          \x20 _stack_bottom = _stack_top - _stack_size;\n\
          \x20 ASSERT((_stack_top & 0xF) == 0, \"_stack_top must be 16-byte aligned\")\n\
          \x20 ASSERT(_data_start >= 0x{dram_orig:08X}, \".dram.data below DRAM floor\")\n\
          \x20 ASSERT(_data_end <= _bss_start, \".dram.data overlaps .bss\")\n\
          \x20 ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom, \"dram_seg stack\")\n\
-         \x20 ASSERT(_bss_end <= _stack_bottom, \".bss collides with the bootloader stack\")\n\
-         \x20 ASSERT(_data_end <= _stack_bottom, \".dram.data collides with stack\")\n\
+         \x20 ASSERT(_bss_end <= _stack_bottom - _stack_guard, \".bss encroaches stack guard\")\n\
+         \x20 ASSERT(_data_end <= _stack_bottom - _stack_guard, \".dram.data encroaches guard\")\n\
          \x20 .comment 0 : {{ KEEP(*(.comment)) }}\n\
          \x20 .note.esp_boot_cfg 0 (INFO) : {{ KEEP(*(.note.esp_boot_cfg)) }}\n\
          {extra_arch}{NON_ESP32_TAIL_SECTIONS}"
@@ -884,16 +925,165 @@ fn validate_linker_script(script: &str) -> Result<(), BuildError> {
     validate_soc_linker_script(SocTarget::Esp32, script)
 }
 
+fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+    a_start < b_end && b_start < a_end
+}
+
+fn address_in_reserved_segments(soc: SocTarget, addr: u32) -> Result<bool, BuildError> {
+    let iram_orig = soc.iram_origin();
+    let iram_end = iram_orig
+        .checked_add(soc.iram_len())
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let dram_orig = soc.dram_origin();
+    let dram_end = dram_orig
+        .checked_add(soc.dram_len())
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let stack_top = soc.stack_top();
+    let stack_bottom = stack_top
+        .checked_sub(BOOTLOADER_STACK_SIZE)
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+
+    let addr_end = addr.saturating_add(1);
+    if ranges_overlap(addr, addr_end, iram_orig, iram_end)
+        || ranges_overlap(addr, addr_end, stack_bottom, stack_top)
+        || ranges_overlap(addr, addr_end, dram_orig, dram_end)
+    {
+        return Ok(true);
+    }
+    if let Some(alias_offset) = soc.iram_to_dram_alias_offset() {
+        let alias_start = iram_orig
+            .checked_sub(alias_offset)
+            .ok_or(BuildError::UnboundedDramSeg)?;
+        let alias_end = iram_end
+            .checked_sub(alias_offset)
+            .ok_or(BuildError::UnboundedDramSeg)?;
+        if ranges_overlap(addr, addr_end, alias_start, alias_end) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn validate_soc_geometry(soc: SocTarget) -> Result<(), BuildError> {
+    let iram_orig = soc.iram_origin();
+    let iram_len = soc.iram_len();
+    let iram_end = iram_orig
+        .checked_add(iram_len)
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let dram_orig = soc.dram_origin();
+    let dram_len = soc.dram_len();
+    let dram_end = dram_orig
+        .checked_add(dram_len)
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let stack_top = soc.stack_top();
+    let stack_bottom = stack_top
+        .checked_sub(BOOTLOADER_STACK_SIZE)
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+
+    ensure((stack_top & 0xF) == 0, BuildError::MissingStackBoundAssert)?;
+    ensure(dram_end <= stack_bottom, BuildError::UnboundedDramSeg)?;
+    ensure(
+        !ranges_overlap(iram_orig, iram_end, stack_bottom, stack_top),
+        BuildError::UnboundedDramSeg,
+    )?;
+    ensure(
+        !ranges_overlap(iram_orig, iram_end, dram_orig, dram_end),
+        BuildError::UnboundedDramSeg,
+    )?;
+
+    if let Some(alias_offset) = soc.iram_to_dram_alias_offset() {
+        let alias_start = iram_orig
+            .checked_sub(alias_offset)
+            .ok_or(BuildError::UnboundedDramSeg)?;
+        let alias_end = iram_end
+            .checked_sub(alias_offset)
+            .ok_or(BuildError::UnboundedDramSeg)?;
+        ensure(
+            !ranges_overlap(alias_start, alias_end, stack_bottom, stack_top),
+            BuildError::UnboundedDramSeg,
+        )?;
+        ensure(
+            !ranges_overlap(alias_start, alias_end, dram_orig, dram_end),
+            BuildError::UnboundedDramSeg,
+        )?;
+    }
+
+    Ok(())
+}
+
+fn parse_hex_u32(raw: &str) -> Option<u32> {
+    let hex = raw
+        .trim()
+        .strip_prefix("0x")
+        .or_else(|| raw.trim().strip_prefix("0X"))?;
+    u32::from_str_radix(hex, 16).ok()
+}
+
+fn parse_memory_segment(script: &str, name: &str, attrs: &str) -> Option<(u32, u32)> {
+    for line in script.lines() {
+        let trimmed = line.trim();
+        let Some(after_name) = trimmed.strip_prefix(name) else {
+            continue;
+        };
+        let rest = after_name.trim_start();
+        let Some(after_attrs) = rest.strip_prefix(attrs) else {
+            continue;
+        };
+        let Some((_, rhs)) = after_attrs.split_once(':') else {
+            continue;
+        };
+        let Some((orig_part, len_part)) = rhs.split_once(',') else {
+            continue;
+        };
+        let orig_val = orig_part
+            .trim()
+            .strip_prefix("ORIGIN")?
+            .trim()
+            .strip_prefix('=')?;
+        let len_val = len_part
+            .trim()
+            .strip_prefix("LENGTH")?
+            .trim()
+            .strip_prefix('=')?;
+        let origin = parse_hex_u32(orig_val)?;
+        let length = parse_hex_u32(len_val)?;
+        return Some((origin, length));
+    }
+    None
+}
+
+fn parse_linker_assignment_hex(script: &str, symbol: &str) -> Option<u32> {
+    for line in script.lines() {
+        let trimmed = line.trim();
+        let Some(after_sym) = trimmed.strip_prefix(symbol) else {
+            continue;
+        };
+        let Some(after_eq) = after_sym.trim_start().strip_prefix('=') else {
+            continue;
+        };
+        let Some(expr) = after_eq.trim().strip_suffix(';') else {
+            continue;
+        };
+        if let Some(val) = parse_hex_u32(expr) {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn parse_provide_line(line: &str) -> Option<(&str, u32)> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix("PROVIDE(")?.strip_suffix(");")?;
+    let (sym, addr_str) = inner.split_once('=')?;
+    let sym = sym.trim();
+    if sym.is_empty() {
+        return None;
+    }
+    let addr = parse_hex_u32(addr_str)?;
+    Some((sym, addr))
+}
+
 fn validate_rom_symbols(soc: SocTarget, script: &str) -> Result<(), BuildError> {
-    ensure(
-        script.contains("PROVIDE(software_reset = 0x") && script.contains("PROVIDE(crc32_le = 0x"),
-        BuildError::InvalidRomSymbols,
-    )?;
-    ensure(
-        script.contains("PROVIDE(gpio_matrix_in = 0x")
-            && script.contains("PROVIDE(gpio_matrix_out = 0x"),
-        BuildError::InvalidRomSymbols,
-    )?;
     if soc != SocTarget::Esp32 {
         const FORBIDDEN_ALIASES: [&str; 13] = [
             "Cache_Read_Disable_rom",
@@ -914,68 +1104,102 @@ fn validate_rom_symbols(soc: SocTarget, script: &str) -> Result<(), BuildError> 
             ensure(!script.contains(forbidden), BuildError::InvalidRomSymbols)?;
         }
     }
-    if soc == SocTarget::Esp32P4 {
+
+    for expected_line in soc.rom_provides().lines() {
+        let trimmed = expected_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let (_sym, addr) = parse_provide_line(trimmed).ok_or(BuildError::InvalidRomSymbols)?;
+        ensure(script.contains(trimmed), BuildError::InvalidRomSymbols)?;
         ensure(
-            script.contains("PROVIDE(Cache_Disable_L1_CORE0_ICache = 0x4fc004d0);")
-                && script.contains("PROVIDE(Cache_Enable_L1_CORE0_ICache = 0x4fc004d4);")
-                && script.contains("PROVIDE(Cache_Invalidate_All = 0x4fc00404);"),
-            BuildError::InvalidRomSymbols,
-        )?;
-        ensure(
-            script.contains("PROVIDE(Cache_FLASH_MMU_Init = 0x4fc00510);")
-                && script.contains("PROVIDE(Cache_FLASH_MMU_Set = 0x4fc00518);"),
+            !address_in_reserved_segments(soc, addr)?,
             BuildError::InvalidRomSymbols,
         )?;
     }
+
+    for line in script.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("PROVIDE(") {
+            let (_sym, addr) = parse_provide_line(trimmed).ok_or(BuildError::InvalidRomSymbols)?;
+            ensure(
+                !address_in_reserved_segments(soc, addr)?,
+                BuildError::InvalidRomSymbols,
+            )?;
+        }
+    }
+
     Ok(())
 }
 
 fn validate_soc_linker_script(soc: SocTarget, script: &str) -> Result<(), BuildError> {
-    let iram_hdr = format!(
-        "iram_seg (RX)  : ORIGIN = 0x{:08X}, LENGTH = 0x{:X}",
-        soc.iram_origin(),
-        soc.iram_len()
-    );
-    let dram_hdr = format!(
-        "dram_seg (RW)  : ORIGIN = 0x{:08X}, LENGTH = 0x{:X}",
-        soc.dram_origin(),
-        soc.dram_len()
-    );
-    let dram_floor = format!("ASSERT(_data_start >= 0x{:08X}", soc.dram_origin());
-    let stack_top_line = format!("_stack_top = 0x{:08X};", soc.stack_top());
+    validate_soc_geometry(soc)?;
+
     ensure(
-        script.contains(&iram_hdr) && !script.contains("iram_seg (RWX)"),
+        !script.contains("iram_seg (RWX)"),
         BuildError::WritableIramSeg,
     )?;
+    let (iram_orig, iram_len) =
+        parse_memory_segment(script, "iram_seg", "(RX)").ok_or(BuildError::WritableIramSeg)?;
     ensure(
-        script.contains(&dram_hdr)
-            && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0000")
-            && !script.contains("LENGTH = 0x8000\n}\nENTRY")
-            && !script.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x8000"),
+        iram_orig == soc.iram_origin() && iram_len == soc.iram_len(),
+        BuildError::WritableIramSeg,
+    )?;
+
+    let (dram_orig, dram_len) =
+        parse_memory_segment(script, "dram_seg", "(RW)").ok_or(BuildError::UnboundedDramSeg)?;
+    let dram_end = dram_orig
+        .checked_add(dram_len)
+        .ok_or(BuildError::UnboundedDramSeg)?;
+    let stack_top = parse_linker_assignment_hex(script, "_stack_top")
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+    let stack_size = parse_linker_assignment_hex(script, "_stack_size")
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+    let stack_guard = parse_linker_assignment_hex(script, "_stack_guard")
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+    let stack_bottom = stack_top
+        .checked_sub(stack_size)
+        .ok_or(BuildError::MissingStackBoundAssert)?;
+    ensure(
+        dram_orig == soc.dram_origin() && dram_len == soc.dram_len() && dram_end <= stack_bottom,
         BuildError::UnboundedDramSeg,
     )?;
+
+    ensure(
+        script.lines().any(|line| line.trim() == "ENTRY(_start)"),
+        BuildError::InvalidRomSymbols,
+    )?;
+
     let data_pos = script.find(".dram.data : ALIGN(16)");
     let bss_pos = script.find(".bss (NOLOAD) : ALIGN(8)");
     let ordered = matches!((data_pos, bss_pos), (Some(d), Some(b)) if d < b);
     ensure(
-        ordered && !script.contains(". = MAX(., 0x3FFF0030);"),
+        ordered && !script.contains(". = MAX(., "),
         BuildError::InvalidDramSectionOrder,
     )?;
+
+    let dram_floor_assert = format!("ASSERT(_data_start >= 0x{dram_orig:08X}");
     ensure(
-        script.contains(&dram_floor) && script.contains("ASSERT(_data_end <= _bss_start"),
+        script.contains(&dram_floor_assert) && script.contains("ASSERT(_data_end <= _bss_start"),
         BuildError::MissingDramFloorAssert,
     )?;
+
     ensure(
-        script.contains(&stack_top_line)
-            && script.contains("_stack_size = 0x2000;")
+        stack_size == BOOTLOADER_STACK_SIZE
+            && stack_guard >= BOOTLOADER_STACK_GUARD_BYTES
+            && (stack_top & 0xF) == 0
+            && stack_top == soc.stack_top()
             && script.contains("_stack_bottom = _stack_top - _stack_size;")
+            && script.contains("ASSERT((_stack_top & 0xF) == 0")
             && script.contains("ASSERT(ORIGIN(dram_seg) + LENGTH(dram_seg) <= _stack_bottom")
-            && script.contains("ASSERT(_bss_end <= _stack_bottom")
-            && script.contains("ASSERT(_data_end <= _stack_bottom"),
+            && script.contains("ASSERT(_bss_end <= _stack_bottom - _stack_guard")
+            && script.contains("ASSERT(_data_end <= _stack_bottom - _stack_guard"),
         BuildError::MissingStackBoundAssert,
     )?;
+
     ensure(
-        script.contains(".comment 0 : { KEEP(*(.comment)) }"),
+        script.contains(".comment 0 : { KEEP(*(.comment)) }")
+            && script.contains(".note.esp_boot_cfg 0 (INFO) : { KEEP(*(.note.esp_boot_cfg)) }"),
         BuildError::MissingCommentSection,
     )?;
     validate_rom_symbols(soc, script)
@@ -1699,12 +1923,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn linker_script_bounds_dram_seg_to_stack_bottom() {
+    fn linker_script_bounds_dram_seg_with_stack_guard() {
         assert_eq!(validate_linker_script(LINKER_SCRIPT), Ok(()));
         assert!(LINKER_SCRIPT.contains("iram_seg (RX)  : ORIGIN = 0x40078000, LENGTH = 0x8000"));
         assert!(LINKER_SCRIPT.contains("dram_seg (RW)  : ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0"));
         assert!(LINKER_SCRIPT.contains("_stack_top = 0x3FFF7FF0;"));
         assert!(LINKER_SCRIPT.contains("_stack_size = 0x2000;"));
+        assert!(LINKER_SCRIPT.contains("_stack_guard = 0x200;"));
         assert!(LINKER_SCRIPT.contains("_stack_bottom = _stack_top - _stack_size;"));
         assert!(LINKER_SCRIPT.contains("ASSERT(_data_start >= 0x3FFF0030"));
         assert!(LINKER_SCRIPT.contains("ASSERT(_data_end <= _bss_start"));
@@ -1734,7 +1959,7 @@ mod tests {
         );
         let unreserved = LINKER_SCRIPT.replace(
             "ORIGIN = 0x3FFF0030, LENGTH = 0x5FC0",
-            "ORIGIN = 0x3FFF0000, LENGTH = 0x5FF0",
+            "ORIGIN = 0x3FFF0000, LENGTH = 0x5FC0",
         );
         assert_eq!(
             validate_linker_script(&unreserved),
@@ -1785,6 +2010,57 @@ mod tests {
         assert_eq!(
             validate_linker_script(&altered_stack),
             Err(BuildError::MissingStackBoundAssert)
+        );
+
+        let unaligned_stack =
+            LINKER_SCRIPT.replace("_stack_top = 0x3FFF7FF0;", "_stack_top = 0x3FFF7FF4;");
+        assert_eq!(
+            validate_linker_script(&unaligned_stack),
+            Err(BuildError::MissingStackBoundAssert)
+        );
+
+        let zero_guard = LINKER_SCRIPT.replace("_stack_guard = 0x200;", "_stack_guard = 0x0;");
+        assert_eq!(
+            validate_linker_script(&zero_guard),
+            Err(BuildError::MissingStackBoundAssert)
+        );
+    }
+
+    #[test]
+    fn validate_soc_linker_script_rejects_missing_entry_note_and_rom_symbols() {
+        let s3 = render_linker_script(SocTarget::Esp32S3);
+        let no_entry = s3.replace("ENTRY(_start)", "/* no entry */");
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32S3, &no_entry),
+            Err(BuildError::InvalidRomSymbols)
+        );
+
+        let no_note = s3.replace(
+            ".note.esp_boot_cfg 0 (INFO) : { KEEP(*(.note.esp_boot_cfg)) }",
+            "/* no note */",
+        );
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32S3, &no_note),
+            Err(BuildError::MissingCommentSection)
+        );
+
+        let c3 = render_linker_script(SocTarget::Esp32C3);
+        let missing_rom = c3.replace(
+            "PROVIDE(esp_rom_spiflash_read = 0x40000130);",
+            "/* missing */",
+        );
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32C3, &missing_rom),
+            Err(BuildError::InvalidRomSymbols)
+        );
+
+        let overlapping_rom = format!(
+            "{c3}\nPROVIDE(bad_rom_sym = 0x{:08X});\n",
+            SocTarget::Esp32C3.dram_origin()
+        );
+        assert_eq!(
+            validate_soc_linker_script(SocTarget::Esp32C3, &overlapping_rom),
+            Err(BuildError::InvalidRomSymbols)
         );
     }
 

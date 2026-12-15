@@ -334,6 +334,9 @@ const MD5_S: [u32; 64] = [
     21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
 ];
 
+/// Maximum 64-byte block iterations per [`Md5Hasher::update`] call (4 MiB).
+const MAX_MD5_UPDATE_CHUNKS: usize = 65_536;
+
 /// Stack-only RFC 1321 MD5 streaming state hasher.
 #[derive(Debug, Clone)]
 pub struct Md5Hasher {
@@ -356,8 +359,18 @@ impl Md5Hasher {
     }
 
     /// Feeds a chunk of bytes into the hasher.
-    pub fn update(&mut self, mut data: &[u8]) {
-        while !data.is_empty() {
+    pub fn update(&mut self, data: &[u8]) {
+        let _ = self.try_update(data);
+    }
+
+    /// Feeds a chunk of bytes into the hasher, returning an error if `data`
+    /// exceeds [`MAX_MD5_UPDATE_CHUNKS`] iterations or the buffer invariant is violated.
+    fn try_update(&mut self, mut data: &[u8]) -> Result<(), PartitionError> {
+        crate::soc::ensure(self.buf_len < 64, PartitionError::InvalidTable)?;
+        for _ in 0..MAX_MD5_UPDATE_CHUNKS {
+            if data.is_empty() {
+                break;
+            }
             let available = 64 - self.buf_len;
             let take = if data.len() < available {
                 data.len()
@@ -379,6 +392,8 @@ impl Md5Hasher {
                 self.buf_len = 0;
             }
         }
+        crate::soc::ensure(data.is_empty(), PartitionError::InvalidTable)?;
+        Ok(())
     }
 
     /// Finalizes hashing and returns the 16-byte MD5 digest.
@@ -1456,6 +1471,26 @@ mod tests {
         let wrap_digest = h_wrap.finalize();
         assert_eq!(wrap_digest, h_ref.finalize());
         assert_ne!(wrap_digest, h_sat.finalize());
+    }
+
+    #[test]
+    fn md5_try_update_enforces_r2_8_bounds() {
+        let mut h_ok = Md5Hasher::new();
+        assert_eq!(h_ok.try_update(b"abc"), Ok(()));
+        assert_eq!(
+            h_ok.finalize(),
+            [
+                0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1,
+                0x7f, 0x72,
+            ]
+        );
+
+        let mut h_bad_buf = Md5Hasher::new();
+        h_bad_buf.buf_len = 64;
+        assert_eq!(
+            h_bad_buf.try_update(b"a"),
+            Err(PartitionError::InvalidTable)
+        );
     }
 
     #[test]

@@ -1860,6 +1860,32 @@ pub const DPORT_CACHE_ENABLE: u32 = 1 << 3;
 /// `BootMmapScratch` hardware-decrypted flash reads succeed on ESP32.
 pub const DPORT_PRO_CACHE_MASK_DROM0: u32 = 1 << 4;
 
+/// ESP32-P4 L1 Core 0 instruction cache bit (`CACHE_MAP_L1_ICACHE_0` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L1_ICACHE_0: u32 = 1 << 0;
+
+/// ESP32-P4 L1 Core 1 instruction cache bit (`CACHE_MAP_L1_ICACHE_1` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L1_ICACHE_1: u32 = 1 << 1;
+
+/// ESP32-P4 combined L1 instruction cache mask (`CACHE_MAP_L1_ICACHE_MASK` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L1_ICACHE_MASK: u32 =
+    ESP32P4_CACHE_MAP_L1_ICACHE_0 | ESP32P4_CACHE_MAP_L1_ICACHE_1;
+
+/// ESP32-P4 L1 data cache bit (`CACHE_MAP_L1_DCACHE` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L1_DCACHE: u32 = 1 << 4;
+
+/// ESP32-P4 unified L2 cache bit (`CACHE_MAP_L2_CACHE` in
+/// `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_L2_CACHE: u32 = 1 << 5;
+
+/// ESP32-P4 full cache invalidation bitmask covering L1 instruction cache,
+/// L1 data cache, and L2 cache (`CACHE_MAP_MASK` in `<esp32p4/rom/cache.h>`).
+pub const ESP32P4_CACHE_MAP_MASK: u32 =
+    ESP32P4_CACHE_MAP_L1_ICACHE_MASK | ESP32P4_CACHE_MAP_L1_DCACHE | ESP32P4_CACHE_MAP_L2_CACHE;
+
 /// Busy-waits for `us` microseconds via Mask ROM `ets_delay_us` (no-op on
 /// host).
 pub fn rom_ets_delay_us(us: u32) {
@@ -3857,6 +3883,7 @@ mod rom_chip {
     // Approved by Jose Molina on 2026-12-13.
     #[cfg(feature = "esp32p4")]
     mod imp {
+        use super::super::ESP32P4_CACHE_MAP_MASK;
         use super::legacy_data_flashchip_ptr;
         use super::read_legacy_data_chip_size;
         use super::read_legacy_data_device_id;
@@ -3870,7 +3897,7 @@ mod rom_chip {
         // JUSTIFICATION: ESP32-P4 Mask ROM symbols require extern "C" FFI.
         // SAFETY: Addresses match `esp32p4.rom.ld` emitted by `build.rs`.
         extern "C" {
-            fn Cache_Invalidate_All();
+            fn Cache_Invalidate_All(map: u32) -> i32;
             fn Cache_Disable_L1_CORE0_ICache() -> u32;
             fn Cache_Enable_L1_CORE0_ICache(autoload: u32);
             fn Cache_Disable_L1_DCache() -> u32;
@@ -3931,10 +3958,11 @@ mod rom_chip {
             }
             // DEVIATION R9-1: Mask ROM FFI requires unsafe.
             // Approved by Jose Molina on 2026-12-13.
-            // JUSTIFICATION: Invalidating ESP32-P4 L1/L2 caches via ROM.
-            // SAFETY: Executed under `RomCacheLock`.
+            // JUSTIFICATION: Invalidating ESP32-P4 L1 I/D and L2 caches via ROM.
+            // SAFETY: Executed under `RomCacheLock` with the valid `<esp32p4/rom/cache.h>` cache map bitmask.
             unsafe {
-                Cache_Invalidate_All();
+                // Return value (`0` = ok, `1` = invalid map) is unused because `ESP32P4_CACHE_MAP_MASK` is a valid constant bitmask.
+                let _ = Cache_Invalidate_All(ESP32P4_CACHE_MAP_MASK);
             }
         }
 
@@ -5826,6 +5854,23 @@ mod tests {
         assert_eq!(DPORT_CACHE_ENABLE, 1 << 3);
         assert_eq!(dport_cache_ctrl_reg(CpuId::Pro), DPORT_PRO_CACHE_CTRL_REG);
         assert_eq!(dport_cache_ctrl_reg(CpuId::App), DPORT_APP_CACHE_CTRL_REG);
+    }
+
+    #[test]
+    fn test_esp32p4_cache_map_constants() {
+        assert_eq!(ESP32P4_CACHE_MAP_L1_ICACHE_0, 1 << 0);
+        assert_eq!(ESP32P4_CACHE_MAP_L1_ICACHE_1, 1 << 1);
+        assert_eq!(ESP32P4_CACHE_MAP_L1_ICACHE_MASK, 0x03);
+        assert_eq!(ESP32P4_CACHE_MAP_L1_DCACHE, 1 << 4);
+        assert_eq!(ESP32P4_CACHE_MAP_L2_CACHE, 1 << 5);
+        assert_eq!(
+            ESP32P4_CACHE_MAP_MASK,
+            ESP32P4_CACHE_MAP_L1_ICACHE_MASK
+                | ESP32P4_CACHE_MAP_L1_DCACHE
+                | ESP32P4_CACHE_MAP_L2_CACHE
+        );
+        assert_eq!(ESP32P4_CACHE_MAP_MASK, 0x33);
+        assert_ne!(ESP32P4_CACHE_MAP_MASK, 0);
     }
 
     #[test]

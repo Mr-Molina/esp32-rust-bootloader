@@ -1,12 +1,14 @@
 //! Hardware SHA-256 and ECC peripheral accelerators.
 //!
 //! Provides [`Sha256Accelerator`] ([`SoftwareSha256Accel`] and
-//! [`TargetHwSha256`]) and [`EccPointVerifier`] ([`HwEcc`],
-//! [`TargetEccMmio`]) with bounded MMIO polling across all nine ESP32-family
-//! `SoCs` and constant-time-friendly pure-Rust NIST point verification.
+//! `TargetHwSha256`) and [`EccPointVerifier`] ([`HwEcc`], `TargetEccMmio`)
+//! with bounded MMIO polling across all nine ESP32-family `SoCs` and
+//! constant-time-friendly pure-Rust NIST point verification.
 
 use crate::image_verify::Sha256;
-use crate::soc::{ensure, SocFamily, SocProfile, ACTIVE_SOC};
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+use crate::soc::ACTIVE_SOC;
+use crate::soc::{ensure, SocFamily, SocProfile};
 
 /// Maximum poll iterations while waiting for the hardware SHA engine.
 pub const MAX_SHA_BUSY_POLLS: usize = 100_000;
@@ -32,10 +34,13 @@ const GEN2_SHA_MODE_SHA256: u32 = 2;
 const SHA_MAX_REG_OFFSET: u32 = 0x100;
 
 /// Hardware `ECC_MULT` control register offset (`ECC_MULT_CONF_REG`).
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 const ECC_MULT_CONF_REG: u32 = 0x1C;
 /// `ECC_MULT` point-on-curve verification work mode (`ECC_MODE_VERIFY`).
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 const ECC_WORK_MODE_VERIFY: u32 = 2;
 /// `ECC_MULT_START` bit in `ECC_MULT_CONF_REG`.
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 const ECC_MULT_START_BIT: u32 = 1 << 0;
 /// Maximum valid 32-bit aligned offset within the `ECC_MULT` aperture.
 const ECC_MAX_REG_OFFSET: u32 = 0x1FC;
@@ -548,15 +553,62 @@ impl<M: ShaMmioOps> HwSha256Stream<M> {
     }
 }
 
-/// Target hardware SHA-256 accelerator using volatile peripheral MMIO.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TargetHwSha256;
+/// Validates that `addr` is non-zero, 4-byte aligned, and within the active
+/// `SoC`'s hardware SHA, ECC, or crypto clock/reset MMIO register apertures.
+///
+/// # Errors
+///
+/// Returns [`CryptoHwError::InvalidInputLength`] if `addr` is zero, misaligned,
+/// below the peripheral bus base, or outside `soc`'s crypto MMIO apertures.
+pub fn validate_crypto_mmio_addr(soc: &SocProfile, addr: u32) -> Result<(), CryptoHwError> {
+    ensure(addr != 0, CryptoHwError::InvalidInputLength)?;
+    ensure(
+        addr.trailing_zeros() >= 2,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    ensure(addr >= 0x3F40_0000, CryptoHwError::InvalidInputLength)?;
+    let in_sha = soc.sha_base != 0
+        && addr
+            .checked_sub(soc.sha_base)
+            .is_some_and(|off| off <= SHA_MAX_REG_OFFSET);
+    let sha_clk = sha_clock_config_for_soc(soc);
+    let in_sha_clk = soc.sha_base != 0 && (addr == sha_clk.clk_reg || addr == sha_clk.rst_reg);
+    let (in_ecc, in_ecc_clk) = if let Some(ecc_cfg) = ecc_hw_config_for_soc(soc) {
+        let ecc_mmio = ecc_cfg.ecc_base != 0
+            && addr
+                .checked_sub(ecc_cfg.ecc_base)
+                .is_some_and(|off| off <= ECC_MAX_REG_OFFSET);
+        let ecc_clk = addr == ecc_cfg.clk_reg
+            || addr == ecc_cfg.rst_reg
+            || (ecc_cfg.mem_pd_reg != 0 && addr == ecc_cfg.mem_pd_reg);
+        (ecc_mmio, ecc_clk)
+    } else {
+        (false, false)
+    };
+    ensure(
+        in_sha || in_sha_clk || in_ecc || in_ecc_clk,
+        CryptoHwError::InvalidInputLength,
+    )?;
+    Ok(())
+}
 
+/// Target hardware SHA-256 accelerator using volatile peripheral MMIO.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[derive(Debug)]
+pub struct TargetHwSha256 {
+    _private: (),
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl TargetHwSha256 {
     /// Creates a new [`TargetHwSha256`] accelerator handle.
     #[must_use]
-    pub const fn new() -> Self {
-        Self
+    pub(crate) const fn new() -> Self {
+        Self {
+            _private: (),
+            _not_send_sync: core::marker::PhantomData,
+        }
     }
 
     /// Starts a streaming hardware SHA-256 session on `ACTIVE_SOC`.
@@ -564,63 +616,65 @@ impl TargetHwSha256 {
     /// # Errors
     ///
     /// Returns [`CryptoHwError::UnsupportedOnSoc`] if `ACTIVE_SOC` lacks a
-    /// hardware SHA peripheral, or an MMIO error if initialization fails.
-    pub fn start_stream(&self) -> Result<HwSha256Stream<TargetShaMmio>, CryptoHwError> {
+    /// hardware SHA peripheral, [`CryptoHwError::BusyTimeout`] if the hardware
+    /// SHA singleton is already claimed, or an MMIO error if initialization
+    /// fails.
+    pub fn start_stream(self) -> Result<HwSha256Stream<TargetShaMmio>, CryptoHwError> {
         ensure(ACTIVE_SOC.sha_base != 0, CryptoHwError::UnsupportedOnSoc)?;
         ensure(MAX_SHA_BLOCKS > 0, CryptoHwError::InvalidInputLength)?;
         ensure(MAX_SHA_BUSY_POLLS > 0, CryptoHwError::BusyTimeout)?;
-        HwSha256Stream::start(TargetShaMmio)
+        let mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+        HwSha256Stream::start(mmio)
     }
 }
 
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl Sha256Accelerator for TargetHwSha256 {
     fn hash_blocks(&mut self, data: &[u8]) -> Result<[u8; 32], CryptoHwError> {
-        let mut drv = HwSha256::new(TargetShaMmio);
+        ensure(ACTIVE_SOC.sha_base != 0, CryptoHwError::UnsupportedOnSoc)?;
+        let mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+        let mut drv = HwSha256::new(mmio);
         let digest = drv.hash_blocks(data)?;
         ensure(digest.len() == 32, CryptoHwError::HardwareFailure)?;
-        ensure(ACTIVE_SOC.sha_base != 0, CryptoHwError::UnsupportedOnSoc)?;
         Ok(digest)
     }
 }
 
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline]
 fn mmio_read_u32(addr: u32) -> Result<u32, CryptoHwError> {
-    ensure(addr != 0, CryptoHwError::InvalidInputLength)?;
-    ensure(
-        addr.trailing_zeros() >= 2,
-        CryptoHwError::InvalidInputLength,
-    )?;
+    validate_crypto_mmio_addr(&ACTIVE_SOC, addr)?;
     // DEVIATION R9-1: Volatile crypto peripheral register read requires unsafe.
     // Approved by Jose Molina on 2026-12-13.
     // DEVIATION R9-2: Raw pointer cast to crypto MMIO aperture required for
     // read_volatile. Approved by Jose Molina on 2026-12-13.
     // JUSTIFICATION: Reading hardware SHA/ECC status and data registers on
     // bare-metal target.
-    // SAFETY: Caller verified `addr` is non-zero, 4-byte aligned, and within
-    // the active SoC crypto MMIO aperture.
+    // SAFETY: `validate_crypto_mmio_addr` verified `addr` is non-zero,
+    // 4-byte aligned, and within the active SoC SHA, ECC, or crypto
+    // clock/reset MMIO register set.
     let val = unsafe { core::ptr::read_volatile(addr as *const u32) };
     Ok(val)
 }
 
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline]
 fn mmio_write_u32(addr: u32, value: u32) -> Result<(), CryptoHwError> {
-    ensure(addr != 0, CryptoHwError::InvalidInputLength)?;
-    ensure(
-        addr.trailing_zeros() >= 2,
-        CryptoHwError::InvalidInputLength,
-    )?;
+    validate_crypto_mmio_addr(&ACTIVE_SOC, addr)?;
     // DEVIATION R9-1: Volatile crypto peripheral register write requires
     // unsafe. Approved by Jose Molina on 2026-12-13.
     // DEVIATION R9-2: Raw pointer cast to crypto MMIO aperture required for
     // write_volatile. Approved by Jose Molina on 2026-12-13.
     // JUSTIFICATION: Writing hardware SHA/ECC operand, control, and clock
     // registers on bare-metal target.
-    // SAFETY: Caller verified `addr` is non-zero, 4-byte aligned, and within
-    // the active SoC crypto MMIO aperture.
+    // SAFETY: `validate_crypto_mmio_addr` verified `addr` is non-zero,
+    // 4-byte aligned, and within the active SoC SHA, ECC, or crypto
+    // clock/reset MMIO register set.
     unsafe { core::ptr::write_volatile(addr as *mut u32, value) };
     Ok(())
 }
 
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 #[inline]
 fn pulse_clock_and_reset<R, W>(
     cfg: ShaClockConfig,
@@ -686,10 +740,44 @@ where
     Ok(())
 }
 
-/// Volatile MMIO implementation for the active `SoC` SHA-256 peripheral.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TargetShaMmio;
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+static TARGET_SHA_MMIO_TAKEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
+/// Volatile MMIO singleton for the active `SoC` SHA-256 peripheral.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[derive(Debug)]
+pub struct TargetShaMmio {
+    _private: (),
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl TargetShaMmio {
+    /// Claims exclusive ownership of the `SoC` hardware SHA-256 MMIO handle.
+    ///
+    /// Returns `None` if a [`TargetShaMmio`] handle is already active.
+    #[must_use]
+    pub fn take() -> Option<Self> {
+        if crate::soc::claim_singleton(&TARGET_SHA_MMIO_TAKEN) {
+            Some(Self {
+                _private: (),
+                _not_send_sync: core::marker::PhantomData,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl Drop for TargetShaMmio {
+    fn drop(&mut self) {
+        TARGET_SHA_MMIO_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl ShaMmioOps for TargetShaMmio {
     #[inline]
     fn enable_clock_and_reset(&mut self) -> Result<(), CryptoHwError> {
@@ -763,7 +851,7 @@ pub(crate) fn hw_sha256_init() -> Result<(), CryptoHwError> {
     // Approved by Jose Molina on 2026-12-13.
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     {
-        let mut mmio = TargetShaMmio;
+        let mut mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
         mmio.enable_clock_and_reset()
     }
     // DEVIATION R8-8: Host builds fall back to software SHA-256.
@@ -791,7 +879,8 @@ pub(crate) fn hw_sha256_compress_block(
     // Approved by Jose Molina on 2026-12-13.
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     {
-        let mut drv = HwSha256::new(TargetShaMmio);
+        let mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+        let mut drv = HwSha256::new(mmio);
         drv.feed_block(block, phase)
     }
     // DEVIATION R8-8: Host builds fall back to software SHA-256.
@@ -817,7 +906,8 @@ pub(crate) fn hw_sha256_read_digest(out: &mut [u8; 32]) -> Result<(), CryptoHwEr
     // Approved by Jose Molina on 2026-12-13.
     #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
     {
-        let mut drv = HwSha256::new(TargetShaMmio);
+        let mmio = TargetShaMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+        let mut drv = HwSha256::new(mmio);
         drv.read_digest_into(out)
     }
     // DEVIATION R8-8: Host builds fall back to software SHA-256.
@@ -957,10 +1047,44 @@ pub trait EccMmioOps {
     fn hw_config(&self) -> Option<EccHwConfig>;
 }
 
-/// Volatile MMIO implementation for the active `SoC` `ECC_MULT` peripheral.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct TargetEccMmio;
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+static TARGET_ECC_MMIO_TAKEN: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
 
+/// Volatile MMIO singleton for the active `SoC` `ECC_MULT` peripheral.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[derive(Debug)]
+pub struct TargetEccMmio {
+    _private: (),
+    _not_send_sync: core::marker::PhantomData<*mut ()>,
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl TargetEccMmio {
+    /// Claims exclusive ownership of the `SoC` `ECC_MULT` MMIO handle.
+    ///
+    /// Returns `None` if a [`TargetEccMmio`] handle is already active.
+    #[must_use]
+    pub fn take() -> Option<Self> {
+        if crate::soc::claim_singleton(&TARGET_ECC_MMIO_TAKEN) {
+            Some(Self {
+                _private: (),
+                _not_send_sync: core::marker::PhantomData,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl Drop for TargetEccMmio {
+    fn drop(&mut self) {
+        TARGET_ECC_MMIO_TAKEN.store(false, core::sync::atomic::Ordering::Release);
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl EccMmioOps for TargetEccMmio {
     fn enable_and_power_up(&mut self) -> Result<(), CryptoHwError> {
         let cfg = ecc_hw_config_for_soc(&ACTIVE_SOC).ok_or(CryptoHwError::UnsupportedOnSoc)?;
@@ -1015,6 +1139,7 @@ impl EccMmioOps for TargetEccMmio {
     }
 }
 
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 fn write_be_coord_to_ecc_mem<M: EccMmioOps>(
     mmio: &mut M,
     base_offset: u32,
@@ -1067,6 +1192,7 @@ fn write_be_coord_to_ecc_mem<M: EccMmioOps>(
 /// lengths, [`CryptoHwError::UnsupportedOnSoc`] when `mmio.hw_config()` is
 /// `None`, or [`CryptoHwError::BusyTimeout`] if `ECC_MULT` does not complete
 /// within `MAX_ECC_BUSY_POLLS`.
+#[cfg(any(test, target_arch = "xtensa", target_arch = "riscv32"))]
 fn verify_point_with_mmio<M: EccMmioOps>(
     mmio: &mut M,
     curve: EcdsaCurve,
@@ -1551,14 +1677,13 @@ impl EccPointVerifier for HwEcc {
             CryptoHwError::InvalidInputLength,
         )?;
         ensure(sig.len() == coord_len, CryptoHwError::InvalidInputLength)?;
-        let use_hw_mmio = core::cell::Cell::new(false);
         // DEVIATION R8-8: Bare-metal ECC MMIO dispatch requires target_arch
         // cfg so host tests safely execute the software point verifier.
         // Approved by Jose Molina on 2026-12-13.
         #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-        use_hw_mmio.set(ecc_hw_config_for_soc(&ACTIVE_SOC).is_some());
-        if use_hw_mmio.get() {
-            return verify_point_with_mmio(&mut TargetEccMmio, curve, pubkey);
+        if ecc_hw_config_for_soc(&ACTIVE_SOC).is_some() {
+            let mut mmio = TargetEccMmio::take().ok_or(CryptoHwError::BusyTimeout)?;
+            return verify_point_with_mmio(&mut mmio, curve, pubkey);
         }
         verify_nist_point_sw(curve, pubkey)
     }
@@ -2114,5 +2239,82 @@ mod tests {
         assert_eq!(ecc_mont_r2(&even_m), Err(CryptoHwError::InvalidCurve));
         assert_eq!(ecc_mont_r2(&bad_w), Err(CryptoHwError::InvalidCurve));
         assert!(ecc_mont_r2(&odd_m).is_ok());
+    }
+
+    #[test]
+    fn validate_crypto_mmio_addr_accepts_soc_apertures_and_rejects_invalid() {
+        let all = [
+            &ESP32_PROFILE,
+            &ESP32S2_PROFILE,
+            &ESP32S3_PROFILE,
+            &ESP32C2_PROFILE,
+            &ESP32C3_PROFILE,
+            &ESP32C5_PROFILE,
+            &ESP32C6_PROFILE,
+            &ESP32H2_PROFILE,
+            &ESP32P4_PROFILE,
+        ];
+        for soc in all {
+            assert_eq!(validate_crypto_mmio_addr(soc, soc.sha_base), Ok(()));
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, soc.sha_base + SHA_MAX_REG_OFFSET),
+                Ok(())
+            );
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, soc.sha_base + SHA_MAX_REG_OFFSET + 4),
+                Err(CryptoHwError::InvalidInputLength)
+            );
+            let sha_clk = sha_clock_config_for_soc(soc);
+            assert_eq!(validate_crypto_mmio_addr(soc, sha_clk.clk_reg), Ok(()));
+            assert_eq!(validate_crypto_mmio_addr(soc, sha_clk.rst_reg), Ok(()));
+            if let Some(ecc_cfg) = ecc_hw_config_for_soc(soc) {
+                assert_eq!(validate_crypto_mmio_addr(soc, ecc_cfg.ecc_base), Ok(()));
+                assert_eq!(
+                    validate_crypto_mmio_addr(soc, ecc_cfg.ecc_base + ECC_MAX_REG_OFFSET),
+                    Ok(())
+                );
+                assert_eq!(
+                    validate_crypto_mmio_addr(soc, ecc_cfg.ecc_base + ECC_MAX_REG_OFFSET + 4),
+                    Err(CryptoHwError::InvalidInputLength)
+                );
+                assert_eq!(validate_crypto_mmio_addr(soc, ecc_cfg.clk_reg), Ok(()));
+                assert_eq!(validate_crypto_mmio_addr(soc, ecc_cfg.rst_reg), Ok(()));
+                if ecc_cfg.mem_pd_reg != 0 {
+                    assert_eq!(validate_crypto_mmio_addr(soc, ecc_cfg.mem_pd_reg), Ok(()));
+                }
+            }
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, 0),
+                Err(CryptoHwError::InvalidInputLength)
+            );
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, soc.sha_base + 1),
+                Err(CryptoHwError::InvalidInputLength)
+            );
+            assert_eq!(
+                validate_crypto_mmio_addr(soc, 0x3FFF_0000),
+                Err(CryptoHwError::InvalidInputLength)
+            );
+        }
+        // Cross-SoC ECC register is rejected on ESP32 which has no ECC peripheral.
+        let c6_ecc = ecc_hw_config_for_soc(&ESP32C6_PROFILE).expect("C6 ECC");
+        assert_eq!(
+            validate_crypto_mmio_addr(&ESP32_PROFILE, c6_ecc.ecc_base),
+            Err(CryptoHwError::InvalidInputLength)
+        );
+    }
+
+    #[test]
+    fn host_hw_sha256_helpers_fail_closed_with_unsupported_on_soc() {
+        assert_eq!(hw_sha256_init(), Err(CryptoHwError::UnsupportedOnSoc));
+        assert_eq!(
+            hw_sha256_compress_block(ShaBlockPhase::First, &[0u8; 64]),
+            Err(CryptoHwError::UnsupportedOnSoc)
+        );
+        let mut digest = [0u8; 32];
+        assert_eq!(
+            hw_sha256_read_digest(&mut digest),
+            Err(CryptoHwError::UnsupportedOnSoc)
+        );
     }
 }

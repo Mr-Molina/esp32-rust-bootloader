@@ -1941,14 +1941,16 @@ pub fn read_app_secure_version<F: FlashIo>(
     let addr = part_offset
         .checked_add(ESP_APP_DESC_OFFSET)
         .ok_or(SecureBootError::OutOfBounds)?;
+    let end = addr.checked_add(8).ok_or(SecureBootError::OutOfBounds)?;
+    crate::soc::ensure(end <= flash.capacity_bytes(), SecureBootError::OutOfBounds)?;
     let mut buf = [0u8; 8];
     flash.read(addr, &mut buf)?;
-    let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    let [m0, m1, m2, m3, v0, v1, v2, v3] = buf;
+    let magic = u32::from_le_bytes([m0, m1, m2, m3]);
     if magic != ESP_APP_DESC_MAGIC {
         return Ok(None);
     }
-    let version = u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]]);
-    Ok(Some(version))
+    Ok(Some(u32::from_le_bytes([v0, v1, v2, v3])))
 }
 
 /// Enforces `SECURE_VERSION` anti-rollback and optionally burns newer versions.
@@ -2965,5 +2967,78 @@ mod tests {
             assert_ne!(esp32.clk_bit, DPORT_PERI_EN_SECUREBOOT);
             assert_ne!(esp32.rst_bit, DPORT_PERI_EN_SECUREBOOT);
         }
+    }
+
+    #[test]
+    fn read_app_secure_version_handles_valid_missing_oob_and_flash_errors() {
+        struct FailReadFlash;
+        impl FlashIo for FailReadFlash {
+            fn capacity_bytes(&self) -> u32 {
+                0x2_0000
+            }
+            fn read(&mut self, _offset: u32, _buf: &mut [u8]) -> Result<(), FlashError> {
+                Err(FlashError::ReadFailed)
+            }
+            fn write(&mut self, _offset: u32, _data: &[u8]) -> Result<(), FlashError> {
+                Ok(())
+            }
+            fn write_encrypted(&mut self, _offset: u32, _data: &[u8]) -> Result<(), FlashError> {
+                Ok(())
+            }
+            fn erase_sector(&mut self, _sector: u32) -> Result<(), FlashError> {
+                Ok(())
+            }
+        }
+
+        let mut flash = MockFlash::<32>::new();
+        let part_offset = 0x1_0000u32;
+
+        // Missing magic returns Ok(None).
+        assert_eq!(
+            read_app_secure_version(&mut flash, part_offset, 0x1000),
+            Ok(None)
+        );
+
+        // Partition smaller than 40 bytes returns Ok(None).
+        assert_eq!(
+            read_app_secure_version(&mut flash, part_offset, ESP_APP_DESC_OFFSET + 7),
+            Ok(None)
+        );
+
+        // Valid magic and version returns Ok(Some(version)).
+        let mut desc = [0u8; 8];
+        desc[0..4].copy_from_slice(&ESP_APP_DESC_MAGIC.to_le_bytes());
+        desc[4..8].copy_from_slice(&7u32.to_le_bytes());
+        flash
+            .write_raw(part_offset + ESP_APP_DESC_OFFSET, &desc)
+            .unwrap();
+        assert_eq!(
+            read_app_secure_version(&mut flash, part_offset, 0x1000),
+            Ok(Some(7))
+        );
+
+        // Offset and end wraparound return Err(OutOfBounds).
+        assert_eq!(
+            read_app_secure_version(&mut flash, u32::MAX - 16, 0x1000),
+            Err(SecureBootError::OutOfBounds)
+        );
+        assert_eq!(
+            read_app_secure_version(&mut flash, u32::MAX - 35, 0x1000),
+            Err(SecureBootError::OutOfBounds)
+        );
+
+        // Read extending past flash capacity returns Err(OutOfBounds).
+        let cap = flash.capacity_bytes();
+        assert_eq!(
+            read_app_secure_version(&mut flash, cap - ESP_APP_DESC_OFFSET - 4, 0x1000),
+            Err(SecureBootError::OutOfBounds)
+        );
+
+        // Underlying flash I/O error propagates as Err(Flash(ReadFailed)).
+        let mut fail_flash = FailReadFlash;
+        assert_eq!(
+            read_app_secure_version(&mut fail_flash, part_offset, 0x1000),
+            Err(SecureBootError::Flash(FlashError::ReadFailed))
+        );
     }
 }

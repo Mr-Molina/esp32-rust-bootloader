@@ -1062,11 +1062,10 @@ pub(crate) unsafe fn write_partial_word_le(
         return Ok(0);
     }
     let dst_start = word_ptr as usize;
-    let dst_end = dst_start.saturating_add(4);
-    let src_start = bytes.as_ptr() as usize;
-    let src_end = src_start.saturating_add(bytes.len());
     crate::soc::ensure(
-        dst_end <= src_start || src_end <= dst_start,
+        dst_start != 0
+            && (dst_start & 3) == 0
+            && !spans_overlap(dst_start, 4, bytes.as_ptr() as usize, bytes.len()),
         BootJumpError::InvalidRamWrite,
     )?;
     let count = core::cmp::min(4 - lane_offset, bytes.len());
@@ -1135,16 +1134,15 @@ pub unsafe fn write_ram_words_32(dst_words: *mut u32, bytes: &[u8]) -> Result<()
         return Ok(());
     }
     let dst_start = dst_words as usize;
-    let dst_bytes = bytes.len().div_ceil(4).saturating_mul(4);
-    let dst_end = dst_start.saturating_add(dst_bytes);
-    let src_start = bytes.as_ptr() as usize;
-    let src_end = src_start.saturating_add(bytes.len());
+    let dst_bytes = bytes
+        .len()
+        .checked_add(3)
+        .map(|v| v & !3)
+        .ok_or(BootJumpError::InvalidRamWrite)?;
     crate::soc::ensure(
-        dst_start.trailing_zeros() >= 2,
-        BootJumpError::InvalidRamWrite,
-    )?;
-    crate::soc::ensure(
-        dst_end <= src_start || src_end <= dst_start,
+        dst_start != 0
+            && (dst_start & 3) == 0
+            && !spans_overlap(dst_start, dst_bytes, bytes.as_ptr() as usize, bytes.len()),
         BootJumpError::InvalidRamWrite,
     )?;
     let full_words = bytes.len() / 4;
@@ -1201,12 +1199,18 @@ pub(crate) unsafe fn write_ram_aligned_32(addr: u32, bytes: &[u8]) -> Result<(),
         .checked_add(len_u32)
         .ok_or(BootJumpError::InvalidRamWrite)?;
     let aligned_start = (addr & !3) as usize;
-    let aligned_end = ((end_addr as usize).div_ceil(4)).saturating_mul(4);
+    let aligned_end = end_addr
+        .checked_add(3)
+        .map(|v| v & !3)
+        .ok_or(BootJumpError::InvalidRamWrite)? as usize;
+    let aligned_len = aligned_end
+        .checked_sub(aligned_start)
+        .ok_or(BootJumpError::InvalidRamWrite)?;
     crate::soc::ensure(
-        addr != 0
+        aligned_start != 0
             && !spans_overlap(
                 aligned_start,
-                aligned_end.saturating_sub(aligned_start),
+                aligned_len,
                 bytes.as_ptr() as usize,
                 bytes.len(),
             ),
@@ -2596,6 +2600,41 @@ mod tests {
             write_partial_word_le((&word as *const u32).cast_mut(), 0, bytes)
         };
         assert_eq!(res, Err(BootJumpError::InvalidRamWrite));
+    }
+
+    #[test]
+    fn test_ram_writers_reject_null_low_addr_and_overflow() {
+        let payload = [0xAA_u8, 0xBB];
+        // SAFETY: Guard checks reject null/low/overflowing destinations before
+        // any volatile memory access occurs.
+        unsafe {
+            assert_eq!(
+                write_partial_word_le(core::ptr::null_mut(), 0, &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+            assert_eq!(
+                write_partial_word_le((!3_usize) as *mut u32, 0, &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+            assert_eq!(
+                write_ram_words_32(core::ptr::null_mut(), &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+            assert_eq!(
+                write_ram_words_32((!3_usize) as *mut u32, &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+            for addr in 0..=3 {
+                assert_eq!(
+                    write_ram_aligned_32(addr, &payload),
+                    Err(BootJumpError::InvalidRamWrite)
+                );
+            }
+            assert_eq!(
+                write_ram_aligned_32(0xFFFF_FFFC, &payload),
+                Err(BootJumpError::InvalidRamWrite)
+            );
+        }
     }
 
     struct AddressableRamSink {

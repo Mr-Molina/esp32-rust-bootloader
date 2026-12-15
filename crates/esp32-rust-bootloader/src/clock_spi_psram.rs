@@ -407,6 +407,8 @@ pub enum ClockSpiError {
     XtalCalibrationTimeout,
     /// Measured XTAL cycle count fell outside all supported frequency buckets.
     XtalOutOfRange,
+    /// Requested CPU frequency is not supported by the target `SoC` PLL plan.
+    UnsupportedCpuFreq,
 }
 
 /// Alias for clock subsystem errors.
@@ -469,11 +471,21 @@ pub struct SocClockPlan {
 }
 
 /// Selects the target ESP32 BBPLL frequency (`320` or `480` MHz) for `cpu`.
-#[must_use]
-pub const fn bbpll_freq_for_cpu(cpu: CpuFreqMhz) -> BbpllFreqMhz {
+///
+/// # Errors
+/// Returns [`ClockError::UnsupportedCpuFreq`] if `cpu` is not a valid ESP32
+/// PLL CPU frequency (`80`, `160`, or `240` MHz).
+pub const fn bbpll_freq_for_cpu(cpu: CpuFreqMhz) -> Result<BbpllFreqMhz, ClockError> {
     match cpu {
-        CpuFreqMhz::Mhz240 => BbpllFreqMhz::Mhz480,
-        _ => BbpllFreqMhz::Mhz320,
+        CpuFreqMhz::Mhz80 | CpuFreqMhz::Mhz160 => Ok(BbpllFreqMhz::Mhz320),
+        CpuFreqMhz::Mhz240 => Ok(BbpllFreqMhz::Mhz480),
+        CpuFreqMhz::Mhz48
+        | CpuFreqMhz::Mhz64
+        | CpuFreqMhz::Mhz90
+        | CpuFreqMhz::Mhz96
+        | CpuFreqMhz::Mhz120
+        | CpuFreqMhz::Mhz360
+        | CpuFreqMhz::Mhz400 => Err(ClockError::UnsupportedCpuFreq),
     }
 }
 
@@ -518,112 +530,104 @@ pub const fn soc_max_cpu_freq(family: crate::soc::SocFamily) -> CpuFreqMhz {
     }
 }
 
-const fn gen12_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
-    match family {
-        crate::soc::SocFamily::Esp32 => SocClockPlan {
-            clk_sel_mask: RTC_SOC_CLK_SEL_MASK,
-            clk_sel_val: RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
-            cpu_conf_mask: DPORT_CPUPERIOD_SEL_MASK,
-            cpu_conf_val: match cpu {
-                CpuFreqMhz::Mhz80 => DPORT_CPUPERIOD_80M,
-                CpuFreqMhz::Mhz160 => DPORT_CPUPERIOD_160M,
-                _ => DPORT_CPUPERIOD_240M,
-            },
-            apb_mhz: 80,
-        },
-        crate::soc::SocFamily::Esp32S2 | crate::soc::SocFamily::Esp32S3 => SocClockPlan {
-            clk_sel_mask: 0x3 << 10,
-            clk_sel_val: 1 << 10,
-            cpu_conf_mask: 0x7,
-            cpu_conf_val: match cpu {
-                CpuFreqMhz::Mhz80 => 0,
-                CpuFreqMhz::Mhz160 => 1,
-                _ => 2 | (1 << 2),
-            },
-            apb_mhz: 80,
-        },
-        crate::soc::SocFamily::Esp32C2 => SocClockPlan {
-            clk_sel_mask: 0x3 << 10,
-            clk_sel_val: 1 << 10,
-            cpu_conf_mask: 0x7,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
-                0
-            } else {
-                5
-            },
-            apb_mhz: 40,
-        },
-        _ => SocClockPlan {
-            clk_sel_mask: 0x3 << 10,
-            clk_sel_val: 1 << 10,
-            cpu_conf_mask: 0x7,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
-                4
-            } else {
-                5
-            },
-            apb_mhz: 80,
-        },
-    }
+const fn gen12_cpu_clock_plan(
+    family: crate::soc::SocFamily,
+    cpu: CpuFreqMhz,
+) -> Result<SocClockPlan, ClockError> {
+    const SYSTEM_PLL_FREQ_SEL: u32 = 1 << 2;
+    let (clk_sel_mask, clk_sel_val, cpu_conf_mask, cpu_conf_val, apb_mhz) = match (family, cpu) {
+        (crate::soc::SocFamily::Esp32, CpuFreqMhz::Mhz80) => (
+            RTC_SOC_CLK_SEL_MASK,
+            RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
+            DPORT_CPUPERIOD_SEL_MASK,
+            DPORT_CPUPERIOD_80M,
+            80,
+        ),
+        (crate::soc::SocFamily::Esp32, CpuFreqMhz::Mhz160) => (
+            RTC_SOC_CLK_SEL_MASK,
+            RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
+            DPORT_CPUPERIOD_SEL_MASK,
+            DPORT_CPUPERIOD_160M,
+            80,
+        ),
+        (crate::soc::SocFamily::Esp32, CpuFreqMhz::Mhz240) => (
+            RTC_SOC_CLK_SEL_MASK,
+            RTC_SOC_CLK_PLL << RTC_SOC_CLK_SEL_SHIFT,
+            DPORT_CPUPERIOD_SEL_MASK,
+            DPORT_CPUPERIOD_240M,
+            80,
+        ),
+        (
+            crate::soc::SocFamily::Esp32S2
+            | crate::soc::SocFamily::Esp32S3
+            | crate::soc::SocFamily::Esp32C3,
+            CpuFreqMhz::Mhz80,
+        ) => (0x3 << 10, 1 << 10, 0x7, SYSTEM_PLL_FREQ_SEL, 80),
+        (
+            crate::soc::SocFamily::Esp32S2
+            | crate::soc::SocFamily::Esp32S3
+            | crate::soc::SocFamily::Esp32C3,
+            CpuFreqMhz::Mhz160,
+        ) => (0x3 << 10, 1 << 10, 0x7, 1 | SYSTEM_PLL_FREQ_SEL, 80),
+        (crate::soc::SocFamily::Esp32S2 | crate::soc::SocFamily::Esp32S3, CpuFreqMhz::Mhz240) => {
+            (0x3 << 10, 1 << 10, 0x7, 2 | SYSTEM_PLL_FREQ_SEL, 80)
+        }
+        (crate::soc::SocFamily::Esp32C2, CpuFreqMhz::Mhz80) => {
+            (0x3 << 10, 1 << 10, 0x7, SYSTEM_PLL_FREQ_SEL, 40)
+        }
+        (crate::soc::SocFamily::Esp32C2, CpuFreqMhz::Mhz120) => {
+            (0x3 << 10, 1 << 10, 0x7, 1 | SYSTEM_PLL_FREQ_SEL, 40)
+        }
+        _ => return Err(ClockError::UnsupportedCpuFreq),
+    };
+    Ok(SocClockPlan {
+        clk_sel_mask,
+        clk_sel_val,
+        cpu_conf_mask,
+        cpu_conf_val,
+        apb_mhz,
+    })
 }
 
-const fn gen34_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
-    match family {
-        crate::soc::SocFamily::Esp32C5 => SocClockPlan {
-            clk_sel_mask: 0x3 << 16,
-            clk_sel_val: if matches!(cpu, CpuFreqMhz::Mhz240) {
-                3 << 16
-            } else {
-                2 << 16
-            },
-            cpu_conf_mask: 0xFF,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
-                1
-            } else {
-                0
-            },
-            apb_mhz: 80,
-        },
-        crate::soc::SocFamily::Esp32C6 => SocClockPlan {
-            clk_sel_mask: 0x3 << 16,
-            clk_sel_val: 1 << 16,
-            cpu_conf_mask: 0xFF << 8,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz80) {
-                1 << 8
-            } else {
-                0
-            },
-            apb_mhz: 80,
-        },
-        crate::soc::SocFamily::Esp32H2 => SocClockPlan {
-            clk_sel_mask: 0x3 << 16,
-            clk_sel_val: 1 << 16,
-            cpu_conf_mask: 0xFF,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz48 | CpuFreqMhz::Mhz64) {
-                1
-            } else {
-                0
-            },
-            apb_mhz: 32,
-        },
-        _ => SocClockPlan {
-            clk_sel_mask: 0x3,
-            clk_sel_val: 1,
-            cpu_conf_mask: 0xFF << 5,
-            cpu_conf_val: if matches!(cpu, CpuFreqMhz::Mhz160) {
-                1 << 5
-            } else {
-                0
-            },
-            apb_mhz: 90,
-        },
-    }
+const fn gen34_cpu_clock_plan(
+    family: crate::soc::SocFamily,
+    cpu: CpuFreqMhz,
+) -> Result<SocClockPlan, ClockError> {
+    let (clk_sel_mask, clk_sel_val, cpu_conf_mask, cpu_conf_val, apb_mhz) = match (family, cpu) {
+        (crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz80) => (0x3 << 16, 2 << 16, 0xFF, 1, 80),
+        (crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz160) => (0x3 << 16, 2 << 16, 0xFF, 0, 80),
+        (crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz240) => (0x3 << 16, 3 << 16, 0xFF, 0, 80),
+        (crate::soc::SocFamily::Esp32C6, CpuFreqMhz::Mhz80) => {
+            (0x3 << 16, 1 << 16, 0xFF << 8, 1 << 8, 80)
+        }
+        (crate::soc::SocFamily::Esp32C6, CpuFreqMhz::Mhz160) => {
+            (0x3 << 16, 1 << 16, 0xFF << 8, 0, 80)
+        }
+        (crate::soc::SocFamily::Esp32H2, CpuFreqMhz::Mhz48) => (0x3 << 16, 1 << 16, 0xFF, 1, 32),
+        (crate::soc::SocFamily::Esp32H2, CpuFreqMhz::Mhz96) => (0x3 << 16, 1 << 16, 0xFF, 0, 32),
+        (crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz90) => (0x3, 1, 0xFF << 5, 3 << 5, 90),
+        (crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz360) => (0x3, 1, 0xFF << 5, 0, 90),
+        _ => return Err(ClockError::UnsupportedCpuFreq),
+    };
+    Ok(SocClockPlan {
+        clk_sel_mask,
+        clk_sel_val,
+        cpu_conf_mask,
+        cpu_conf_val,
+        apb_mhz,
+    })
 }
 
 /// Computes the verified per-SoC clock source and CPU divider encoding
 /// (`periph_regs_v55.md` §4B) for `family` and `cpu`.
-#[must_use]
-pub const fn soc_cpu_clock_plan(family: crate::soc::SocFamily, cpu: CpuFreqMhz) -> SocClockPlan {
+///
+/// # Errors
+/// Returns [`ClockError::UnsupportedCpuFreq`] if `cpu` is not a supported PLL
+/// CPU frequency for `family`.
+pub const fn soc_cpu_clock_plan(
+    family: crate::soc::SocFamily,
+    cpu: CpuFreqMhz,
+) -> Result<SocClockPlan, ClockError> {
     match family {
         crate::soc::SocFamily::Esp32
         | crate::soc::SocFamily::Esp32S2
@@ -1694,7 +1698,8 @@ fn apply_esp32_bbpll_i2c(cfg: Esp32BbpllConfig) {
 /// calibration for `soc`.
 ///
 /// # Errors
-/// Returns `ClockError` if XTAL frequency estimation fails.
+/// Returns `ClockError` if XTAL frequency estimation fails or the target CPU
+/// frequency is unsupported for `soc`.
 pub fn configure_system_clocks_for_soc<K: ClockMmio, W: crate::wdt::WdtMmio>(
     clk: &mut K,
     wdt: &mut W,
@@ -1707,7 +1712,7 @@ pub fn configure_system_clocks_for_soc<K: ClockMmio, W: crate::wdt::WdtMmio>(
     } else {
         max_cpu
     };
-    let plan = soc_cpu_clock_plan(soc.family, cpu);
+    let plan = soc_cpu_clock_plan(soc.family, cpu)?;
     let xtal_switch = switch_cpu_to_xtal_if_pll_mmio(clk);
     if xtal_switch.switched_from_pll {
         rom_update_cpu_freq(xtal as u32);
@@ -1716,7 +1721,7 @@ pub fn configure_system_clocks_for_soc<K: ClockMmio, W: crate::wdt::WdtMmio>(
         bbpll_clear_pd_mmio(wdt);
         bbpll_set_dbias_240m_mmio(clk);
         let bbpll_cfg =
-            esp32_bbpll_config(bbpll_freq_for_cpu(cpu), xtal).ok_or(ClockError::XtalOutOfRange)?;
+            esp32_bbpll_config(bbpll_freq_for_cpu(cpu)?, xtal).ok_or(ClockError::XtalOutOfRange)?;
         apply_esp32_bbpll_i2c(bbpll_cfg);
     }
     let cpu_conf = clk.read_u32(ClockReadReg::DportCpuPerConf);
@@ -3493,15 +3498,18 @@ mod tests {
         );
 
         // Multi-SoC §4B plans:
-        let s3 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32S3, CpuFreqMhz::Mhz240);
+        let s3 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32S3, CpuFreqMhz::Mhz240)
+            .expect("s3 240mhz plan");
         assert_eq!(s3.clk_sel_val, 1 << 10);
         assert_eq!(s3.cpu_conf_val, 2 | (1 << 2));
 
-        let c5 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz240);
+        let c5 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32C5, CpuFreqMhz::Mhz240)
+            .expect("c5 240mhz plan");
         assert_eq!(c5.clk_sel_val, 3 << 16);
         assert_eq!(c5.cpu_conf_val, 0);
 
-        let p4 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz360);
+        let p4 = soc_cpu_clock_plan(crate::soc::SocFamily::Esp32P4, CpuFreqMhz::Mhz360)
+            .expect("p4 360mhz plan");
         assert_eq!(p4.clk_sel_val, 1);
         assert_eq!(p4.cpu_conf_mask, 0xFF << 5);
 
@@ -3571,5 +3579,114 @@ mod tests {
                 prof.name
             );
         }
+    }
+
+    #[test]
+    fn test_bbpll_freq_for_cpu_validates_esp32_frequencies() {
+        assert_eq!(
+            bbpll_freq_for_cpu(CpuFreqMhz::Mhz80),
+            Ok(BbpllFreqMhz::Mhz320)
+        );
+        assert_eq!(
+            bbpll_freq_for_cpu(CpuFreqMhz::Mhz160),
+            Ok(BbpllFreqMhz::Mhz320)
+        );
+        assert_eq!(
+            bbpll_freq_for_cpu(CpuFreqMhz::Mhz240),
+            Ok(BbpllFreqMhz::Mhz480)
+        );
+        for unsupported in [
+            CpuFreqMhz::Mhz48,
+            CpuFreqMhz::Mhz64,
+            CpuFreqMhz::Mhz90,
+            CpuFreqMhz::Mhz96,
+            CpuFreqMhz::Mhz120,
+            CpuFreqMhz::Mhz360,
+            CpuFreqMhz::Mhz400,
+        ] {
+            assert_eq!(
+                bbpll_freq_for_cpu(unsupported),
+                Err(ClockError::UnsupportedCpuFreq),
+                "unexpected bbpll acceptance for {unsupported:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_soc_cpu_clock_plan_all_90_pairs_and_dividers() {
+        use crate::soc::SocFamily;
+
+        const ALL_FREQS: [CpuFreqMhz; 10] = [
+            CpuFreqMhz::Mhz48,
+            CpuFreqMhz::Mhz64,
+            CpuFreqMhz::Mhz80,
+            CpuFreqMhz::Mhz90,
+            CpuFreqMhz::Mhz96,
+            CpuFreqMhz::Mhz120,
+            CpuFreqMhz::Mhz160,
+            CpuFreqMhz::Mhz240,
+            CpuFreqMhz::Mhz360,
+            CpuFreqMhz::Mhz400,
+        ];
+
+        for prof in &crate::soc::ALL_SOC_PROFILES {
+            let max_freq = soc_max_cpu_freq(prof.family);
+            assert!(
+                soc_cpu_clock_plan(prof.family, max_freq).is_ok(),
+                "max freq {max_freq:?} must be valid for {}",
+                prof.name
+            );
+
+            for freq in ALL_FREQS {
+                let actual = soc_cpu_clock_plan(prof.family, freq);
+                let expected: Result<(u32, u32, u32), ClockError> = match (prof.family, freq) {
+                    (SocFamily::Esp32, CpuFreqMhz::Mhz80) => Ok((0x3, DPORT_CPUPERIOD_80M, 80)),
+                    (SocFamily::Esp32, CpuFreqMhz::Mhz160) => Ok((0x3, DPORT_CPUPERIOD_160M, 80)),
+                    (SocFamily::Esp32, CpuFreqMhz::Mhz240) => Ok((0x3, DPORT_CPUPERIOD_240M, 80)),
+                    (SocFamily::Esp32S2 | SocFamily::Esp32S3, CpuFreqMhz::Mhz80) => {
+                        Ok((0x7, 4, 80))
+                    }
+                    (SocFamily::Esp32S2 | SocFamily::Esp32S3, CpuFreqMhz::Mhz160) => {
+                        Ok((0x7, 5, 80))
+                    }
+                    (SocFamily::Esp32S2 | SocFamily::Esp32S3, CpuFreqMhz::Mhz240) => {
+                        Ok((0x7, 6, 80))
+                    }
+                    (SocFamily::Esp32C2, CpuFreqMhz::Mhz80) => Ok((0x7, 4, 40)),
+                    (SocFamily::Esp32C2, CpuFreqMhz::Mhz120) => Ok((0x7, 5, 40)),
+                    (SocFamily::Esp32C3, CpuFreqMhz::Mhz80) => Ok((0x7, 4, 80)),
+                    (SocFamily::Esp32C3, CpuFreqMhz::Mhz160) => Ok((0x7, 5, 80)),
+                    (SocFamily::Esp32C5, CpuFreqMhz::Mhz80) => Ok((0xFF, 1, 80)),
+                    (SocFamily::Esp32C5, CpuFreqMhz::Mhz160) => Ok((0xFF, 0, 80)),
+                    (SocFamily::Esp32C5, CpuFreqMhz::Mhz240) => Ok((0xFF, 0, 80)),
+                    (SocFamily::Esp32C6, CpuFreqMhz::Mhz80) => Ok((0xFF << 8, 1 << 8, 80)),
+                    (SocFamily::Esp32C6, CpuFreqMhz::Mhz160) => Ok((0xFF << 8, 0, 80)),
+                    (SocFamily::Esp32H2, CpuFreqMhz::Mhz48) => Ok((0xFF, 1, 32)),
+                    (SocFamily::Esp32H2, CpuFreqMhz::Mhz96) => Ok((0xFF, 0, 32)),
+                    (SocFamily::Esp32P4, CpuFreqMhz::Mhz90) => Ok((0xFF << 5, 3 << 5, 90)),
+                    (SocFamily::Esp32P4, CpuFreqMhz::Mhz360) => Ok((0xFF << 5, 0, 90)),
+                    _ => Err(ClockError::UnsupportedCpuFreq),
+                };
+                match expected {
+                    Ok((mask, conf_val, apb)) => {
+                        let plan = actual.expect("expected valid clock plan");
+                        assert_eq!(plan.cpu_conf_mask, mask, "{:?} {freq:?}", prof.family);
+                        assert_eq!(plan.cpu_conf_val, conf_val, "{:?} {freq:?}", prof.family);
+                        assert_eq!(plan.apb_mhz, apb, "{:?} {freq:?}", prof.family);
+                    }
+                    Err(err) => {
+                        assert_eq!(actual, Err(err), "{:?} {freq:?}", prof.family);
+                    }
+                }
+            }
+        }
+
+        // Verify C5 160 MHz vs 240 MHz PLL source selection:
+        let c5_80 = soc_cpu_clock_plan(SocFamily::Esp32C5, CpuFreqMhz::Mhz80).expect("c5 80");
+        let c5_160 = soc_cpu_clock_plan(SocFamily::Esp32C5, CpuFreqMhz::Mhz160).expect("c5 160");
+        let c5_240 = soc_cpu_clock_plan(SocFamily::Esp32C5, CpuFreqMhz::Mhz240).expect("c5 240");
+        assert_eq!(c5_80.clk_sel_val, 2 << 16);
+        assert_eq!(c5_160.clk_sel_val, 2 << 16);
+        assert_eq!(c5_240.clk_sel_val, 3 << 16);
     }
 }

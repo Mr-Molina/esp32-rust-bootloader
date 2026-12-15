@@ -20,16 +20,16 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::sha256::Sha256;
 
 /// ESP32 application image header magic byte (`0xE9`).
-pub const ESP_IMAGE_HEADER_MAGIC: u8 = 0xE9;
+const ESP_IMAGE_HEADER_MAGIC: u8 = 0xE9;
 /// Length of standard ESP32 image header in bytes.
-pub const ESP_IMAGE_HEADER_LEN: usize = 24;
+const ESP_IMAGE_HEADER_LEN: usize = 24;
 /// Length of standard ESP32 segment header in bytes.
-pub const ESP_SEGMENT_HEADER_LEN: usize = 8;
+const ESP_SEGMENT_HEADER_LEN: usize = 8;
 
 /// ELF machine code for Tensilica Xtensa (`EM_XTENSA`).
-pub const EM_XTENSA: u16 = 94;
+const EM_XTENSA: u16 = 94;
 /// ELF machine code for RISC-V (`EM_RISCV`).
-pub const EM_RISCV: u16 = 243;
+const EM_RISCV: u16 = 243;
 
 /// Supported ESP-IDF v5.5 target `SoCs`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -151,6 +151,7 @@ impl ChipTarget {
     }
 
     /// Returns the bootloader SPI flash offset.
+    #[cfg(test)]
     #[must_use]
     pub const fn bootloader_flash_offset(self) -> u32 {
         match self {
@@ -248,13 +249,12 @@ pub const SHT_NOBITS: u32 = 8;
 
 /// Minimum allowed ESP32 2nd-stage bootloader `.bin` size in bytes.
 pub const BOOTLOADER_MIN_BYTES: usize = 2_048;
-/// Maximum allowed ESP32 2nd-stage bootloader `.bin` size (`0x7000` bytes).
-pub const BOOTLOADER_MAX_BYTES: usize = 28_672;
 
 const ELF_EHDR_SIZE: usize = 52;
 const ELF_PHDR_SIZE: usize = 32;
 const ELF_SHDR_SIZE: usize = 40;
 const ESP_FLASH_MODE_DIO: u8 = 0x02;
+#[cfg(test)]
 const ESP_FLASH_SPI_40MHZ_4MB: u8 = 0x20;
 const ESP_WP_PIN_DISABLED: u8 = 0xEE;
 const ESP_MAX_CHIP_REV_V3_99: u16 = 399;
@@ -2471,14 +2471,17 @@ fn validate_non_overlapping_pt_load(segments: &[PtLoad<'_>]) -> Result<(), Strin
 
 /// ESP32 2nd-stage bootloader IRAM window (`iram_seg` in the crate's
 /// `build.rs`).
+#[cfg(test)]
 pub const BOOTLOADER_IRAM: std::ops::Range<u32> = 0x4007_8000..0x4008_0000;
 /// Lowest DRAM address reserved for the bootloader stack (`_stack_bottom` in
 /// `build.rs`).
+#[cfg(test)]
 pub const BOOTLOADER_STACK_BOTTOM: u32 = 0x3FFF_5FF0;
 /// ESP32 2nd-stage bootloader DRAM window (`dram_seg` in the crate's
 /// `build.rs`:
 /// reserves `0x3FFF_0000..0x3FFF_0030` below and the stack
 /// `0x3FFF_5FF0..0x3FFF_8000` above).
+#[cfg(test)]
 pub const BOOTLOADER_DRAM: std::ops::Range<u32> = 0x3FFF_0030..BOOTLOADER_STACK_BOTTOM;
 
 fn padded_len(len: usize) -> Result<usize, String> {
@@ -2734,6 +2737,7 @@ pub fn pack_esp_bootloader_bin_for_chip(
 /// unaligned, outside the bootloader IRAM/DRAM windows, or overlaps another
 /// (after 4-byte padding), or the entry point is not in an executable IRAM
 /// segment.
+#[cfg(test)]
 pub fn pack_esp_bootloader_bin(elf_bytes: &[u8]) -> Result<Vec<u8>, String> {
     pack_esp_bootloader_bin_for_chip(
         elf_bytes,

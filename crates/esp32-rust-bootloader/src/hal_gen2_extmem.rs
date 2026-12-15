@@ -17,6 +17,9 @@ use crate::mmu_jump::write_ram_aligned_32;
 use crate::mmu_jump::BootJumpError;
 use crate::mmu_jump::CacheMaskControl;
 use crate::mmu_jump::RamSink;
+use crate::rom_boundary::encode_mmu_entry;
+use crate::rom_boundary::mmu_layout_for_soc;
+use crate::rom_boundary::mmu_slot_index_for_soc;
 use crate::soc::ensure;
 use crate::soc::HalGeneration;
 use crate::soc::SocFamily;
@@ -172,6 +175,102 @@ fn validated_gen2_base(family: SocFamily, base: u32) -> Result<u32, &'static str
     };
     ensure(in_aperture, "gen2 mmio base outside aperture")?;
     Ok(base)
+}
+
+fn validate_gen2_xip_vaddr(
+    profile: &SocProfile,
+    vaddr: u32,
+    pages: u32,
+) -> Result<(u32, u32, u32, u32), &'static str> {
+    ensure(
+        profile.hal_gen == HalGeneration::Gen2Extmem
+            && matches!(
+                profile.family,
+                SocFamily::Esp32S2 | SocFamily::Esp32S3 | SocFamily::Esp32C2 | SocFamily::Esp32C3
+            ),
+        "unsupported gen2 mmu profile",
+    )?;
+    let page_size = profile.mmu_page_size;
+    ensure(
+        page_size != 0 && page_size.is_power_of_two() && pages > 0,
+        "invalid mmu page parameters",
+    )?;
+    ensure(vaddr.is_multiple_of(page_size), "unaligned mmu vaddr")?;
+    let span_bytes = pages.checked_mul(page_size).ok_or("mmu span overflow")?;
+    let vaddr_end = vaddr.checked_add(span_bytes).ok_or("mmu vaddr overflow")?;
+    let within_data_xip =
+        profile.drom0_start != 0 && vaddr >= profile.drom0_start && vaddr_end <= profile.drom0_end;
+    let within_inst_xip =
+        profile.irom0_start != 0 && vaddr >= profile.irom0_start && vaddr_end <= profile.irom0_end;
+    ensure(
+        within_data_xip || within_inst_xip,
+        "vaddr outside XIP window",
+    )?;
+    let layout = mmu_layout_for_soc(profile.family);
+    let slot_base = mmu_slot_index_for_soc(profile, vaddr).ok_or("vaddr outside soc mmu slots")?;
+    let slot_end = slot_base.checked_add(pages).ok_or("mmu slot overflow")?;
+    ensure(slot_end <= layout.entries, "mmu slot exceeds table")?;
+    Ok((span_bytes, slot_base, layout.entries, layout.valid_val_mask))
+}
+
+fn validate_gen2_flash_pages(
+    profile: &SocProfile,
+    paddr: u32,
+    pages: u32,
+    span_bytes: u32,
+    valid_val_mask: u32,
+) -> Result<u32, &'static str> {
+    let page_size = profile.mmu_page_size;
+    ensure(
+        page_size != 0
+            && page_size.is_power_of_two()
+            && pages > 0
+            && span_bytes > 0
+            && valid_val_mask != 0,
+        "invalid mmu flash parameters",
+    )?;
+    ensure(paddr.is_multiple_of(page_size), "unaligned mmu paddr")?;
+    let paddr_end = paddr.checked_add(span_bytes).ok_or("mmu paddr overflow")?;
+    ensure(
+        profile.max_xip_flash_bytes != 0
+            && profile.max_xip_flash_bytes.is_multiple_of(page_size)
+            && paddr_end <= profile.max_xip_flash_bytes,
+        "paddr exceeds max_xip_flash_bytes",
+    )?;
+    let phys_page = paddr / page_size;
+    let max_flash_pages = profile.max_xip_flash_bytes / page_size;
+    let phys_page_end = phys_page
+        .checked_add(pages)
+        .ok_or("mmu phys_page overflow")?;
+    ensure(
+        phys_page_end <= max_flash_pages,
+        "phys_page exceeds max XIP flash pages",
+    )?;
+    let last_phys_page = phys_page_end
+        .checked_sub(1)
+        .ok_or("mmu phys_page underflow")?;
+    ensure(
+        (last_phys_page & !valid_val_mask) == 0,
+        "phys_page exceeds hardware page mask",
+    )?;
+    Ok(phys_page)
+}
+
+fn validated_gen2_mmu_table(profile: &SocProfile, entries: u32) -> Result<u32, &'static str> {
+    ensure(profile.cache_mmu_base != 0, "invalid cache_mmu_base")?;
+    ensure(entries > 0, "invalid mmu table entries")?;
+    let mmu_table = if profile.mmu_table_base != 0 {
+        validated_gen2_base(profile.family, profile.mmu_table_base)?
+    } else {
+        checked_gen2_offset(profile.family, profile.cache_mmu_base, 0x1000)?
+    };
+    let last_off = entries
+        .checked_sub(1)
+        .and_then(|idx| idx.checked_mul(4))
+        .ok_or("mmu table size overflow")?;
+    let last_addr = checked_gen2_offset(profile.family, mmu_table, last_off)?;
+    ensure(last_addr >= mmu_table, "mmu table address wrapped")?;
+    Ok(mmu_table)
 }
 
 fn checked_gen2_offset(family: SocFamily, base: u32, offset: u32) -> Result<u32, &'static str> {
@@ -579,8 +678,10 @@ impl<B: Gen2MmioBus> Gen2ExtmemHal<B> {
     /// Maps `pages` MMU entries in `EXTMEM` with per-SoC target/valid bits.
     ///
     /// # Errors
-    /// Returns an error if `pages` is zero or exceeds `512`, or if addresses
-    /// are not aligned to `mmu_page_size`.
+    /// Returns an error if `pages` is zero or exceeds the per-SoC MMU table
+    /// capacity, if `vaddr` or `paddr` is unaligned or outside the `SoC` XIP/flash
+    /// bounds, if a physical page exceeds the hardware page mask, or if MMU
+    /// address arithmetic overflows.
     pub fn map_cache_window(
         &mut self,
         vaddr: u32,
@@ -589,34 +690,28 @@ impl<B: Gen2MmioBus> Gen2ExtmemHal<B> {
     ) -> Result<(), &'static str> {
         const MAX_GEN2_PAGES: u32 = 512;
         ensure(pages > 0 && pages <= MAX_GEN2_PAGES, "invalid mmu pages")?;
-        ensure(self.profile.mmu_page_size != 0, "invalid mmu_page_size")?;
-        ensure(self.profile.cache_mmu_base != 0, "invalid cache_mmu_base")?;
-        ensure(
-            vaddr.is_multiple_of(self.profile.mmu_page_size)
-                && paddr.is_multiple_of(self.profile.mmu_page_size),
-            "unaligned mmu address",
-        )?;
-        let mmu_table = if self.profile.mmu_table_base != 0 {
-            self.profile.mmu_table_base
-        } else {
-            self.profile.cache_mmu_base + 0x1000
-        };
-        let flash_bit = if self.profile.family == SocFamily::Esp32S2 {
-            1u32 << 15
-        } else {
-            0
-        };
-        let slot_base = (vaddr / self.profile.mmu_page_size) & 0x1FF;
-        let phys_page = paddr / self.profile.mmu_page_size;
+        let (span_bytes, slot_base, entries, valid_val_mask) =
+            validate_gen2_xip_vaddr(&self.profile, vaddr, pages)?;
+        let phys_page =
+            validate_gen2_flash_pages(&self.profile, paddr, pages, span_bytes, valid_val_mask)?;
+        let mmu_table = validated_gen2_mmu_table(&self.profile, entries)?;
+        let mut mapped = 0u32;
         for idx in 0..MAX_GEN2_PAGES {
             if idx >= pages {
                 break;
             }
-            self.bus.write_u32(
-                mmu_table + (slot_base + idx) * 4,
-                flash_bit | (phys_page + idx),
-            );
+            let slot_off = slot_base
+                .checked_add(idx)
+                .and_then(|slot| slot.checked_mul(4))
+                .ok_or("mmu slot offset overflow")?;
+            let entry_addr = checked_gen2_offset(self.profile.family, mmu_table, slot_off)?;
+            let cur_page = phys_page.checked_add(idx).ok_or("mmu phys_page overflow")?;
+            let entry_val = encode_mmu_entry(self.profile.family, cur_page)
+                .map_err(|_| "phys_page exceeds hardware page mask")?;
+            self.bus.write_u32(entry_addr, entry_val);
+            mapped = idx.checked_add(1).ok_or("mmu page count overflow")?;
         }
+        ensure(mapped == pages, "mmu window mapping incomplete")?;
         Ok(())
     }
 
@@ -1336,5 +1431,122 @@ mod tests {
             gen2_spi_iomux_addr(&bad_iomux, u32::MAX, u32::MAX, 10),
             None
         );
+    }
+
+    struct RecordingGen2Bus<const N: usize> {
+        writes: [(u32, u32); N],
+        total: usize,
+    }
+
+    impl<const N: usize> RecordingGen2Bus<N> {
+        fn new() -> Self {
+            Self {
+                writes: [(0, 0); N],
+                total: 0,
+            }
+        }
+    }
+
+    impl<const N: usize> Gen2MmioBus for RecordingGen2Bus<N> {
+        fn read_u32(&self, _addr: u32) -> u32 {
+            0
+        }
+
+        fn write_u32(&mut self, addr: u32, val: u32) {
+            if self.total < N {
+                self.writes[self.total] = (addr, val);
+            }
+            self.total += 1;
+        }
+    }
+
+    #[test]
+    fn gen2_map_cache_window_maps_valid_per_soc_slots_and_entries() {
+        let mut s2 = Gen2ExtmemHal::new(RecordingGen2Bus::<8>::new(), ESP32S2_PROFILE).expect("s2");
+        s2.map_cache_window(0x3F00_0000, 0x0002_0000, 2)
+            .expect("s2 drom0");
+        s2.map_cache_window(0x4008_0000, 0x0000_0000, 2)
+            .expect("s2 irom0");
+        let s2_bus = s2.into_bus();
+        assert_eq!(s2_bus.total, 4);
+        assert_eq!(s2_bus.writes[0], (0x6180_1000 + 192 * 4, (1 << 15) | 2));
+        assert_eq!(s2_bus.writes[1], (0x6180_1000 + 193 * 4, (1 << 15) | 3));
+        assert_eq!(s2_bus.writes[2], (0x6180_1000 + 8 * 4, 1 << 15));
+        assert_eq!(s2_bus.writes[3], (0x6180_1000 + 9 * 4, (1 << 15) | 1));
+
+        let mut s3 = Gen2ExtmemHal::new(RecordingGen2Bus::<4>::new(), ESP32S3_PROFILE).expect("s3");
+        s3.map_cache_window(0x4200_0000, 0x0000_0000, 512)
+            .expect("s3 full 512");
+        let s3_bus = s3.into_bus();
+        assert_eq!(s3_bus.total, 512);
+        assert_eq!(s3_bus.writes[0], (0x600C_5000, 0));
+        assert_eq!(s3_bus.writes[1], (0x600C_5004, 1));
+
+        let mut c2 = Gen2ExtmemHal::new(RecordingGen2Bus::<4>::new(), ESP32C2_PROFILE).expect("c2");
+        c2.map_cache_window(0x3C00_0000, 0x0000_0000, 64)
+            .expect("c2 full 64");
+        let c2_bus = c2.into_bus();
+        assert_eq!(c2_bus.total, 64);
+        assert_eq!(c2_bus.writes[0], (0x600C_5000, 0));
+
+        let mut c3 = Gen2ExtmemHal::new(RecordingGen2Bus::<4>::new(), ESP32C3_PROFILE).expect("c3");
+        c3.map_cache_window(0x4200_0000, 0x0000_0000, 128)
+            .expect("c3 full 128");
+        let c3_bus = c3.into_bus();
+        assert_eq!(c3_bus.total, 128);
+        assert_eq!(c3_bus.writes[0], (0x600C_5000, 0));
+    }
+
+    #[test]
+    fn gen2_map_cache_window_rejects_slot_xip_flash_mask_and_overflow_bounds() {
+        for (prof, vaddr_last, over_pages, flash_limit) in [
+            (ESP32C2_PROFILE, 0x3C3F_0000, 65, 4 * 1024 * 1024),
+            (ESP32C3_PROFILE, 0x3C7F_0000, 129, 8 * 1024 * 1024),
+            (ESP32S2_PROFILE, 0x3F3F_0000, 385, 16 * 1024 * 1024),
+            (ESP32S3_PROFILE, 0x43FF_0000, 513, 64 * 1024 * 1024),
+        ] {
+            let mut hal = Gen2ExtmemHal::new(RecordingGen2Bus::<4>::new(), prof).expect("gen2");
+            assert!(hal.map_cache_window(prof.drom0_start, 0, 0).is_err());
+            assert!(hal
+                .map_cache_window(prof.drom0_start, 0, over_pages)
+                .is_err());
+            assert!(hal.map_cache_window(vaddr_last, 0, 2).is_err());
+            assert!(hal.map_cache_window(prof.drom0_start + 4, 0, 1).is_err());
+            assert!(hal.map_cache_window(prof.drom0_start, 4, 1).is_err());
+            assert!(hal
+                .map_cache_window(prof.drom0_start, flash_limit, 1)
+                .is_err());
+            assert!(hal
+                .map_cache_window(prof.drom0_start, flash_limit - prof.mmu_page_size, 2)
+                .is_err());
+            assert!(hal.map_cache_window(0x3F80_0000, 0, 1).is_err());
+            assert!(hal.map_cache_window(0, 0, 1).is_err());
+            assert_eq!(hal.into_bus().total, 0);
+        }
+
+        // Enlarged XIP/flash bounds must still fail per-SoC MMU slot count and valid_val_mask.
+        let mut c2_wide = ESP32C2_PROFILE;
+        c2_wide.drom0_end = 0x3C80_0000;
+        c2_wide.max_xip_flash_bytes = 8 * 1024 * 1024;
+        let mut c2_hal = Gen2ExtmemHal::new(RecordingGen2Bus::<4>::new(), c2_wide).expect("c2");
+        assert!(c2_hal.map_cache_window(0x3C3F_0000, 0, 2).is_err());
+        assert!(c2_hal
+            .map_cache_window(0x3C00_0000, 0x0040_0000, 1)
+            .is_err());
+        assert_eq!(c2_hal.into_bus().total, 0);
+
+        // Unaligned/overflowing table base or page size must be rejected cleanly.
+        let mut bad_table = ESP32S3_PROFILE;
+        bad_table.mmu_table_base = 0x600F_FFFC;
+        let mut bad_hal = Gen2ExtmemHal::new(RecordingGen2Bus::<4>::new(), bad_table).expect("s3");
+        assert!(bad_hal.map_cache_window(0x4200_0000, 0, 1).is_err());
+        assert_eq!(bad_hal.into_bus().total, 0);
+
+        let mut bad_page = ESP32S3_PROFILE;
+        bad_page.mmu_page_size = 48_000;
+        let mut bad_page_hal =
+            Gen2ExtmemHal::new(RecordingGen2Bus::<4>::new(), bad_page).expect("s3");
+        assert!(bad_page_hal.map_cache_window(0x4200_0000, 0, 1).is_err());
+        assert_eq!(bad_page_hal.into_bus().total, 0);
     }
 }

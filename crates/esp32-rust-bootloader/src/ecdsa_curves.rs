@@ -508,6 +508,15 @@ fn verify_ecdsa_generic<const W: usize>(
 }
 
 /// Pure-Rust NIST P-192 (`secp192r1`) ECDSA verifier (`6` x `32`-bit limbs).
+///
+/// # Security Notice
+///
+/// NIST P-192 provides ~96-bit security strength and is disallowed for new
+/// signature generation under NIST SP 800-131A Rev. 2 and FIPS 186-5 (legacy
+/// verification only). This type is retained solely for legacy ESP-IDF
+/// hardware ECDSA parity on ESP32-C2/C6/H2; prefer NIST P-256
+/// ([`crate::secure_boot::SoftwareEcdsaP256`]) or NIST P-384
+/// ([`SoftwareEcdsaP384`]) for new secure boot deployments.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct SoftwareEcdsaP192;
 
@@ -517,6 +526,12 @@ impl SoftwareEcdsaP192 {
     /// Expects big-endian byte order for `pubkey` (`Qx[24] || Qy[24]`),
     /// `digest` (big-endian SHA-256 truncated to its leftmost `24` bytes per
     /// FIPS 186-4 / RFC 6979), and `sig` (`r[24] || s[24]`).
+    ///
+    /// # Security Notice
+    ///
+    /// NIST P-192 is retained only for legacy ESP-IDF hardware parity
+    /// (NIST SP 800-131A Rev. 2 / FIPS 186-5 legacy verification). Prefer
+    /// NIST P-256 or P-384 for new secure boot deployments.
     ///
     /// # Errors
     ///

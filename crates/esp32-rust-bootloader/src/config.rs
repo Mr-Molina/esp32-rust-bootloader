@@ -14,7 +14,8 @@ pub const MAX_ERASE_LABELS: usize = 8;
 /// Error returned when validating a `BootCompileConfig` at runtime or in tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
-    /// Partition offset is unaligned or outside `[boot + 0x2000, 0x20000]`.
+    /// Partition or boot offset is unaligned or `part_offset` is outside
+    /// `[boot + 0x2000 + journal, 0x20000]`.
     InvalidPartOffset,
     /// Erase label count exceeds `MAX_ERASE_LABELS`.
     TooManyEraseLabels,
@@ -182,8 +183,9 @@ impl BootCompileConfig {
     /// Validates configuration invariants against `boot_offset`.
     ///
     /// # Errors
-    /// Returns [`ConfigError::InvalidPartOffset`] if `part_offset` is unaligned
-    /// or outside `[boot_offset + 0x2000, 0x20000]`,
+    /// Returns [`ConfigError::InvalidPartOffset`] if `boot_offset` or
+    /// `part_offset` is unaligned or `part_offset` is outside
+    /// `[boot_offset + 0x2000 + active_journal_sectors() * 0x1000, 0x20000]`,
     /// [`ConfigError::TooManyEraseLabels`] if `erase_label_count` exceeds
     /// [`MAX_ERASE_LABELS`], [`ConfigError::EmptyEraseLabel`] if any active
     /// entry in `erase_labels` is empty, [`ConfigError::InvalidHoldTime`] if
@@ -197,7 +199,16 @@ impl BootCompileConfig {
     pub fn validate(&self, boot_offset: u32) -> Result<(), ConfigError> {
         const MIN_UART_BAUD: u32 = 9_600;
         const MAX_UART_BAUD: u32 = 5_000_000;
-        let min_offset = boot_offset.saturating_add(0x2000);
+        const MIN_BOOTLOADER_FLASH_BUDGET: u32 = 0x2000;
+        ensure(
+            boot_offset.is_multiple_of(PART_OFFSET_ALIGN),
+            ConfigError::InvalidPartOffset,
+        )?;
+        let journal_bytes = u32::from(active_journal_sectors()) * PART_OFFSET_ALIGN;
+        let min_offset = boot_offset
+            .checked_add(MIN_BOOTLOADER_FLASH_BUDGET)
+            .and_then(|offset| offset.checked_add(journal_bytes))
+            .ok_or(ConfigError::InvalidPartOffset)?;
         ensure(
             self.part_offset.is_multiple_of(PART_OFFSET_ALIGN),
             ConfigError::InvalidPartOffset,
@@ -324,6 +335,22 @@ mod tests {
     fn validate_rejects_bad_offset_labels_and_uart() {
         let mut cfg = ACTIVE_BOOT_CONFIG;
         cfg.part_offset = 0x8500;
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidPartOffset));
+
+        cfg = ACTIVE_BOOT_CONFIG;
+        assert_eq!(cfg.validate(0x1500), Err(ConfigError::InvalidPartOffset));
+        assert_eq!(
+            cfg.validate(0xFFFF_F000),
+            Err(ConfigError::InvalidPartOffset)
+        );
+
+        let min_offset = 0x1000 + 0x2000 + u32::from(active_journal_sectors()) * PART_OFFSET_ALIGN;
+        cfg = ACTIVE_BOOT_CONFIG;
+        cfg.part_offset = min_offset - PART_OFFSET_ALIGN;
+        assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidPartOffset));
+        cfg.part_offset = min_offset;
+        assert_eq!(cfg.validate(0x1000), Ok(()));
+        cfg.part_offset = MAX_PART_OFFSET + PART_OFFSET_ALIGN;
         assert_eq!(cfg.validate(0x1000), Err(ConfigError::InvalidPartOffset));
 
         cfg = ACTIVE_BOOT_CONFIG;

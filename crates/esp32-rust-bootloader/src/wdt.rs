@@ -672,6 +672,47 @@ pub fn sw_reset_and_halt<M: WdtMmio>(mmio: &mut M) -> ! {
     }
 }
 
+/// Validates and resolves the physical MMIO address for `reg` on Generation 1
+/// or Generation 2 Xtensa `SoCs`, rejecting RISC-V and unsupported generations.
+fn resolve_xtensa_wdt_addr(soc: &crate::soc::SocProfile, reg: WdtReg) -> Result<u32, &'static str> {
+    crate::soc::ensure(
+        soc.arch == crate::soc::ArchKind::Xtensa,
+        "non-xtensa SoC cannot use XtensaWdtMmio",
+    )?;
+    crate::soc::ensure(
+        soc.rtc_cntl_base != 0 && soc.timg0_base != 0,
+        "missing WDT peripheral base",
+    )?;
+    let addr = match soc.hal_gen {
+        crate::soc::HalGeneration::Gen1Esp32 => reg.addr(),
+        crate::soc::HalGeneration::Gen2Extmem => {
+            crate::hal_gen2_extmem::wdt_reg_addr_for_soc(soc, reg)
+                .ok_or("unsupported Gen2 WdtReg")?
+        }
+        crate::soc::HalGeneration::Gen3PmuLp | crate::soc::HalGeneration::Gen4P4 => {
+            return Err("unsupported HAL generation for XtensaWdtMmio");
+        }
+    };
+    crate::soc::ensure(addr != 0, "null WDT MMIO address")?;
+    crate::soc::ensure(addr.trailing_zeros() >= 2, "unaligned WDT MMIO address")?;
+    Ok(addr)
+}
+
+/// Returns the verified 4-byte-aligned physical MMIO address for `reg` on
+/// Generation 1/2 Xtensa `SoCs`, or `None` on RISC-V or unsupported
+/// generations/registers.
+#[must_use]
+pub fn xtensa_wdt_reg_addr_for_soc(soc: &crate::soc::SocProfile, reg: WdtReg) -> Option<u32> {
+    resolve_xtensa_wdt_addr(soc, reg).ok()
+}
+
+/// Returns `true` when `soc` is a Generation 1 or Generation 2 Xtensa `SoC`
+/// permitted to claim [`XtensaWdtMmio`].
+#[must_use]
+pub fn xtensa_wdt_take_allowed(soc: &crate::soc::SocProfile) -> bool {
+    resolve_xtensa_wdt_addr(soc, WdtReg::RtcCntlWdtConfig0).is_ok()
+}
+
 // DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
@@ -689,8 +730,8 @@ static XTENSA_WDT_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 // DEVIATION R8-8: Target arch gate for bare-metal WDT MMIO struct.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-/// Real hardware MMIO singleton accessor for target WDT, RTC, and APP CPU
-/// reset registers (`!Send + !Sync`).
+/// Real hardware MMIO singleton accessor for Generation 1/2 Xtensa WDT, RTC,
+/// and APP CPU reset registers (`!Send + !Sync`).
 #[derive(Debug)]
 pub struct XtensaWdtMmio {
     _private: (),
@@ -701,11 +742,16 @@ pub struct XtensaWdtMmio {
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl XtensaWdtMmio {
-    /// Claims exclusive ownership of the Xtensa WDT/RTC MMIO singleton.
+    /// Claims exclusive ownership of the Xtensa WDT/RTC MMIO singleton on
+    /// Generation 1/2 Xtensa `SoCs`.
     ///
-    /// Returns `None` if the singleton has already been claimed.
+    /// Returns `None` on RISC-V or unsupported generations, or if the singleton
+    /// has already been claimed.
     #[must_use]
     pub fn take() -> Option<Self> {
+        if !xtensa_wdt_take_allowed(&crate::soc::ACTIVE_SOC) {
+            return None;
+        }
         if crate::soc::claim_singleton(&XTENSA_WDT_MMIO_TAKEN) {
             Some(Self {
                 _private: (),
@@ -743,24 +789,32 @@ impl XtensaWdtMmio {
 impl WdtMmio for XtensaWdtMmio {
     #[inline]
     fn read_u32(&self, reg: WdtReg) -> u32 {
+        let Some(addr) = xtensa_wdt_reg_addr_for_soc(&crate::soc::ACTIVE_SOC, reg) else {
+            return 0;
+        };
         // DEVIATION R9-1: Volatile MMIO read of verified WDT/RTC register.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading hardware MMIO registers on physical Xtensa
         // SoC.
-        // SAFETY: `WdtReg` is a closed enum whose variants are verified at
-        // compile time to be non-null, 4-byte-aligned ESP32 MMIO registers.
-        unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
+        // SAFETY: `xtensa_wdt_reg_addr_for_soc` restricts access to Gen1/Gen2
+        // Xtensa SoCs and resolves `WdtReg` to a verified non-null,
+        // 4-byte-aligned physical MMIO address for `ACTIVE_SOC`.
+        unsafe { core::ptr::read_volatile(addr as *const u32) }
     }
 
     #[inline]
     fn write_u32(&mut self, reg: WdtReg, val: u32) {
+        let Some(addr) = xtensa_wdt_reg_addr_for_soc(&crate::soc::ACTIVE_SOC, reg) else {
+            return;
+        };
         // DEVIATION R9-1: Volatile MMIO write of verified WDT/RTC register.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Writing hardware MMIO registers on physical Xtensa
         // SoC.
-        // SAFETY: `WdtReg` is a closed enum whose variants are verified at
-        // compile time to be non-null, 4-byte-aligned ESP32 MMIO registers.
-        unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
+        // SAFETY: `xtensa_wdt_reg_addr_for_soc` restricts access to Gen1/Gen2
+        // Xtensa SoCs and resolves `WdtReg` to a verified non-null,
+        // 4-byte-aligned physical MMIO address for `ACTIVE_SOC`.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
     }
 }
 
@@ -1331,5 +1385,74 @@ mod tests {
                 "unexpected Gen1 WdtReg write on Gen4P4: {forbidden:?}"
             );
         }
+    }
+
+    #[test]
+    fn test_xtensa_wdt_gates_riscv_and_translates_gen1_gen2() {
+        assert!(xtensa_wdt_take_allowed(&crate::soc::ESP32_PROFILE));
+        assert!(xtensa_wdt_take_allowed(&crate::soc::ESP32S2_PROFILE));
+        assert!(xtensa_wdt_take_allowed(&crate::soc::ESP32S3_PROFILE));
+
+        for reg in WdtReg::ALL {
+            assert_eq!(
+                xtensa_wdt_reg_addr_for_soc(&crate::soc::ESP32_PROFILE, reg),
+                Some(reg.addr())
+            );
+
+            let s2_addr = xtensa_wdt_reg_addr_for_soc(&crate::soc::ESP32S2_PROFILE, reg);
+            assert_eq!(
+                s2_addr,
+                crate::hal_gen2_extmem::wdt_reg_addr_for_soc(&crate::soc::ESP32S2_PROFILE, reg)
+            );
+            if let Some(addr) = s2_addr {
+                assert_ne!(addr, reg.addr());
+            }
+
+            let s3_addr = xtensa_wdt_reg_addr_for_soc(&crate::soc::ESP32S3_PROFILE, reg);
+            assert_eq!(
+                s3_addr,
+                crate::hal_gen2_extmem::wdt_reg_addr_for_soc(&crate::soc::ESP32S3_PROFILE, reg)
+            );
+            if let Some(addr) = s3_addr {
+                assert_ne!(addr, reg.addr());
+            }
+        }
+
+        let riscv_profiles = [
+            &crate::soc::ESP32C2_PROFILE,
+            &crate::soc::ESP32C3_PROFILE,
+            &crate::soc::ESP32C5_PROFILE,
+            &crate::soc::ESP32C6_PROFILE,
+            &crate::soc::ESP32H2_PROFILE,
+            &crate::soc::ESP32P4_PROFILE,
+        ];
+        for soc in riscv_profiles {
+            assert!(
+                !xtensa_wdt_take_allowed(soc),
+                "RISC-V SoC {} must not claim XtensaWdtMmio",
+                soc.name
+            );
+            for reg in WdtReg::ALL {
+                assert_eq!(
+                    xtensa_wdt_reg_addr_for_soc(soc, reg),
+                    None,
+                    "RISC-V SoC {} must not resolve WdtReg::{:?}",
+                    soc.name,
+                    reg
+                );
+            }
+        }
+
+        let mut bad_gen = crate::soc::ESP32_PROFILE;
+        bad_gen.hal_gen = crate::soc::HalGeneration::Gen3PmuLp;
+        assert!(!xtensa_wdt_take_allowed(&bad_gen));
+        assert_eq!(
+            xtensa_wdt_reg_addr_for_soc(&bad_gen, WdtReg::RtcCntlWdtConfig0),
+            None
+        );
+
+        let mut zero_base = crate::soc::ESP32_PROFILE;
+        zero_base.rtc_cntl_base = 0;
+        assert!(!xtensa_wdt_take_allowed(&zero_base));
     }
 }

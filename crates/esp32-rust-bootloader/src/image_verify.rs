@@ -416,9 +416,17 @@ impl Sha256 {
 
     /// Finalizes the SHA-256 calculation for `u32`-bounded inputs (`< 2^61`
     /// bytes) and returns the 32-byte digest.
+    ///
+    /// Halts execution rather than returning an all-zero fallback digest if
+    /// cumulative input length overflow or a hardware SHA failure occurred.
     #[must_use]
     pub(crate) fn finalize(self) -> [u8; 32] {
-        self.try_finalize().unwrap_or([0u8; 32])
+        if let Some(digest) = self.try_finalize() {
+            return digest;
+        }
+        loop {
+            core::hint::spin_loop();
+        }
     }
 
     /// Compresses a single pre-padded 64-byte block and returns the state.
@@ -696,7 +704,20 @@ impl LoadableDigest {
         self.sha.update(bytes);
     }
 
-    /// Returns the final 32-byte digest.
+    /// Finalizes the digest and returns the 32-byte value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ImageVerifyError::HashMismatch`] if SHA-256 finalization
+    /// fails due to cumulative input length overflow or hardware error.
+    pub fn try_finalize(self) -> Result<[u8; 32], ImageVerifyError> {
+        self.sha
+            .try_finalize()
+            .ok_or(ImageVerifyError::HashMismatch)
+    }
+
+    /// Returns the final 32-byte digest, halting on finalization failure
+    /// instead of returning an all-zero fallback digest.
     #[must_use]
     pub fn finalize(self) -> [u8; 32] {
         self.sha.finalize()
@@ -1545,7 +1566,8 @@ fn finalize_image_trailer<F: FlashIo>(
     let (loadable_digest, image_sha256, fast_wake_skip_digest) = if full_verify {
         verify_padding_and_checksum(flash, ctx, &mut hash_state)?;
         let computed_hash = verify_sha256_trailer(flash, ctx, hash_state.sha256)?;
-        (hash_state.loadable.finalize(), computed_hash, false)
+        let computed_loadable = hash_state.loadable.try_finalize()?;
+        (computed_loadable, computed_hash, false)
     } else {
         ([0u8; 32], [0u8; 32], true)
     };
@@ -1786,7 +1808,7 @@ pub(crate) mod test_support {
         cursor = target_end;
 
         if hash_appended {
-            let digest = sha.finalize();
+            let digest = sha.try_finalize().expect("test image sha256 finalize");
             buf[cursor..cursor + 32].copy_from_slice(&digest);
             cursor += 32;
         }
@@ -2693,6 +2715,88 @@ mod tests {
         hasher.total_bits = Some(u64::MAX - 8);
         hasher.update(&[0xAA, 0xBB]);
         assert!(hasher.try_finalize().is_none());
+    }
+
+    #[test]
+    fn test_sha256_hw_failure_returns_none_and_releases_lock() {
+        static TEST_LOCK: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        let mut hasher = Sha256::new_with_hw_init(0x3FF0_3000, &TEST_LOCK, || Ok(()))
+            .expect("hw test lock acquired");
+        hasher.update(&[0x42u8; 64]);
+        assert!(hasher.try_finalize().is_none());
+        assert!(!TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+
+        let mut short_hasher = Sha256::new_with_hw_init(0x3FF0_3000, &TEST_LOCK, || Ok(()))
+            .expect("hw test lock re-acquired");
+        short_hasher.update(b"abc");
+        assert!(short_hasher.try_finalize().is_none());
+        assert!(!TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn test_loadable_digest_try_finalize_succeeds_and_rejects_overflow() {
+        let mut ld = LoadableDigest::new();
+        ld.begin_segment(0x4008_0000, 4);
+        ld.update(&[0x11, 0x22, 0x33, 0x44]);
+
+        let mut ref_sha = Sha256::new();
+        ref_sha.update(&0x4008_0000u32.to_le_bytes());
+        ref_sha.update(&4u32.to_le_bytes());
+        ref_sha.update(&[0x11, 0x22, 0x33, 0x44]);
+        let expected = ref_sha.try_finalize().expect("ref sha");
+        assert_eq!(ld.try_finalize(), Ok(expected));
+
+        let mut overflow = LoadableDigest::new();
+        overflow.sha.total_bits = Some(u64::MAX - 8);
+        overflow.update(&[0xAA, 0xBB]);
+        assert_eq!(overflow.try_finalize(), Err(ImageVerifyError::HashMismatch));
+    }
+
+    #[test]
+    fn test_finalize_image_trailer_fails_closed_on_loadable_overflow() {
+        let iram_payload = [0x22u8; 64];
+        let (image_bytes, total_len) =
+            build_test_image(0x4008_0000, true, &[(0x4008_0000, &iram_payload)]);
+        let mut flash = MockFlash::<2>::new();
+        flash
+            .write_raw(0, &image_bytes[..total_len])
+            .expect("write");
+
+        let part = crate::partitions::PartitionSpan {
+            offset: 0,
+            size: 8192,
+        };
+        let mut ctx = SegmentScanCtx {
+            part,
+            soc: &crate::soc::ACTIVE_SOC,
+            bounce: AlignedBounce64::new(),
+            rel_cursor: 24,
+        };
+        let (hdr, mut hash_state) =
+            read_header_and_init_hash(&mut flash, &mut ctx, ImageLoadMode::FullVerify)
+                .expect("header");
+        let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+        verify_all_segments_for_soc(
+            &mut flash,
+            &mut ctx,
+            hdr.segment_count,
+            &mut segments,
+            &mut hash_state,
+            ImageLoadMode::FullVerify,
+        )
+        .expect("segments");
+        hash_state.loadable.sha.total_bits = None;
+        let err = finalize_image_trailer(
+            &mut flash,
+            &mut ctx,
+            hash_state,
+            8192,
+            ImageLoadMode::FullVerify,
+        )
+        .err()
+        .expect("overflowed loadable digest must fail closed");
+        assert_eq!(err, ImageVerifyError::HashMismatch);
     }
 
     #[test]

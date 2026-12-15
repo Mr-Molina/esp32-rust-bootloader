@@ -2,8 +2,10 @@
 name = "esp32-rust-bootloader"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
-description = "Pure-Rust 2nd-stage bootloader for ESP32-WROVER"
+publish = false
+description = "Pure-Rust 2nd-stage bootloader for ESP32-family Xtensa and RISC-V SoCs"
 
 [features]
 default = ["log-none"]

@@ -4,8 +4,9 @@
 
 use crate::clock_spi_psram::{
     spi1_read_rdid_mmio, spi1_read_status_reg_mmio, spi1_user_cmd_mmio, ClockMmio, ClockReadReg,
-    ClockWriteReg, SPI_CMD_ACTIVE_MASK, SPI_EXT2_ST_MASK, SPI_FREAD_QIO, SPI_FREAD_QUAD,
-    SPI_USR_BIT, SPI_USR_COMMAND_BIT, SPI_USR_DUMMY, SPI_USR_MISO_BIT, SPI_USR_MOSI_BIT,
+    ClockWriteReg, SPI_CMD_ACTIVE_MASK, SPI_EXT2_ST_MASK, SPI_FREAD_DIO, SPI_FREAD_DUAL,
+    SPI_FREAD_QIO, SPI_FREAD_QUAD, SPI_USR_BIT, SPI_USR_COMMAND_BIT, SPI_USR_DUMMY,
+    SPI_USR_MISO_BIT, SPI_USR_MOSI_BIT,
 };
 use crate::gpio16::GpioMmio;
 use crate::soc::{ensure, SocFamily, SocProfile};
@@ -354,7 +355,8 @@ fn spi1_read_sfdp_u32<K: ClockMmio>(clk: &mut K, sfdp_addr: u32) -> Result<u32, 
     let addr_be24 = sfdp_addr.swap_bytes() >> 8;
     let user_val = SPI_USR_COMMAND_BIT | SPI_USR_MOSI_BIT | SPI_USR_DUMMY | SPI_USR_MISO_BIT;
 
-    clk.write_u32(ClockWriteReg::Spi1Ctrl, 0);
+    let ctrl_clear_mask = SPI_FREAD_DUAL | SPI_FREAD_QUAD | SPI_FREAD_DIO | SPI_FREAD_QIO;
+    clk.write_u32(ClockWriteReg::Spi1Ctrl, saved[0] & !ctrl_clear_mask);
     clk.write_u32(ClockWriteReg::Spi1User, user_val);
     clk.write_u32(ClockWriteReg::Spi1User1, 7);
     clk.write_u32(ClockWriteReg::Spi1User2, (7 << 28) | u32::from(CMD_RDSFDP));
@@ -363,12 +365,11 @@ fn spi1_read_sfdp_u32<K: ClockMmio>(clk: &mut K, sfdp_addr: u32) -> Result<u32, 
     clk.write_u32(ClockWriteReg::Spi1W0, addr_be24);
     clk.write_u32(ClockWriteReg::Spi1Cmd, SPI_USR_BIT);
 
-    let wait_res = wait_spi1_vendor_idle(clk);
+    wait_spi1_vendor_idle(clk)?;
     let rx = clk.read_u32(ClockReadReg::Spi1W0);
     for (&val, &(_, wreg)) in saved.iter().zip(SAVE_REGS.iter()) {
         clk.write_u32(wreg, val);
     }
-    wait_res?;
     Ok(rx)
 }
 
@@ -686,6 +687,9 @@ mod tests {
         spi1_user2: u32,
         spi1_mosi_dlen: u32,
         spi1_miso_dlen: u32,
+        spi1_cmd_issued: Cell<bool>,
+        spi1_ctrl_at_cmd: Cell<u32>,
+        stuck_busy_after_cmd: bool,
     }
 
     impl VendorFlashMock {
@@ -706,6 +710,9 @@ mod tests {
                 spi1_user2: 0,
                 spi1_mosi_dlen: 0,
                 spi1_miso_dlen: 0,
+                spi1_cmd_issued: Cell::new(false),
+                spi1_ctrl_at_cmd: Cell::new(0),
+                stuck_busy_after_cmd: false,
             }
         }
 
@@ -731,8 +738,20 @@ mod tests {
     impl ClockMmio for VendorFlashMock {
         fn read_u32(&self, reg: ClockReadReg) -> u32 {
             match reg.addr() {
-                SPI1_CMD_REG => 0,
-                SPI1_EXT2_REG => 0,
+                SPI1_CMD_REG => {
+                    if self.stuck_busy_after_cmd && self.spi1_cmd_issued.get() {
+                        SPI_CMD_ACTIVE_MASK
+                    } else {
+                        0
+                    }
+                }
+                SPI1_EXT2_REG => {
+                    if self.stuck_busy_after_cmd && self.spi1_cmd_issued.get() {
+                        SPI_EXT2_ST_MASK
+                    } else {
+                        0
+                    }
+                }
                 SPI1_W0_REG => match self.last_cmd.get() {
                     0x9F => self.rdid_le,
                     0x05 => u32::from(self.sr1),
@@ -781,6 +800,9 @@ mod tests {
                 self.spi1_mosi_dlen = val;
             } else if reg == ClockWriteReg::Spi1MisoDlen {
                 self.spi1_miso_dlen = val;
+            } else if reg == ClockWriteReg::Spi1Cmd {
+                self.spi1_cmd_issued.set(true);
+                self.spi1_ctrl_at_cmd.set(self.spi1_ctrl);
             }
         }
     }
@@ -1023,5 +1045,33 @@ mod tests {
         clk.spi0_ctrl = 0;
         configure_qio_wp_pin(&mut gpio_dio, &clk, 21);
         assert_eq!(gpio_dio.wp_pin, None);
+    }
+
+    #[test]
+    fn test_sfdp_preserves_spi1_ctrl_bits_and_skips_restore_on_timeout() {
+        let preserved_bits = (1 << 21) | (1 << 19) | (1 << 18) | (1 << 13);
+        let fread_bits = SPI_FREAD_DUAL | SPI_FREAD_QUAD | SPI_FREAD_DIO | SPI_FREAD_QIO;
+        let initial_ctrl = preserved_bits | fread_bits;
+
+        let mut ok_mock = VendorFlashMock::new(0x00FF_40EF, 0);
+        ok_mock.install_sfdp((1 << 17) | 0xE5, 0x3FFF_FFFF, false);
+        ok_mock.spi1_ctrl = initial_ctrl;
+
+        assert_eq!(spi1_read_sfdp_u32(&mut ok_mock, 0x00), Ok(SFDP_SIGNATURE));
+        assert_eq!(ok_mock.spi1_ctrl_at_cmd.get(), preserved_bits);
+        assert_eq!(ok_mock.spi1_ctrl, initial_ctrl);
+
+        let mut timeout_mock = VendorFlashMock::new(0x00FF_40EF, 0);
+        timeout_mock.install_sfdp((1 << 17) | 0xE5, 0x3FFF_FFFF, false);
+        timeout_mock.spi1_ctrl = initial_ctrl;
+        timeout_mock.spi1_user = 0x1234_5678;
+        timeout_mock.stuck_busy_after_cmd = true;
+
+        assert_eq!(
+            spi1_read_sfdp_u32(&mut timeout_mock, 0x00),
+            Err(FlashVendorError::SpiTimeout)
+        );
+        assert_eq!(timeout_mock.spi1_ctrl, preserved_bits);
+        assert_ne!(timeout_mock.spi1_user, 0x1234_5678);
     }
 }

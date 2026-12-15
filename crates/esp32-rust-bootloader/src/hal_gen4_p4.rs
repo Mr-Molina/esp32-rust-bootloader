@@ -325,6 +325,47 @@ pub trait Gen4MmioBus {
     fn write_u32(&mut self, addr: u32, val: u32);
 }
 
+const P4_MAX_MMU_PAGES: u32 = 1024;
+const P4_FLASH_VALID_BIT: u32 = 1 << 12;
+
+fn validate_p4_mmu_span(
+    profile: &SocProfile,
+    vaddr: u32,
+    paddr: u32,
+    pages: u32,
+) -> Result<(u32, u32), &'static str> {
+    ensure(pages > 0 && pages <= P4_MAX_MMU_PAGES, "invalid mmu pages")?;
+    ensure(profile.mmu_page_size != 0, "invalid Gen4 page size")?;
+    ensure(
+        vaddr.is_multiple_of(profile.mmu_page_size) && paddr.is_multiple_of(profile.mmu_page_size),
+        "unaligned mmu address",
+    )?;
+    let span_bytes = pages
+        .checked_mul(profile.mmu_page_size)
+        .ok_or("mmu virtual span overflow")?;
+    let vaddr_end = vaddr.checked_add(span_bytes).ok_or("mmu vaddr overflow")?;
+    let in_data_window = vaddr >= profile.drom0_start && vaddr_end <= profile.drom0_end;
+    let in_code_window = vaddr >= profile.irom0_start && vaddr_end <= profile.irom0_end;
+    ensure(
+        in_data_window || in_code_window,
+        "vaddr outside P4 XIP window",
+    )?;
+    let slot_base = (vaddr / profile.mmu_page_size) & 0x3FF;
+    let slot_end = slot_base.checked_add(pages).ok_or("mmu slot overflow")?;
+    ensure(slot_end <= P4_MAX_MMU_PAGES, "mmu slot out of bounds")?;
+    let phys_page = paddr / profile.mmu_page_size;
+    let max_phys_pages =
+        (profile.max_xip_flash_bytes / profile.mmu_page_size).min(P4_FLASH_VALID_BIT);
+    let phys_end = phys_page
+        .checked_add(pages)
+        .ok_or("mmu phys page overflow")?;
+    ensure(
+        phys_end <= max_phys_pages,
+        "mmu physical page out of bounds",
+    )?;
+    Ok((slot_base, phys_page))
+}
+
 /// Generation 4 (`ESP32-P4`) hardware driver.
 pub struct Gen4P4Hal<B: Gen4MmioBus> {
     bus: B,
@@ -511,38 +552,42 @@ impl<B: Gen4MmioBus> Gen4P4Hal<B> {
     /// Maps `pages` Flash MMU entries in `ESP32-P4` (`VALID = BIT12`).
     ///
     /// # Errors
-    /// Returns an error if `pages` is zero or exceeds `1024`, or if addresses
-    /// are not aligned to `mmu_page_size`.
+    /// Returns an error if `pages` is zero or exceeds `1024`, if addresses
+    /// are unaligned or outside the `P4` XIP/MMU bounds, or if `spi0_base`
+    /// is invalid or overflows.
     pub fn map_cache_window(
         &mut self,
         vaddr: u32,
         paddr: u32,
         pages: u32,
     ) -> Result<(), &'static str> {
-        const MAX_P4_PAGES: u32 = 1024;
-        const P4_FLASH_VALID_BIT: u32 = 1 << 12;
-        ensure(pages > 0 && pages <= MAX_P4_PAGES, "invalid mmu pages")?;
+        ensure(self.profile.spi0_base != 0, "invalid Gen4 spi0 base")?;
+        let idx_reg = self
+            .profile
+            .spi0_base
+            .checked_add(P4_SPI0_MMU_INDEX_OFF)
+            .ok_or("spi0 mmu index address overflow")?;
+        let val_reg = self
+            .profile
+            .spi0_base
+            .checked_add(P4_SPI0_MMU_CONTENT_OFF)
+            .ok_or("spi0 mmu content address overflow")?;
         ensure(
-            self.profile.spi0_base != 0 && self.profile.mmu_page_size != 0,
-            "invalid Gen4 spi0/page size",
+            idx_reg.trailing_zeros() >= 2 && val_reg.trailing_zeros() >= 2,
+            "unaligned spi0 mmu register",
         )?;
-        ensure(
-            vaddr.is_multiple_of(self.profile.mmu_page_size)
-                && paddr.is_multiple_of(self.profile.mmu_page_size),
-            "unaligned mmu address",
-        )?;
-        let idx_reg = self.profile.spi0_base + P4_SPI0_MMU_INDEX_OFF;
-        let val_reg = self.profile.spi0_base + P4_SPI0_MMU_CONTENT_OFF;
-        let slot_base = (vaddr / self.profile.mmu_page_size) & 0x3FF;
-        let phys_page = paddr / self.profile.mmu_page_size;
-        for idx in 0..MAX_P4_PAGES {
+        let (slot_base, phys_page) = validate_p4_mmu_span(&self.profile, vaddr, paddr, pages)?;
+        let mut mapped = 0u32;
+        for idx in 0..P4_MAX_MMU_PAGES {
             if idx >= pages {
                 break;
             }
             self.bus.write_u32(idx_reg, slot_base + idx);
             self.bus
                 .write_u32(val_reg, P4_FLASH_VALID_BIT | (phys_page + idx));
+            mapped += 1;
         }
+        ensure(mapped == pages, "mmu map incomplete")?;
         Ok(())
     }
 
@@ -1242,5 +1287,74 @@ mod tests {
         assert!(bad_hal.configure_brownout().is_err());
         assert!(bad_hal.trigger_sw_reset().is_err());
         assert!(bad_hal.write_breadcrumb(0x1).is_err());
+    }
+
+    #[test]
+    fn gen4_map_cache_window_enforces_slot_xip_and_phys_page_bounds() {
+        let mut hal = Gen4P4Hal::new(MockGen4Bus::new(), ESP32P4_PROFILE).expect("gen4");
+        // Reject zero/oversized page counts, unaligned addresses, and
+        // out-of-window vaddrs.
+        assert!(hal.map_cache_window(0x4000_0000, 0, 0).is_err());
+        assert!(hal.map_cache_window(0x4000_0000, 0, 1025).is_err());
+        assert!(hal.map_cache_window(0x4000_0004, 0, 1).is_err());
+        assert!(hal.map_cache_window(0x4000_0000, 0x0004, 1).is_err());
+        assert!(hal.map_cache_window(0x3FFF_0000, 0, 1).is_err());
+        assert!(hal.map_cache_window(0x4400_0000, 0, 1).is_err());
+        assert!(hal.map_cache_window(0x43FF_0000, 0, 2).is_err());
+        // Reject physical pages exceeding max_xip_flash_bytes (64 MiB = 1024 * 64 KiB).
+        assert!(hal.map_cache_window(0x4000_0000, 0x03FF_0000, 2).is_err());
+        assert!(hal.map_cache_window(0x4000_0000, 0x0400_0000, 1).is_err());
+        assert_eq!(hal.into_bus().count, 0);
+
+        // Last valid slot (1023) and last valid physical page (1023) succeed.
+        let mut ok_hal = Gen4P4Hal::new(MockGen4Bus::new(), ESP32P4_PROFILE).expect("gen4");
+        ok_hal
+            .map_cache_window(0x43FF_0000, 0x03FF_0000, 1)
+            .expect("last slot");
+        let ok_bus = ok_hal.into_bus();
+        assert_eq!(
+            &ok_bus.writes[..ok_bus.count],
+            &[(0x5008_C380, 1023), (0x5008_C37C, (1 << 12) | 1023)]
+        );
+
+        // Synthetic wide XIP window still enforces 1024-slot and 12-bit
+        // phys page caps.
+        let mut wide = ESP32P4_PROFILE;
+        wide.drom0_end = 0x4800_0000;
+        wide.mmu_page_size = 16_384;
+        wide.max_xip_flash_bytes = 128 * 1024 * 1024;
+        let mut wide_hal = Gen4P4Hal::new(MockGen4Bus::new(), wide).expect("gen4");
+        assert!(wide_hal.map_cache_window(0x43FF_C000, 0, 2).is_err());
+        assert!(wide_hal
+            .map_cache_window(0x4000_0000, 4095 * 16_384, 2)
+            .is_err());
+        assert!(wide_hal
+            .map_cache_window(0x4000_0000, 4096 * 16_384, 1)
+            .is_err());
+        wide_hal
+            .map_cache_window(0x4000_0000, 4095 * 16_384, 1)
+            .expect("max 12-bit phys page");
+        let wide_bus = wide_hal.into_bus();
+        assert_eq!(
+            &wide_bus.writes[..wide_bus.count],
+            &[(0x5008_C380, 0), (0x5008_C37C, (1 << 12) | 4095)]
+        );
+
+        // Distinct irom0 window and spi0_base overflow handling.
+        let mut irom_only = ESP32P4_PROFILE;
+        irom_only.drom0_start = 0x4000_0000;
+        irom_only.drom0_end = 0x4010_0000;
+        irom_only.irom0_start = 0x4200_0000;
+        irom_only.irom0_end = 0x4210_0000;
+        let mut irom_hal = Gen4P4Hal::new(MockGen4Bus::new(), irom_only).expect("gen4");
+        irom_hal
+            .map_cache_window(0x4200_0000, 0x0002_0000, 2)
+            .expect("irom0");
+        assert_eq!(irom_hal.into_bus().count, 4);
+
+        let mut overflow_spi = ESP32P4_PROFILE;
+        overflow_spi.spi0_base = u32::MAX - 0x100;
+        let mut ovf_hal = Gen4P4Hal::new(MockGen4Bus::new(), overflow_spi).expect("gen4");
+        assert!(ovf_hal.map_cache_window(0x4000_0000, 0, 1).is_err());
     }
 }

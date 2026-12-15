@@ -26,25 +26,74 @@ pub struct MpuRegion {
     pub attr: MpuRegionAttr,
 }
 
-/// Default ESP32/RISC-V bootloader protection table: null page, Mask ROM
-/// read-only guard, and unmapped high-aperture trap.
-pub const BOOTLOADER_PROTECT_REGIONS: [MpuRegion; 3] = [
+const fn max_u32(a: u32, b: u32) -> u32 {
+    if a > b {
+        a
+    } else {
+        b
+    }
+}
+
+const fn unmapped_high_start(soc: &SocProfile) -> u32 {
+    let mut start = match soc.family {
+        // ESP32-P4 peripherals and LP SRAM occupy 0x5000_0000..0x5020_0000.
+        SocFamily::Esp32P4 => 0x5020_0000,
+        _ => 0x5000_0000,
+    };
+    if let Some((lo, hi)) = soc.rtc_fast_iram {
+        if lo >= 0x5000_0000 && hi <= 0x6000_0000 {
+            start = max_u32(start, hi);
+        }
+    }
+    if let Some((lo, hi)) = soc.rtc_slow_ram {
+        if lo >= 0x5000_0000 && hi <= 0x6000_0000 {
+            start = max_u32(start, hi);
+        }
+    }
+    start
+}
+
+const fn rom_region(soc: &SocProfile) -> MpuRegion {
+    let (base, size) = match soc.family {
+        SocFamily::Esp32P4 => (0x4FC0_0000, 0x0004_0000),
+        SocFamily::Esp32S2 => (0x4000_0000, 0x0002_0000),
+        SocFamily::Esp32 => (0x4000_0000, 0x0007_0000),
+        _ => (0x4000_0000, 0x0008_0000),
+    };
     MpuRegion {
-        base: 0x0000_0000,
-        size: 0x0000_1000,
-        attr: MpuRegionAttr::NoAccess,
-    },
-    MpuRegion {
-        base: 0x4000_0000,
-        size: 0x0007_0000,
+        base,
+        size,
         attr: MpuRegionAttr::ReadOnly,
-    },
-    MpuRegion {
-        base: 0x5000_0000,
-        size: 0x1000_0000,
-        attr: MpuRegionAttr::NoAccess,
-    },
-];
+    }
+}
+
+/// Derives the 3-entry bootloader memory protection table for `soc`,
+/// matching its Mask ROM aperture and excluding active RTC/LP RAM and
+/// peripheral MMIO windows from the unmapped `NoAccess` trap.
+#[must_use]
+pub const fn protect_regions_for_soc(soc: &SocProfile) -> [MpuRegion; 3] {
+    let high_start = unmapped_high_start(soc);
+    let high_size = 0x6000_0000u32.saturating_sub(high_start);
+    [
+        MpuRegion {
+            base: 0x0000_0000,
+            size: 0x0000_1000,
+            attr: MpuRegionAttr::NoAccess,
+        },
+        rom_region(soc),
+        MpuRegion {
+            base: high_start,
+            size: high_size,
+            attr: MpuRegionAttr::NoAccess,
+        },
+    ]
+}
+
+/// Active-`SoC` bootloader protection table: null page, Mask ROM
+/// read-only guard, and unmapped high-aperture trap excluding RTC/LP RAM
+/// and peripheral MMIO windows.
+pub const BOOTLOADER_PROTECT_REGIONS: [MpuRegion; 3] =
+    protect_regions_for_soc(&crate::soc::ACTIVE_SOC);
 
 /// Target TLB cache attribute operation for Xtensa 512 MiB region protection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -577,6 +626,101 @@ mod tests {
         let mut target_ops = TargetMemProtect::default();
         assert_eq!(apply_region_protection(&mut target_ops), Ok(()));
         assert_eq!(target_ops.applied_count, 3);
+    }
+
+    fn ranges_overlap(a_start: u32, a_end: u32, b_start: u32, b_end: u32) -> bool {
+        a_start < b_end && b_start < a_end
+    }
+
+    #[test]
+    fn test_protect_regions_for_all_socs_exclude_rtc_periph_and_match_rom() {
+        let all_socs = [
+            &ESP32_PROFILE,
+            &ESP32S2_PROFILE,
+            &ESP32S3_PROFILE,
+            &ESP32C2_PROFILE,
+            &ESP32C3_PROFILE,
+            &ESP32C5_PROFILE,
+            &ESP32C6_PROFILE,
+            &ESP32H2_PROFILE,
+            &ESP32P4_PROFILE,
+        ];
+        for soc in all_socs {
+            let regions = protect_regions_for_soc(soc);
+            assert_eq!(validate_region_table(&regions), Ok(()), "soc {}", soc.name);
+            assert_eq!(regions[0].base, 0x0000_0000);
+            assert_eq!(regions[0].attr, MpuRegionAttr::NoAccess);
+
+            let rom = regions[1];
+            assert_eq!(rom.attr, MpuRegionAttr::ReadOnly, "soc {}", soc.name);
+            let rom_end = rom.base + rom.size;
+            assert!(
+                soc.rom_ets_printf >= rom.base && soc.rom_ets_printf < rom_end,
+                "soc {} rom_ets_printf outside ROM region",
+                soc.name
+            );
+            assert!(
+                !ranges_overlap(rom.base, rom_end, soc.drom0_start, soc.drom0_end),
+                "soc {} ROM overlaps drom0",
+                soc.name
+            );
+            assert!(
+                !ranges_overlap(rom.base, rom_end, soc.app_iram.0, soc.app_iram.1),
+                "soc {} ROM overlaps app_iram",
+                soc.name
+            );
+
+            let high = regions[2];
+            assert_eq!(high.attr, MpuRegionAttr::NoAccess, "soc {}", soc.name);
+            let high_end = high.base + high.size;
+            if let Some((lo, hi)) = soc.rtc_fast_iram {
+                assert!(
+                    !ranges_overlap(high.base, high_end, lo, hi),
+                    "soc {} NoAccess overlaps rtc_fast_iram",
+                    soc.name
+                );
+            }
+            if let Some((lo, hi)) = soc.rtc_slow_ram {
+                assert!(
+                    !ranges_overlap(high.base, high_end, lo, hi),
+                    "soc {} NoAccess overlaps rtc_slow_ram",
+                    soc.name
+                );
+            }
+            for periph in [
+                soc.uart0_base,
+                soc.uart1_base,
+                soc.usb_jtag_base,
+                soc.rng_data_reg,
+                soc.spi0_base,
+                soc.spi1_base,
+                soc.gpio_base,
+                soc.io_mux_base,
+                soc.rtc_cntl_base,
+                soc.timg0_base,
+                soc.timg1_base,
+                soc.efuse_base,
+                soc.sha_base,
+                soc.rsa_base,
+                soc.ecc_base,
+                soc.cache_mmu_base,
+                soc.mmu_table_base,
+                soc.sys_clk_base,
+            ] {
+                if periph != 0 {
+                    assert!(
+                        periph < high.base || periph >= high_end,
+                        "soc {} NoAccess overlaps peripheral {:#x}",
+                        soc.name,
+                        periph
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            BOOTLOADER_PROTECT_REGIONS,
+            protect_regions_for_soc(&crate::soc::ACTIVE_SOC)
+        );
     }
 
     #[test]

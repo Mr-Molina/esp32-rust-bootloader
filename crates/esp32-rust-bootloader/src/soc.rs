@@ -295,7 +295,7 @@ pub const ESP32S3_PROFILE: SocProfile = SocProfile {
     bootloader_flash_offset: 0x0000,
     is_dual_core: true,
     has_rtc_ram: true,
-    app_dram: (0x3FC8_8000, 0x3FCE_2700),
+    app_dram: (0x3FC8_8000, 0x3FCD_8700),
     app_iram: (0x4037_8000, 0x403C_8700),
     rtc_fast_iram: Some((0x600F_E000, 0x6010_0000)),
     rtc_slow_ram: Some((0x5000_0000, 0x5000_2000)),
@@ -351,7 +351,7 @@ pub const ESP32C2_PROFILE: SocProfile = SocProfile {
     bootloader_flash_offset: 0x0000,
     is_dual_core: false,
     has_rtc_ram: false,
-    app_dram: (0x3FCA_0000, 0x3FCD_5B70),
+    app_dram: (0x3FCA_0000, 0x3FCC_8370),
     app_iram: (0x4037_C000, 0x403A_8370),
     rtc_fast_iram: None,
     rtc_slow_ram: None,
@@ -407,7 +407,7 @@ pub const ESP32C3_PROFILE: SocProfile = SocProfile {
     bootloader_flash_offset: 0x0000,
     is_dual_core: false,
     has_rtc_ram: true,
-    app_dram: (0x3FC8_0000, 0x3FCD_5710),
+    app_dram: (0x3FC8_0000, 0x3FCC_BF10),
     app_iram: (0x4038_0000, 0x403C_BF10),
     rtc_fast_iram: Some((0x5000_0000, 0x5000_2000)),
     rtc_slow_ram: None,
@@ -880,7 +880,53 @@ fn validate_boot_ram_disjoint(
     Ok(())
 }
 
-fn ensure_s2_phys_disjoint(
+struct SplitBusSramMap {
+    dram_low: u32,
+    dram_high: u32,
+    iram_only_low: u32,
+    iram_low: u32,
+    iram_high: u32,
+}
+
+const fn split_bus_sram_map(family: SocFamily) -> Option<SplitBusSramMap> {
+    match family {
+        SocFamily::Esp32S2 => Some(SplitBusSramMap {
+            dram_low: 0x3FFB_0000,
+            dram_high: 0x4000_0000,
+            iram_only_low: 0x4002_0000,
+            iram_low: 0x4002_0000,
+            iram_high: 0x4007_0000,
+        }),
+        SocFamily::Esp32S3 => Some(SplitBusSramMap {
+            dram_low: 0x3FC8_8000,
+            dram_high: 0x3FCF_0000,
+            iram_only_low: 0x4037_8000,
+            iram_low: 0x4037_8000,
+            iram_high: 0x403E_0000,
+        }),
+        SocFamily::Esp32C2 => Some(SplitBusSramMap {
+            dram_low: 0x3FCA_0000,
+            dram_high: 0x3FCE_0000,
+            iram_only_low: 0x4037_C000,
+            iram_low: 0x4038_0000,
+            iram_high: 0x403C_0000,
+        }),
+        SocFamily::Esp32C3 => Some(SplitBusSramMap {
+            dram_low: 0x3FC8_0000,
+            dram_high: 0x3FCE_0000,
+            iram_only_low: 0x4038_0000,
+            iram_low: 0x4038_0000,
+            iram_high: 0x403E_0000,
+        }),
+        SocFamily::Esp32
+        | SocFamily::Esp32C5
+        | SocFamily::Esp32C6
+        | SocFamily::Esp32H2
+        | SocFamily::Esp32P4 => None,
+    }
+}
+
+fn ensure_split_bus_phys_disjoint(
     app_phys: (u32, u32),
     code_phys: (u32, u32),
     data_phys: (u32, u32),
@@ -889,66 +935,76 @@ fn ensure_s2_phys_disjoint(
 ) -> Result<(), &'static str> {
     ensure(
         ranges_disjoint(app_phys, code_phys),
-        "esp32s2 app window aliases iram_seg",
+        "split-bus app window aliases iram_seg",
     )?;
     ensure(
         ranges_disjoint(app_phys, data_phys),
-        "esp32s2 app window aliases dram_seg",
+        "split-bus app window aliases dram_seg",
     )?;
     ensure(
         ranges_disjoint(app_phys, stack_phys),
-        "esp32s2 app window aliases stack",
+        "split-bus app window aliases stack",
     )?;
     ensure(
         ranges_disjoint(app_phys, rom_phys),
-        "esp32s2 app window aliases ROM RAM",
+        "split-bus app window aliases ROM RAM",
     )?;
     Ok(())
 }
 
-fn validate_esp32s2_id_alias_disjoint(
+fn validate_split_bus_id_alias_disjoint(
     profile: &SocProfile,
+    map: &SplitBusSramMap,
     code_seg: (u32, u32),
     data_seg: (u32, u32),
     stack_seg: (u32, u32),
 ) -> Result<(), &'static str> {
-    const S2_DRAM_LOW: u32 = 0x3FFB_0000;
-    const S2_DRAM_HIGH: u32 = 0x4000_0000;
-    const S2_IRAM_LOW: u32 = 0x4002_0000;
-    const S2_IRAM_HIGH: u32 = 0x4007_0000;
-
     ensure(
-        profile.app_dram.0 >= S2_DRAM_LOW && profile.app_dram.1 <= S2_DRAM_HIGH,
-        "esp32s2 app_dram outside SRAM0/SRAM1",
+        profile.app_dram.0 >= map.dram_low && profile.app_dram.1 <= map.dram_high,
+        "split-bus app_dram outside SRAM",
     )?;
     ensure(
-        profile.app_iram.0 >= S2_IRAM_LOW && profile.app_iram.1 <= S2_IRAM_HIGH,
-        "esp32s2 app_iram outside SRAM0/SRAM1",
+        profile.app_iram.0 >= map.iram_only_low && profile.app_iram.1 <= map.iram_high,
+        "split-bus app_iram outside SRAM",
     )?;
     ensure(
-        code_seg.0 >= S2_IRAM_LOW && code_seg.1 <= S2_IRAM_HIGH,
-        "esp32s2 iram_seg outside SRAM0/SRAM1",
+        code_seg.0 >= map.iram_low && code_seg.1 <= map.iram_high,
+        "split-bus iram_seg outside SRAM",
     )?;
     ensure(
-        data_seg.0 >= S2_DRAM_LOW && stack_seg.0 >= S2_DRAM_LOW && stack_seg.1 <= S2_DRAM_HIGH,
-        "esp32s2 dram/stack outside SRAM0/SRAM1",
+        data_seg.0 >= map.dram_low
+            && data_seg.1 <= map.dram_high
+            && stack_seg.0 >= map.dram_low
+            && stack_seg.1 <= map.dram_high,
+        "split-bus dram/stack outside SRAM",
     )?;
 
     let app_data_phys = (
-        profile.app_dram.0 - S2_DRAM_LOW,
-        profile.app_dram.1 - S2_DRAM_LOW,
+        profile.app_dram.0 - map.dram_low,
+        profile.app_dram.1 - map.dram_low,
     );
-    let app_code_phys = (
-        profile.app_iram.0 - S2_IRAM_LOW,
-        profile.app_iram.1 - S2_IRAM_LOW,
-    );
-    let code_phys = (code_seg.0 - S2_IRAM_LOW, code_seg.1 - S2_IRAM_LOW);
-    let data_phys = (data_seg.0 - S2_DRAM_LOW, data_seg.1 - S2_DRAM_LOW);
-    let stack_phys = (stack_seg.0 - S2_DRAM_LOW, stack_seg.1 - S2_DRAM_LOW);
-    let rom_phys = (stack_seg.1 - S2_DRAM_LOW, S2_DRAM_HIGH - S2_DRAM_LOW);
+    let app_code_phys = if profile.app_iram.1 <= map.iram_low {
+        (0, 0)
+    } else {
+        let aliased_start = profile.app_iram.0.max(map.iram_low);
+        (
+            aliased_start - map.iram_low,
+            profile.app_iram.1 - map.iram_low,
+        )
+    };
+    let code_phys = (code_seg.0 - map.iram_low, code_seg.1 - map.iram_low);
+    let data_phys = (data_seg.0 - map.dram_low, data_seg.1 - map.dram_low);
+    let stack_phys = (stack_seg.0 - map.dram_low, stack_seg.1 - map.dram_low);
+    let rom_phys = (stack_seg.1 - map.dram_low, map.dram_high - map.dram_low);
 
-    ensure_s2_phys_disjoint(app_data_phys, code_phys, data_phys, stack_phys, rom_phys)?;
-    ensure_s2_phys_disjoint(app_code_phys, code_phys, data_phys, stack_phys, rom_phys)?;
+    ensure(
+        ranges_disjoint(code_phys, data_phys)
+            && ranges_disjoint(code_phys, stack_phys)
+            && ranges_disjoint(code_phys, rom_phys),
+        "split-bus iram_seg aliases bootloader data or ROM RAM",
+    )?;
+    ensure_split_bus_phys_disjoint(app_data_phys, code_phys, data_phys, stack_phys, rom_phys)?;
+    ensure_split_bus_phys_disjoint(app_code_phys, code_phys, data_phys, stack_phys, rom_phys)?;
     Ok(())
 }
 
@@ -982,8 +1038,8 @@ fn validate_soc_ram_windows(profile: &SocProfile) -> Result<(), &'static str> {
     let data_seg = (profile.dram_seg_origin, dram_end);
     let stack_seg = (stack_bottom, profile.stack_top);
     validate_boot_ram_disjoint(profile, code_seg, data_seg, stack_seg)?;
-    if matches!(profile.family, SocFamily::Esp32S2) {
-        validate_esp32s2_id_alias_disjoint(profile, code_seg, data_seg, stack_seg)?;
+    if let Some(sram_map) = split_bus_sram_map(profile.family) {
+        validate_split_bus_id_alias_disjoint(profile, &sram_map, code_seg, data_seg, stack_seg)?;
     }
     Ok(())
 }
@@ -1061,7 +1117,8 @@ pub(crate) fn claim_singleton(flag: &core::sync::atomic::AtomicBool) -> bool {
 mod tests {
     use super::{
         profile_for, ArchKind, SocFamily, ACTIVE_SOC, ALL_SOC_PROFILES, ESP32C2_PROFILE,
-        ESP32H2_PROFILE, ESP32P4_PROFILE, ESP32S2_PROFILE, ESP32_PROFILE,
+        ESP32C3_PROFILE, ESP32H2_PROFILE, ESP32P4_PROFILE, ESP32S2_PROFILE, ESP32S3_PROFILE,
+        ESP32_PROFILE,
     };
 
     #[test]
@@ -1189,7 +1246,7 @@ mod tests {
         bad_alias_dram.app_dram = (0x3FFB_0000, 0x3FFE_5000);
         assert_eq!(
             super::validate_soc_profile(&bad_alias_dram),
-            Err("esp32s2 app window aliases iram_seg")
+            Err("split-bus app window aliases iram_seg")
         );
 
         // Physical I/D alias: app_iram aliases bootloader dram_seg on I-bus.
@@ -1197,7 +1254,7 @@ mod tests {
         bad_alias_iram_dram.app_iram = (0x4005_5000, 0x4005_6000);
         assert_eq!(
             super::validate_soc_profile(&bad_alias_iram_dram),
-            Err("esp32s2 app window aliases dram_seg")
+            Err("split-bus app window aliases dram_seg")
         );
 
         // Physical I/D alias: app_iram aliases bootloader stack on I-bus.
@@ -1205,7 +1262,7 @@ mod tests {
         bad_alias_iram_stack.app_iram = (0x4005_AB00, 0x4005_CB00);
         assert_eq!(
             super::validate_soc_profile(&bad_alias_iram_stack),
-            Err("esp32s2 app window aliases stack")
+            Err("split-bus app window aliases stack")
         );
 
         // Physical I/D alias: app_iram aliases Mask ROM RAM on I-bus.
@@ -1213,7 +1270,7 @@ mod tests {
         bad_alias_iram_rom.app_iram = (0x4005_CB00, 0x4007_0000);
         assert_eq!(
             super::validate_soc_profile(&bad_alias_iram_rom),
-            Err("esp32s2 app window aliases ROM RAM")
+            Err("split-bus app window aliases ROM RAM")
         );
 
         // Mask ROM RAM direct overlap on D-bus.
@@ -1221,7 +1278,74 @@ mod tests {
         bad_dram_rom.app_dram = (0x3FFE_CB00, 0x4000_0000);
         assert_eq!(
             super::validate_soc_profile(&bad_dram_rom),
-            Err("esp32s2 app window aliases ROM RAM")
+            Err("split-bus app window aliases ROM RAM")
+        );
+    }
+
+    #[test]
+    fn gen2_split_bus_socs_exclude_bootloader_id_aliases() {
+        assert_eq!(ESP32S3_PROFILE.app_dram, (0x3FC8_8000, 0x3FCD_8700));
+        assert_eq!(ESP32C2_PROFILE.app_dram, (0x3FCA_0000, 0x3FCC_8370));
+        assert_eq!(ESP32C3_PROFILE.app_dram, (0x3FC8_0000, 0x3FCC_BF10));
+
+        // Regression: historical uncapped app_dram windows alias iram_seg.
+        for (base, old_dram_end, one_past_cap) in [
+            (ESP32S3_PROFILE, 0x3FCE_2700, 0x3FCD_8701),
+            (ESP32C2_PROFILE, 0x3FCD_5B70, 0x3FCC_8371),
+            (ESP32C3_PROFILE, 0x3FCD_5710, 0x3FCC_BF11),
+        ] {
+            let mut old_prof = base;
+            old_prof.app_dram.1 = old_dram_end;
+            assert_eq!(
+                super::validate_soc_profile(&old_prof),
+                Err("split-bus app window aliases iram_seg"),
+                "{} old app_dram must be rejected",
+                base.name
+            );
+
+            let mut off_by_one = base;
+            off_by_one.app_dram.1 = one_past_cap;
+            assert_eq!(
+                super::validate_soc_profile(&off_by_one),
+                Err("split-bus app window aliases iram_seg"),
+                "{} 1-byte iram_seg alias must be rejected",
+                base.name
+            );
+        }
+
+        // Physical I-bus alias of bootloader dram_seg, stack, and ROM RAM.
+        let mut s3_iram_aliases_dram = ESP32S3_PROFILE;
+        s3_iram_aliases_dram.app_iram = (0x403D_2700, 0x403D_3700);
+        assert_eq!(
+            super::validate_soc_profile(&s3_iram_aliases_dram),
+            Err("split-bus app window aliases dram_seg")
+        );
+
+        let mut c2_iram_aliases_stack = ESP32C2_PROFILE;
+        c2_iram_aliases_stack.app_iram = (0x403B_AB70, 0x403B_CB70);
+        assert_eq!(
+            super::validate_soc_profile(&c2_iram_aliases_stack),
+            Err("split-bus app window aliases stack")
+        );
+
+        let mut c3_iram_aliases_rom = ESP32C3_PROFILE;
+        c3_iram_aliases_rom.app_iram = (0x403D_C710, 0x403E_0000);
+        assert_eq!(
+            super::validate_soc_profile(&c3_iram_aliases_rom),
+            Err("split-bus app window aliases ROM RAM")
+        );
+
+        // C2 I-bus-only SRAM0 window has no DRAM alias and remains valid.
+        let mut c2_sram0_only = ESP32C2_PROFILE;
+        c2_sram0_only.app_iram = (0x4037_C000, 0x4038_0000);
+        assert_eq!(super::validate_soc_profile(&c2_sram0_only), Ok(()));
+
+        // Bootloader iram_seg itself must not alias dram_seg.
+        let mut s3_boot_self_alias = ESP32S3_PROFILE;
+        s3_boot_self_alias.iram_seg_len = 0xB000;
+        assert_eq!(
+            super::validate_soc_profile(&s3_boot_self_alias),
+            Err("split-bus iram_seg aliases bootloader data or ROM RAM")
         );
     }
 }

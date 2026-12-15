@@ -54,9 +54,6 @@ fn run_help(args: &[OsString]) -> Result<(), String> {
         println!("{USAGE}");
         return Ok(());
     };
-    ensure(sub.to_str().is_some(), || {
-        String::from("Invalid non-UTF-8 xtask subcommand")
-    })?;
     let Some(sub_str) = sub.to_str() else {
         return Err(String::from("Invalid non-UTF-8 xtask subcommand"));
     };
@@ -91,21 +88,15 @@ pub fn run(args: &[OsString]) -> Result<(), String> {
     if args.is_empty() {
         eprintln!("{USAGE}");
     }
-    ensure(!args.is_empty(), || {
-        String::from("Missing xtask subcommand (run with --help for usage)")
-    })?;
-    ensure(args.len() <= MAX_XTASK_ARGS, || {
-        String::from("Too many arguments for cargo xtask")
-    })?;
     let Some((cmd, rest)) = args.split_first() else {
         return Err(String::from(
             "Missing xtask subcommand (run with --help for usage)",
         ));
     };
-
-    ensure(cmd.to_str().is_some(), || {
-        String::from("Invalid non-UTF-8 xtask subcommand")
+    ensure(args.len() <= MAX_XTASK_ARGS, || {
+        String::from("Too many arguments for cargo xtask")
     })?;
+
     let Some(cmd_str) = cmd.to_str() else {
         return Err(String::from("Invalid non-UTF-8 xtask subcommand"));
     };

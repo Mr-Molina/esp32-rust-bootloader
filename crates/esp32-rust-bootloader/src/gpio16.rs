@@ -222,13 +222,10 @@ pub const fn io_mux_reg_for_pin(pin: u8) -> Option<u32> {
     Some(BASE + off)
 }
 
-/// Returns the `IO_MUX` register address for `pin` on any of the nine `SoCs`.
-#[must_use]
-pub const fn io_mux_reg_for_soc_pin(soc: &SocProfile, pin: u8) -> Option<u32> {
-    if matches!(soc.family, SocFamily::Esp32) {
-        return io_mux_reg_for_pin(pin);
-    }
-    let max_pin: u8 = match soc.family {
+/// Returns the highest valid GPIO pin index for `family`.
+const fn max_gpio_pin(family: SocFamily) -> u8 {
+    match family {
+        SocFamily::Esp32 => 39,
         SocFamily::Esp32S2 => 46,
         SocFamily::Esp32S3 => 48,
         SocFamily::Esp32C2 => 20,
@@ -237,9 +234,97 @@ pub const fn io_mux_reg_for_soc_pin(soc: &SocProfile, pin: u8) -> Option<u32> {
         SocFamily::Esp32C6 => 30,
         SocFamily::Esp32H2 => 27,
         SocFamily::Esp32P4 => 54,
-        SocFamily::Esp32 => 39,
-    };
-    if pin > max_pin {
+    }
+}
+
+/// Returns the bitmask of SPI flash / `VDD_SPI` bus pins reserved on `family`.
+const fn spi_flash_gpio_mask(family: SocFamily) -> u64 {
+    match family {
+        SocFamily::Esp32 => 0x3Fu64 << 6,
+        SocFamily::Esp32S2 | SocFamily::Esp32S3 => 0x7Fu64 << 26,
+        SocFamily::Esp32C2 => 0x7Fu64 << 11,
+        SocFamily::Esp32C3 => 0x3Fu64 << 12,
+        SocFamily::Esp32C5 => 0x7Fu64 << 16,
+        SocFamily::Esp32C6 => 0x7Fu64 << 24,
+        SocFamily::Esp32H2 => 0x7Fu64 << 15,
+        SocFamily::Esp32P4 => 0,
+    }
+}
+
+/// Returns the bitmask of unbonded GPIO numbers absent from `family` packages.
+const fn unbonded_gpio_mask(family: SocFamily) -> u64 {
+    match family {
+        SocFamily::Esp32 => (1u64 << 20) | (1u64 << 24) | (0xFu64 << 28),
+        SocFamily::Esp32S2 | SocFamily::Esp32S3 => 0xFu64 << 22,
+        SocFamily::Esp32C2
+        | SocFamily::Esp32C3
+        | SocFamily::Esp32C5
+        | SocFamily::Esp32C6
+        | SocFamily::Esp32H2
+        | SocFamily::Esp32P4 => 0,
+    }
+}
+
+/// Returns the bitmask of input-only GPIO pads incapable of output drive.
+const fn input_only_gpio_mask(family: SocFamily) -> u64 {
+    match family {
+        SocFamily::Esp32 => 0x3Fu64 << 34,
+        SocFamily::Esp32S2 => 1u64 << 46,
+        SocFamily::Esp32S3
+        | SocFamily::Esp32C2
+        | SocFamily::Esp32C3
+        | SocFamily::Esp32C5
+        | SocFamily::Esp32C6
+        | SocFamily::Esp32H2
+        | SocFamily::Esp32P4 => 0,
+    }
+}
+
+/// Returns extra pins reserved against custom `SPIWP` routing (ESP32 PSRAM
+/// CS#/CLK and embedded flash pins 16 and 17).
+const fn spi_wp_reserved_mask(family: SocFamily) -> u64 {
+    match family {
+        SocFamily::Esp32 => (1u64 << 16) | (1u64 << 17),
+        SocFamily::Esp32S2
+        | SocFamily::Esp32S3
+        | SocFamily::Esp32C2
+        | SocFamily::Esp32C3
+        | SocFamily::Esp32C5
+        | SocFamily::Esp32C6
+        | SocFamily::Esp32H2
+        | SocFamily::Esp32P4 => 0,
+    }
+}
+
+/// Returns `true` if `pin` has a valid non-flash, bonded `IO_MUX` pad on `family`.
+const fn is_valid_soc_io_mux_pin(family: SocFamily, pin: u8) -> bool {
+    if pin > max_gpio_pin(family) {
+        return false;
+    }
+    let pin_bit = 1u64 << pin;
+    (pin_bit & (spi_flash_gpio_mask(family) | unbonded_gpio_mask(family))) == 0
+}
+
+/// Returns `true` if `pin` can safely drive custom SPI flash `WP` output on `family`.
+const fn is_valid_spi_wp_pin(family: SocFamily, pin: u8) -> bool {
+    if !is_valid_soc_io_mux_pin(family, pin) {
+        return false;
+    }
+    let pin_bit = 1u64 << pin;
+    (pin_bit & (input_only_gpio_mask(family) | spi_wp_reserved_mask(family))) == 0
+}
+
+/// Returns the `IO_MUX` register address for `pin` on any of the nine `SoCs`,
+/// rejecting out-of-range, unbonded, and SPI flash bus pins.
+#[must_use]
+pub const fn io_mux_reg_for_soc_pin(soc: &SocProfile, pin: u8) -> Option<u32> {
+    if soc.io_mux_base == 0 || soc.io_mux_base.trailing_zeros() < 2 {
+        return None;
+    }
+    if matches!(soc.family, SocFamily::Esp32) {
+        return io_mux_reg_for_pin(pin);
+    }
+    if !is_valid_soc_io_mux_pin(soc.family, pin) {
         return None;
     }
     Some(soc.io_mux_base + 0x04 + 4 * (pin as u32))
@@ -344,9 +429,16 @@ pub struct SpiWpPinRegs {
 }
 
 /// Computes the `IO_MUX` and GPIO matrix register writes to route SPI flash
-/// `WP` onto `pin` for `soc`, or `None` if unsupported/out-of-range.
+/// `WP` onto `pin` for `soc`, or `None` if unsupported, out-of-range, reserved
+/// for SPI flash/PSRAM, unbonded, or input-only.
 #[must_use]
 pub const fn spi_wp_pin_regs_for_soc(soc: &SocProfile, pin: u8) -> Option<SpiWpPinRegs> {
+    if soc.gpio_base == 0 || soc.gpio_base.trailing_zeros() < 2 {
+        return None;
+    }
+    if !is_valid_spi_wp_pin(soc.family, pin) {
+        return None;
+    }
     let Some(io_mux_reg) = io_mux_reg_for_soc_pin(soc, pin) else {
         return None;
     };
@@ -392,6 +484,10 @@ pub fn gpio_input_pull_regs_for_soc(
     pin: u8,
     pull: crate::strap::StrapPullMode,
 ) -> Result<GpioInputPullRegs, crate::strap::StrapError> {
+    crate::soc::ensure(
+        soc.gpio_base != 0 && soc.gpio_base.trailing_zeros() >= 2,
+        crate::strap::StrapError::InvalidPin,
+    )?;
     let io_mux_reg =
         io_mux_reg_for_soc_pin(soc, pin).ok_or(crate::strap::StrapError::InvalidPin)?;
     let layout = gpio_matrix_layout_for_soc(soc);
@@ -443,6 +539,19 @@ pub(crate) fn configure_spi_wp_pin_mmio(soc: &SocProfile, pin: u8) {
     let Some(regs) = spi_wp_pin_regs_for_soc(soc, pin) else {
         return;
     };
+    if crate::soc::ensure(
+        regs.io_mux_reg != 0
+            && regs.io_mux_reg.trailing_zeros() >= 2
+            && regs.func_in_sel_reg != 0
+            && regs.func_in_sel_reg.trailing_zeros() >= 2
+            && regs.func_out_sel_reg != 0
+            && regs.func_out_sel_reg.trailing_zeros() >= 2,
+        (),
+    )
+    .is_err()
+    {
+        return;
+    }
     // DEVIATION R9-1: Volatile IO_MUX and GPIO matrix writes for SPI WP.
     // Approved by Jose Molina on 2026-12-13.
     // DEVIATION R9-2: Raw pointer casts to verified IO_MUX/GPIO registers.
@@ -1259,7 +1368,7 @@ mod tests {
         let c6_wp = spi_wp_pin_regs_for_soc(&ESP32C6_PROFILE, 15).expect("c6 wp");
         assert_eq!(c6_wp.func_in_sel_reg, 0x6009_1154 + 124 * 4);
         assert_eq!(c6_wp.func_out_sel_val, 124);
-        let h2_wp = spi_wp_pin_regs_for_soc(&ESP32H2_PROFILE, 15).expect("h2 wp");
+        let h2_wp = spi_wp_pin_regs_for_soc(&ESP32H2_PROFILE, 10).expect("h2 wp");
         assert_eq!(h2_wp.func_out_sel_val, 124);
 
         // ESP32-P4 uses dedicated IOMUX_MSPI pads, not GPIO matrix routing.
@@ -1281,5 +1390,95 @@ mod tests {
             ),
             Err(crate::strap::StrapError::InvalidPin)
         );
+    }
+
+    #[test]
+    fn test_sec020_wp_and_io_mux_reject_flash_psram_input_only_and_unbonded_pins() {
+        // ESP32: reject SPI flash (6..=11), PSRAM/embedded-flash (16..=17),
+        // unbonded (20, 24, 28..=31), input-only (34..=39), and out-of-range.
+        for pin in [6u8, 11, 16, 17, 20, 24, 28, 31, 34, 35, 39, 40, 255] {
+            assert!(
+                spi_wp_pin_regs_for_soc(&ESP32_PROFILE, pin).is_none(),
+                "esp32 spi_wp must reject pin {pin}"
+            );
+        }
+        // ESP32: io_mux_reg_for_soc_pin excludes SPI flash and unbonded pins
+        // while keeping input-only pins (for strap/UART RX) and valid pins.
+        for pin in [6u8, 11, 20, 24, 28, 31, 40] {
+            assert!(io_mux_reg_for_soc_pin(&ESP32_PROFILE, pin).is_none());
+        }
+        assert!(io_mux_reg_for_soc_pin(&ESP32_PROFILE, 34).is_some());
+
+        // ESP32-S2: reject unbonded (22..=25), SPI flash (26..=32), input-only (46).
+        for pin in [22u8, 25, 26, 32, 46, 47] {
+            assert!(
+                spi_wp_pin_regs_for_soc(&ESP32S2_PROFILE, pin).is_none(),
+                "s2 spi_wp must reject pin {pin}"
+            );
+        }
+        for pin in [22u8, 25, 26, 32, 47] {
+            assert!(io_mux_reg_for_soc_pin(&ESP32S2_PROFILE, pin).is_none());
+            assert_eq!(
+                gpio_input_pull_regs_for_soc(
+                    &ESP32S2_PROFILE,
+                    pin,
+                    crate::strap::StrapPullMode::PullUp
+                ),
+                Err(crate::strap::StrapError::InvalidPin)
+            );
+        }
+        assert!(io_mux_reg_for_soc_pin(&ESP32S2_PROFILE, 46).is_some());
+
+        // ESP32-S3: reject unbonded (22..=25) and SPI flash (26..=32).
+        for pin in [22u8, 25, 26, 32, 49] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32S3_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32S3_PROFILE, pin).is_none());
+            assert_eq!(
+                gpio_input_pull_regs_for_soc(
+                    &ESP32S3_PROFILE,
+                    pin,
+                    crate::strap::StrapPullMode::PullUp
+                ),
+                Err(crate::strap::StrapError::InvalidPin)
+            );
+        }
+
+        // ESP32-C2: reject VDD_SPI/SPI flash (11..=17) and > 20.
+        for pin in 11u8..=17 {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32C2_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32C2_PROFILE, pin).is_none());
+            assert_eq!(
+                gpio_input_pull_regs_for_soc(
+                    &ESP32C2_PROFILE,
+                    pin,
+                    crate::strap::StrapPullMode::PullDown
+                ),
+                Err(crate::strap::StrapError::InvalidPin)
+            );
+        }
+
+        // ESP32-C3: reject SPI flash (12..=17) and > 21.
+        for pin in [12u8, 13, 17, 22] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32C3_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32C3_PROFILE, pin).is_none());
+        }
+
+        // ESP32-C5: reject SPI flash (16..=22) and > 28.
+        for pin in [16u8, 19, 22, 29] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32C5_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32C5_PROFILE, pin).is_none());
+        }
+
+        // ESP32-C6: reject SPI flash (24..=30) and > 30.
+        for pin in [24u8, 27, 30, 31] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32C6_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32C6_PROFILE, pin).is_none());
+        }
+
+        // ESP32-H2: reject SPI flash (15..=21) and > 27.
+        for pin in [15u8, 18, 21, 28] {
+            assert!(spi_wp_pin_regs_for_soc(&ESP32H2_PROFILE, pin).is_none());
+            assert!(io_mux_reg_for_soc_pin(&ESP32H2_PROFILE, pin).is_none());
+        }
     }
 }

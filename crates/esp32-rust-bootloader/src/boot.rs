@@ -845,14 +845,19 @@ where
         return Ok(());
     }
     verify_candidate_signature::<_, _, _, _, PROFILE_MASK>(flash, sec, cand, verified, state)?;
-    if let Ok(Some(app_ver)) = read_app_secure_version(flash, cand.span.offset, cand.span.size) {
-        let is_pending = state
-            .sel_for_commit
-            .and_then(|sel| sel.pending_verify_for(cand))
-            .is_some();
-        let burn = sec.config.burn_secure_version && !is_pending;
-        enforce_anti_rollback(sec.efuse, app_ver, burn).map_err(|_| BOOT_FAIL_SECURE_BOOT)?;
-    }
+    let app_len = verified
+        .image_end_offset()
+        .saturating_sub(cand.span.offset)
+        .min(cand.span.size);
+    let app_ver = read_app_secure_version(flash, cand.span.offset, app_len)
+        .map_err(|_| BOOT_FAIL_SECURE_BOOT)?
+        .ok_or(BOOT_FAIL_SECURE_BOOT)?;
+    let is_pending = state
+        .sel_for_commit
+        .and_then(|sel| sel.pending_verify_for(cand))
+        .is_some();
+    let burn = sec.config.burn_secure_version && !is_pending;
+    enforce_anti_rollback(sec.efuse, app_ver, burn).map_err(|_| BOOT_FAIL_SECURE_BOOT)?;
     Ok(())
 }
 
@@ -5839,5 +5844,283 @@ mod tests {
             .expect("slot 1 read");
         assert!(first_read_1 > first_read_0);
         assert_eq!(events[first_read_1 - 1], Ev::Feed);
+    }
+
+    fn build_app_image_with_app_desc(
+        entry_addr: u32,
+        ram_fill: u8,
+        secure_version: Option<u32>,
+    ) -> (AlignedTestImage, usize) {
+        let mut drom_payload = [0x11u8; 32];
+        if let Some(ver) = secure_version {
+            drom_payload[0..4]
+                .copy_from_slice(&crate::secure_boot::ESP_APP_DESC_MAGIC.to_le_bytes());
+            drom_payload[4..8].copy_from_slice(&ver.to_le_bytes());
+        }
+        let ram_payload = [ram_fill; 32];
+        let segments: [(u32, &[u8]); 2] =
+            [(0x3F40_0020, &drom_payload), (entry_addr, &ram_payload)];
+
+        let mut img = AlignedTestImage { bytes: [0u8; 512] };
+        img.bytes[0] = ESP_IMAGE_HEADER_MAGIC;
+        img.bytes[1] = segments.len() as u8;
+        img.bytes[4..8].copy_from_slice(&entry_addr.to_le_bytes());
+        img.bytes[23] = 1;
+
+        let mut sha = Sha256::new();
+        sha.update(&img.bytes[..24]);
+        let mut xor_chk = ESP_CHECKSUM_MAGIC;
+        let mut cursor = 24;
+
+        for &(load_addr, payload) in &segments {
+            img.bytes[cursor..cursor + 4].copy_from_slice(&load_addr.to_le_bytes());
+            img.bytes[cursor + 4..cursor + 8]
+                .copy_from_slice(&(payload.len() as u32).to_le_bytes());
+            sha.update(&img.bytes[cursor..cursor + 8]);
+            cursor += 8;
+
+            img.bytes[cursor..cursor + payload.len()].copy_from_slice(payload);
+            for &b in payload {
+                xor_chk ^= b;
+            }
+            sha.update(payload);
+            cursor += payload.len();
+        }
+
+        let target_end = (cursor + 16) & !15;
+        let pad_len = target_end - cursor;
+        for b in &mut img.bytes[cursor..cursor + pad_len - 1] {
+            *b = 0;
+        }
+        img.bytes[target_end - 1] = xor_chk;
+        sha.update(&img.bytes[cursor..target_end]);
+        cursor = target_end;
+
+        let digest = sha.finalize();
+        img.bytes[cursor..cursor + 32].copy_from_slice(&digest);
+        cursor += 32;
+
+        (img, cursor)
+    }
+
+    #[test]
+    fn verify_candidate_security_fails_closed_on_read_error_and_missing_header() {
+        struct FailAtOffsetFlash<'a> {
+            inner: &'a mut SparseFlash<8>,
+            fail_offset: u32,
+        }
+        impl FlashIo for FailAtOffsetFlash<'_> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                if offset == self.fail_offset {
+                    return Err(FlashError::ReadFailed);
+                }
+                self.inner.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write_encrypted(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+        }
+
+        let cand = BootCandidate {
+            is_ota: true,
+            slot_index: 0,
+            span: PartitionSpan {
+                offset: OTA0_OFFSET,
+                size: OTA0_SIZE,
+            },
+        };
+        let state = CandidateExecState {
+            sec_mode: SecureBootMode::Disabled,
+            sel_for_commit: None,
+            flags: 0,
+            encrypted: false,
+        };
+
+        // 1. Flash read error on esp_app_desc_t must fail closed.
+        let mut flash = SparseFlash::<8>::new();
+        let (img_v3, len_v3) = build_app_image_with_app_desc(0x4008_1000, 0xA1, Some(3));
+        flash.write_raw(OTA0_OFFSET, &img_v3.bytes[..len_v3]);
+        let verified_v3 =
+            verify_app_image_with_mode(&mut flash, cand.span, ImageLoadMode::FullVerify)
+                .expect("valid image with app desc");
+        let mut efuse = crate::rom_boundary::MockEfuse::new();
+        efuse.burn_secure_version(2).expect("burn v2");
+        let mut rsa = SoftwareRsa;
+        let mut ecdsa = RejectEcdsaP256;
+        let mut sec = BootSecurityCtx {
+            efuse: &mut efuse,
+            rsa: &mut rsa,
+            ecdsa: &mut ecdsa,
+            config: BootSecureConfig::FROM_EFUSE,
+        };
+        let mut glitch_flash = FailAtOffsetFlash {
+            inner: &mut flash,
+            fail_offset: OTA0_OFFSET + crate::secure_boot::ESP_APP_DESC_OFFSET,
+        };
+        assert_eq!(
+            verify_candidate_security::<_, _, _, _, ALL_PROFILES_COMPILED>(
+                &mut glitch_flash,
+                &mut sec,
+                &cand,
+                &verified_v3,
+                &state,
+            ),
+            Err(BOOT_FAIL_SECURE_BOOT)
+        );
+        assert_eq!(sec.efuse.read_secure_version(), 2);
+
+        // 2. Valid headerless image (missing ESP_APP_DESC_MAGIC) must fail closed
+        //    both when eFuse SECURE_VERSION > 0 and when SECURE_VERSION == 0.
+        let (img_no_desc, len_no_desc) = build_app_image_with_app_desc(0x4008_1000, 0xA1, None);
+        flash.write_raw(OTA0_OFFSET, &img_no_desc.bytes[..len_no_desc]);
+        let verified_no_desc =
+            verify_app_image_with_mode(&mut flash, cand.span, ImageLoadMode::FullVerify)
+                .expect("valid headerless image");
+        assert_eq!(
+            verify_candidate_security::<_, _, _, _, ALL_PROFILES_COMPILED>(
+                &mut flash,
+                &mut sec,
+                &cand,
+                &verified_no_desc,
+                &state,
+            ),
+            Err(BOOT_FAIL_SECURE_BOOT)
+        );
+
+        let mut fresh_efuse = crate::rom_boundary::MockEfuse::new();
+        let mut fresh_sec = BootSecurityCtx {
+            efuse: &mut fresh_efuse,
+            rsa: &mut rsa,
+            ecdsa: &mut ecdsa,
+            config: BootSecureConfig::FROM_EFUSE,
+        };
+        assert_eq!(
+            verify_candidate_security::<_, _, _, _, ALL_PROFILES_COMPILED>(
+                &mut flash,
+                &mut fresh_sec,
+                &cand,
+                &verified_no_desc,
+                &state,
+            ),
+            Err(BOOT_FAIL_SECURE_BOOT)
+        );
+
+        // 3. Undersized partition span (< 40 bytes) must fail closed.
+        flash.write_raw(OTA0_OFFSET, &img_v3.bytes[..len_v3]);
+        let short_cand = BootCandidate {
+            is_ota: true,
+            slot_index: 0,
+            span: PartitionSpan {
+                offset: OTA0_OFFSET,
+                size: 39,
+            },
+        };
+        assert_eq!(
+            verify_candidate_security::<_, _, _, _, ALL_PROFILES_COMPILED>(
+                &mut flash,
+                &mut fresh_sec,
+                &short_cand,
+                &verified_v3,
+                &state,
+            ),
+            Err(BOOT_FAIL_SECURE_BOOT)
+        );
+
+        // 4. Older secure_version fails closed; newer secure_version passes and burns.
+        let (img_v1, len_v1) = build_app_image_with_app_desc(0x4008_1000, 0xA1, Some(1));
+        flash.write_raw(OTA0_OFFSET, &img_v1.bytes[..len_v1]);
+        let verified_v1 =
+            verify_app_image_with_mode(&mut flash, cand.span, ImageLoadMode::FullVerify)
+                .expect("valid v1 image");
+        let mut sec_v2 = BootSecurityCtx {
+            efuse: &mut efuse,
+            rsa: &mut rsa,
+            ecdsa: &mut ecdsa,
+            config: BootSecureConfig::FROM_EFUSE,
+        };
+        assert_eq!(
+            verify_candidate_security::<_, _, _, _, ALL_PROFILES_COMPILED>(
+                &mut flash,
+                &mut sec_v2,
+                &cand,
+                &verified_v1,
+                &state,
+            ),
+            Err(BOOT_FAIL_SECURE_BOOT)
+        );
+
+        flash.write_raw(OTA0_OFFSET, &img_v3.bytes[..len_v3]);
+        assert_eq!(
+            verify_candidate_security::<_, _, _, _, ALL_PROFILES_COMPILED>(
+                &mut flash,
+                &mut sec_v2,
+                &cand,
+                &verified_v3,
+                &state,
+            ),
+            Ok(())
+        );
+        assert_eq!(sec_v2.efuse.read_secure_version(), 3);
+    }
+
+    #[test]
+    fn prepare_boot_image_with_security_rejects_headerless_ota0_and_boots_valid_ota1() {
+        let mut flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut flash);
+        let (img0, len0) = build_app_image_with_app_desc(0x4008_1000, 0xA1, None);
+        let (img1, len1) = build_app_image_with_app_desc(0x4008_2000, 0xB2, Some(2));
+        flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
+
+        let mut gpio = MockGpio::new();
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut efuse = crate::rom_boundary::MockEfuse::new();
+        efuse.burn_secure_version(2).expect("burn v2");
+        let mut rsa = SoftwareRsa;
+        let mut ecdsa = RejectEcdsaP256;
+        let mut log = CaptureBootLog::new();
+        let mut hooks = NoopBoardHooks;
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let mut sec = BootSecurityCtx {
+            efuse: &mut efuse,
+            rsa: &mut rsa,
+            ecdsa: &mut ecdsa,
+            config: BootSecureConfig::FROM_EFUSE,
+        };
+
+        let entry = prepare_boot_image_with_security(
+            &mut hw,
+            &mut sec,
+            &mut log,
+            BootStrapConfig::NONE,
+            BootEncryptionPolicy::Disabled,
+            &mut hooks,
+        )
+        .expect("falls back from headerless ota_0 to valid ota_1");
+        assert_eq!(entry, 0x4008_2000);
+        assert!(wdt
+            .stages()
+            .contains(&candidate_breadcrumb(BOOT_FAIL_SECURE_BOOT, 0)));
     }
 }

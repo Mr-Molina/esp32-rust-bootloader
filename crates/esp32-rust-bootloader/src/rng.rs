@@ -81,14 +81,14 @@ pub const fn rng_entropy_config_for_soc(soc: &SocProfile) -> RngEntropyConfig {
         ),
         SocFamily::Esp32S2 => make_rng_cfg(
             d,
-            (0x3F42_6014, WIFI_CLK_RNG_EN_BIT),
-            (0x3F40_8070, 1 << 10),
-            (0x3F4C_0018, 1 << 28),
+            (0x3F42_6090, WIFI_CLK_RNG_EN_BIT),
+            (0x3F40_8074, 1 << 10),
+            (0x3F4C_0040, 1 << 28),
         ),
         SocFamily::Esp32S3 => make_rng_cfg(
             d,
             (0x6002_6014, WIFI_CLK_RNG_EN_BIT),
-            (0x6000_8070, 1 << 10),
+            (0x6000_8074, 1 << 10),
             (0x600C_0018, 1 << 28),
         ),
         SocFamily::Esp32C2 | SocFamily::Esp32C3 => {
@@ -305,12 +305,1320 @@ impl<R: RngMmio> Drop for BootloaderRng<'_, R> {
     }
 }
 
+const REGI2C_MAX_POLLS: usize = 4096;
+const ADC_DONE_MAX_POLLS: usize = 8192;
+const I2C_SAR_ADC_BLOCK: u8 = 0x69;
+const REGI2C_BUSY_BIT: u32 = 1 << 25;
+const REGI2C_WR_BIT: u32 = 1 << 24;
+
+const P4_EFUSE_MAC_SYS_2_REG: u32 = 0x5012_D04C;
+const P4_LP_SYS_RNG_DATA_REG: u32 = 0x5011_01A4;
+const P4_LP_SYS_RNG_CFG_REG: u32 = 0x5011_01C0;
+const P4_LP_TRNG_CFG_REG: u32 = 0x5012_6000;
+const P4_LP_TRNG_DATA_REG: u32 = 0x5012_6004;
+const P4_LP_TRNG_RSTN_REG: u32 = 0x5012_6008;
+const P4_LP_TRNG_DATE_REG: u32 = 0x5012_600C;
+const P4_HP_ADC_CLK_DIV_REG: u32 = 0x500E_60A4;
+const P4_ADC_CTRL2_REG: u32 = 0x500D_E004;
+const P4_ADC_INT_RAW_REG: u32 = 0x500D_E054;
+const P4_ADC_INT_CLR_REG: u32 = 0x500D_E05C;
+
+#[derive(Debug, Clone, Copy)]
+enum MmioCmd {
+    Read(u32),
+    Write(u32, u32),
+    Rmw(u32, u32, u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RegOp {
+    Write(u32, u32),
+    Rmw(u32, u32, u32),
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RegI2cField {
+    reg_add: u8,
+    msb: u8,
+    lsb: u8,
+    val: u8,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum RegI2cBusKind {
+    Gen2Extmem {
+        wifi_clk_en: u32,
+        ana_base: u32,
+    },
+    Gen3Hp {
+        lpcon_clk_conf: u32,
+        ana_base: u32,
+        has_ana_pd_pu: bool,
+    },
+    Gen4P4 {
+        lpperi_clk_en: u32,
+        ana_base: u32,
+    },
+}
+
+const ESP32_ENABLE_OPS: [RegOp; 21] = [
+    RegOp::Rmw(0x3FF0_00CC, 0, 1 << 15),
+    RegOp::Rmw(0x3FF4_80A8, 0xC000_0000, 2 << 30),
+    RegOp::Rmw(0x3FF4_80A8, 0, 1 << 29),
+    RegOp::Rmw(0x3FF4_882C, 0, 1 << 4),
+    RegOp::Rmw(0x3FF0_00C0, 0, 1 << 4),
+    RegOp::Rmw(0x3FF4_882C, (1 << 8) | (1 << 9), 0),
+    RegOp::Write(0x3FF6_602C, 0xADAD_ADAD),
+    RegOp::Write(0x3FF6_6030, 0xADAD_ADAD),
+    RegOp::Write(0x3FF6_6034, 0xADAD_ADAD),
+    RegOp::Write(0x3FF6_6038, 0xADAD_ADAD),
+    RegOp::Rmw(0x3FF4_880C, 0x000C_0000, 3 << 18),
+    RegOp::Rmw(0x3FF4_8800, 0, 1 << 27),
+    RegOp::Rmw(0x3FF4_8890, 0, 1 << 28),
+    RegOp::Rmw(0x3FF6_6010, 0x0200_7F98, (1 << 2) | (4 << 7) | (1 << 5)),
+    RegOp::Rmw(0x3FF6_6018, 0x00FF_00FF, 8 | (10 << 16)),
+    RegOp::Rmw(0x3FF4_F0B0, 0x0000_0FC0, 20 << 6),
+    RegOp::Rmw(0x3FF6_6010, 0, 1 << 26),
+    RegOp::Rmw(0x3FF4_F0A8, 1 << 0, (1 << 5) | (1 << 4) | (1 << 3)),
+    RegOp::Rmw(0x3FF4_F008, 0, 1 << 5),
+    RegOp::Rmw(0x3FF4_882C, 0, 0x3),
+    RegOp::Rmw(0x3FF4_8800, 0, 1 << 27),
+];
+
+const ESP32_DISABLE_OPS: [RegOp; 15] = [
+    RegOp::Rmw(0x3FF4_F008, 1 << 5, 0),
+    RegOp::Rmw(0x3FF4_F008, 0, 1 << 1),
+    RegOp::Rmw(0x3FF4_F008, 1 << 1, 0),
+    RegOp::Rmw(0x3FF4_F0A8, (1 << 0) | (1 << 5) | (1 << 3) | (1 << 4), 0),
+    RegOp::Rmw(0x3FF0_00C0, 1 << 4, 0),
+    RegOp::Rmw(0x3FF4_8800, 1 << 27, 0),
+    RegOp::Rmw(0x3FF4_8890, 1 << 28, 0),
+    RegOp::Rmw(0x3FF4_882C, (1 << 4) | 0x3, 0),
+    RegOp::Rmw(0x3FF6_6010, (1 << 2) | (1 << 5) | (1 << 26), 0),
+    RegOp::Rmw(0x3FF4_880C, 0x000C_0000, 0),
+    RegOp::Rmw(0x3FF6_6018, 0x00FF_0000, 8 << 16),
+    RegOp::Rmw(0x3FF0_00C4, 0, 1 << 4),
+    RegOp::Rmw(0x3FF0_00C4, 1 << 4, 0),
+    RegOp::Rmw(0x3FF4_80A8, 1 << 29, 0),
+    RegOp::Rmw(0x3FF4_80A8, 0xC000_0000, 0),
+];
+
+const ESP32S2_PRE_I2C_OPS: [RegOp; 5] = [
+    RegOp::Rmw(0x3F42_6090, 0, 1 << 15),
+    RegOp::Rmw(0x3F40_8074, 0, 1 << 10),
+    RegOp::Rmw(0x3F4C_0040, 0, 1 << 28),
+    RegOp::Rmw(0x3F44_005C, 0x0060_0000, 2 << 21),
+    RegOp::Rmw(0x3F40_8034, 1 << 21, 1 << 22),
+];
+
+const ESP32S2_I2C_EN_FIELDS: [RegI2cField; 5] = [
+    RegI2cField {
+        reg_add: 0x2,
+        msb: 6,
+        lsb: 4,
+        val: 0x4,
+    },
+    RegI2cField {
+        reg_add: 0x5,
+        msb: 6,
+        lsb: 4,
+        val: 0x4,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 4,
+        lsb: 4,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 2,
+        lsb: 2,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 3,
+        val: 0,
+    },
+];
+
+const ESP32S2_POST_I2C_OPS: [RegOp; 11] = [
+    RegOp::Rmw(0x3F44_0000, 0x0007_8000, 0),
+    RegOp::Write(0x3F44_0018, 0xAFFF_FFFF),
+    RegOp::Rmw(0x3F44_0000, 0x0078_0000, 0),
+    RegOp::Write(0x3F44_0028, 0xAFFF_FFFF),
+    RegOp::Rmw(0x3F40_8810, 0, 1 << 31),
+    RegOp::Rmw(0x3F44_0000, 0x0000_0018, 1 << 3),
+    RegOp::Rmw(0x3F44_0004, 1 << 0, 0),
+    RegOp::Rmw(0x3F40_883C, 0x6000_0000, 3 << 29),
+    RegOp::Rmw(0x3F44_0004, 0x00FF_F000, (1 << 11) | (100 << 12)),
+    RegOp::Rmw(0x3F44_0000, 1 << 0, 0),
+    RegOp::Rmw(0x3F44_0004, 0, 1 << 24),
+];
+
+const ESP32S2_I2C_DIS_FIELDS: [RegI2cField; 5] = [
+    RegI2cField {
+        reg_add: 0x2,
+        msb: 6,
+        lsb: 4,
+        val: 0x1,
+    },
+    RegI2cField {
+        reg_add: 0x5,
+        msb: 6,
+        lsb: 4,
+        val: 0x1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 4,
+        lsb: 4,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 2,
+        lsb: 2,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 3,
+        val: 0,
+    },
+];
+
+const ESP32S2_DISABLE_OPS: [RegOp; 4] = [
+    RegOp::Rmw(0x3F40_8810, 1 << 31, 0),
+    RegOp::Rmw(0x3F4C_0040, 0, 1 << 28),
+    RegOp::Rmw(0x3F40_883C, 0x6000_0000, 0),
+    RegOp::Rmw(0x3F44_0004, 1 << 24, 0),
+];
+
+const ESP32S3_ENABLE_OPS: [RegOp; 21] = [
+    RegOp::Rmw(0x6002_6014, 0, 1 << 15),
+    RegOp::Rmw(0x6000_8074, 0, 1 << 10),
+    RegOp::Rmw(0x600C_0018, 0, 1 << 28),
+    RegOp::Rmw(0x600C_0018, 1 << 28, 0),
+    RegOp::Rmw(0x6004_0070, 0x0060_0000, 2 << 21),
+    RegOp::Rmw(0x6004_0000, 0, 1 << 6),
+    RegOp::Rmw(0x6004_0070, 0, 1 << 20),
+    RegOp::Rmw(0x6004_0070, 0x0000_00FF, 3),
+    RegOp::Rmw(0x6004_0000, 0x0000_7F80, 3 << 7),
+    RegOp::Rmw(0x6004_0004, 0x00FF_F000, 70 << 12),
+    RegOp::Rmw(0x6004_0000, 1 << 0, 0),
+    RegOp::Rmw(0x6000_883C, 0x6000_0000, 3 << 29),
+    RegOp::Rmw(0x6004_0004, 1 << 0, 0),
+    RegOp::Rmw(0x6004_0000, 0x0000_0018, 1 << 3),
+    RegOp::Rmw(0x6004_0000, 0x0078_0000, 0),
+    RegOp::Write(0x6004_0028, 0x00AF_FFFF),
+    RegOp::Rmw(0x6004_0000, 0x0007_8000, 0),
+    RegOp::Write(0x6004_0018, 0x00AF_FFFF),
+    RegOp::Rmw(0x6000_8810, 0, 1 << 31),
+    RegOp::Rmw(0x6000_8834, 1 << 31, 0),
+    RegOp::Rmw(0x6004_0038, (1 << 5) | (1 << 12), 0),
+];
+
+const ESP32S3_ENABLE_TAIL_OPS: [RegOp; 2] = [
+    RegOp::Rmw(0x6004_003C, 0x00FF_C000, (0xD << 19) | (0xD << 14)),
+    RegOp::Rmw(0x6004_0004, 0, (1 << 11) | (1 << 24)),
+];
+
+const ESP32S3_I2C_EN_FIELDS: [RegI2cField; 4] = [
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 4,
+        lsb: 4,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 2,
+        lsb: 2,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 3,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 0,
+    },
+];
+
+const ESP32S3_I2C_DIS_FIELDS: [RegI2cField; 4] = [
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 4,
+        lsb: 4,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 2,
+        lsb: 2,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 3,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 0,
+    },
+];
+
+const ESP32S3_DISABLE_OPS: [RegOp; 5] = [
+    RegOp::Rmw(0x6000_883C, 0x6000_0000, 0),
+    RegOp::Rmw(0x6000_8810, 1 << 31, 0),
+    RegOp::Rmw(0x6004_0004, 1 << 24, 0),
+    RegOp::Rmw(0x600C_0018, 1 << 28, 0),
+    RegOp::Rmw(0x600C_0020, 0, 1 << 28),
+];
+
+const C2_C3_I2C_EN_FIELDS: [RegI2cField; 4] = [
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 6,
+        lsb: 6,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 3,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 2,
+        lsb: 2,
+        val: 0,
+    },
+];
+
+const C2_C3_I2C_DIS_FIELDS: [RegI2cField; 1] = [RegI2cField {
+    reg_add: 0x7,
+    msb: 6,
+    lsb: 6,
+    val: 0,
+}];
+
+const C2_C3_SAR_ENABLE_OPS: [RegOp; 15] = [
+    RegOp::Rmw(0x600C_0010, 0, 1 << 28),
+    RegOp::Rmw(0x600C_0018, 1 << 28, 0),
+    RegOp::Rmw(0x6004_0054, 0x0060_0000, (2 << 21) | (1 << 20)),
+    RegOp::Rmw(0x6004_0000, 0x1800_7F80, (1 << 6) | (3 << 27) | (1 << 7)),
+    RegOp::Rmw(0x6004_000C, 0x00FF_FFFF, (8 << 8) | 5 | (100 << 16)),
+    RegOp::Rmw(0x6004_0000, 0, 1 << 23),
+    RegOp::Rmw(0x6004_0000, 1 << 23, 0),
+    RegOp::Rmw(0x6004_0000, 0x0003_8000, 0),
+    RegOp::Rmw(0x6004_0018, 0x00FF_FFFF, 0x009C_FFFF),
+    RegOp::Rmw(0x6004_001C, 0x00FF_FFFF, 0x00FF_FFFF),
+    RegOp::Rmw(0x6004_0004, 0x00FF_F000, 100 << 12),
+    RegOp::Rmw(0x6004_0054, 0x0000_00FF, 15),
+    RegOp::Rmw(0x6004_0004, 1 << 0, 0),
+    RegOp::Rmw(0x6004_0050, 0, 1 << 31),
+    RegOp::Rmw(0x6004_0004, 0, 1 << 24),
+];
+
+const C2_C3_SAR_DISABLE_OPS: [RegOp; 6] = [
+    RegOp::Rmw(0x6004_0004, 1 << 24, 0),
+    RegOp::Rmw(0x6004_0050, 1 << 31, 0),
+    RegOp::Rmw(0x6004_0018, 0x00FF_FFFF, 0x00FF_FFFF),
+    RegOp::Rmw(0x6004_001C, 0x00FF_FFFF, 0x00FF_FFFF),
+    RegOp::Rmw(0x6004_0054, 1 << 20, 0),
+    RegOp::Rmw(0x6004_0000, 0x1800_0000, 0),
+];
+
+const C5_ENABLE_PRE_I2C: [RegOp; 7] = [
+    RegOp::Rmw(0x6009_6088, 0, 1 << 1),
+    RegOp::Rmw(0x6009_6088, 1 << 1, 0),
+    RegOp::Rmw(0x6009_6088, 0, 1 << 2),
+    RegOp::Rmw(0x6009_6088, 0, 1 << 3),
+    RegOp::Rmw(0x6009_6088, 1 << 3, 0),
+    RegOp::Rmw(0x6009_608C, 0x003F_F000, 1 << 22),
+    RegOp::Rmw(0x600B_0158, 0, (1 << 26) | (1 << 27)),
+];
+
+const C5_I2C_EN: [RegI2cField; 8] = [
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 6,
+        lsb: 6,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x8,
+        msb: 0,
+        lsb: 0,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x8,
+        msb: 2,
+        lsb: 2,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x4,
+        msb: 3,
+        lsb: 0,
+        val: 0x08,
+    },
+    RegI2cField {
+        reg_add: 0x3,
+        msb: 7,
+        lsb: 0,
+        val: 0x66,
+    },
+    RegI2cField {
+        reg_add: 0x1,
+        msb: 3,
+        lsb: 0,
+        val: 0x08,
+    },
+    RegI2cField {
+        reg_add: 0x0,
+        msb: 7,
+        lsb: 0,
+        val: 0x66,
+    },
+];
+
+const C5_ENABLE_POST_I2C: [RegOp; 7] = [
+    RegOp::Write(0x6000_E018, 0x007E_7000),
+    RegOp::Rmw(0x6000_E000, 0x0003_8000, 1 << 15),
+    RegOp::Rmw(0x6000_E000, 0x0000_7F80, 15 << 7),
+    RegOp::Rmw(0x6000_E004, 0x00FF_F000, 200 << 12),
+    RegOp::Rmw(0x6000_E004, 0, 1 << 24),
+    RegOp::Rmw(0x600B_2800, 0, 1 << 24),
+    RegOp::Rmw(
+        0x600B_2824,
+        0x0000_0FFE,
+        1 | (255 << 1) | (1 << 9) | (3 << 10),
+    ),
+];
+
+const C5_I2C_DIS: [RegI2cField; 8] = [
+    RegI2cField {
+        reg_add: 0x4,
+        msb: 3,
+        lsb: 0,
+        val: 0x60,
+    },
+    RegI2cField {
+        reg_add: 0x3,
+        msb: 7,
+        lsb: 0,
+        val: 0x0,
+    },
+    RegI2cField {
+        reg_add: 0x1,
+        msb: 3,
+        lsb: 0,
+        val: 0x60,
+    },
+    RegI2cField {
+        reg_add: 0x0,
+        msb: 7,
+        lsb: 0,
+        val: 0x0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 6,
+        lsb: 6,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x8,
+        msb: 0,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x8,
+        msb: 2,
+        lsb: 2,
+        val: 0,
+    },
+];
+
+const C5_DISABLE_PRE_I2C: [RegOp; 4] = [
+    RegOp::Rmw(0x600B_2824, 1 | (1 << 9) | (3 << 10), 0),
+    RegOp::Rmw(0x600B_2800, 1 << 24, 0),
+    RegOp::Rmw(0x6000_E004, 1 << 24, 0),
+    RegOp::Write(0x6000_E018, 0x00FF_FFFF),
+];
+
+const C5_DISABLE_POST_I2C: [RegOp; 2] = [
+    RegOp::Write(0x6009_608C, 0x0040_4000),
+    RegOp::Write(0x6009_6088, 0x5),
+];
+
+const C6_ENABLE_PRE_I2C: [RegOp; 5] = [
+    RegOp::Rmw(0x6009_6080, 0, 1 << 1),
+    RegOp::Rmw(0x6009_6080, 1 << 1, 0),
+    RegOp::Rmw(0x6009_6080, 0, 1 << 2),
+    RegOp::Rmw(0x6009_6084, 0x003F_F000, 1 << 22),
+    RegOp::Rmw(0x600B_0154, 0, (1 << 26) | (1 << 27)),
+];
+
+const C6_I2C_EN: [RegI2cField; 8] = [
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 2,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 3,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 4,
+        lsb: 4,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 6,
+        lsb: 6,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x4,
+        msb: 3,
+        lsb: 0,
+        val: 0x08,
+    },
+    RegI2cField {
+        reg_add: 0x3,
+        msb: 7,
+        lsb: 0,
+        val: 0x66,
+    },
+    RegI2cField {
+        reg_add: 0x1,
+        msb: 3,
+        lsb: 0,
+        val: 0x08,
+    },
+    RegI2cField {
+        reg_add: 0x0,
+        msb: 7,
+        lsb: 0,
+        val: 0x66,
+    },
+];
+
+const C6_ENABLE_POST_I2C: [RegOp; 6] = [
+    RegOp::Write(0x6000_E018, 0x0096_5000),
+    RegOp::Rmw(0x6000_E000, 0x0003_8000, 1 << 15),
+    RegOp::Rmw(0x6000_E000, 0x0000_7F80, 15 << 7),
+    RegOp::Rmw(0x6000_E004, 0x00FF_F000, 200 << 12),
+    RegOp::Rmw(0x6000_E004, 0, 1 << 24),
+    RegOp::Rmw(0x600B_2800, 0, 1 << 24),
+];
+
+const C6_I2C_DIS: [RegI2cField; 8] = [
+    RegI2cField {
+        reg_add: 0x4,
+        msb: 3,
+        lsb: 0,
+        val: 0x60,
+    },
+    RegI2cField {
+        reg_add: 0x3,
+        msb: 7,
+        lsb: 0,
+        val: 0x0,
+    },
+    RegI2cField {
+        reg_add: 0x1,
+        msb: 3,
+        lsb: 0,
+        val: 0x60,
+    },
+    RegI2cField {
+        reg_add: 0x0,
+        msb: 7,
+        lsb: 0,
+        val: 0x0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 3,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 4,
+        lsb: 4,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 6,
+        lsb: 6,
+        val: 0,
+    },
+];
+
+const C6_H2_DISABLE_PRE_I2C: [RegOp; 3] = [
+    RegOp::Rmw(0x600B_2800, 1 << 24, 0),
+    RegOp::Rmw(0x6000_E004, 1 << 24, 0),
+    RegOp::Write(0x6000_E018, 0x00FF_FFFF),
+];
+
+const C6_H2_DISABLE_POST_I2C: [RegOp; 2] = [
+    RegOp::Write(0x6009_6084, 0x0040_4000),
+    RegOp::Write(0x6009_6080, 0x5),
+];
+
+const H2_ENABLE_PRE_I2C: [RegOp; 5] = [
+    RegOp::Rmw(0x6009_6080, 0, 1 << 1),
+    RegOp::Rmw(0x6009_6080, 1 << 1, 0),
+    RegOp::Rmw(0x6009_6080, 0, 1 << 2),
+    RegOp::Rmw(0x6009_6084, 0x003F_F000, 1 << 22),
+    RegOp::Rmw(0x600B_0154, 0, 1 << 27),
+];
+
+const H2_I2C_EN: [RegI2cField; 7] = [
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 1,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 5,
+        lsb: 5,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x4,
+        msb: 3,
+        lsb: 0,
+        val: 0x08,
+    },
+    RegI2cField {
+        reg_add: 0x3,
+        msb: 7,
+        lsb: 0,
+        val: 0x66,
+    },
+    RegI2cField {
+        reg_add: 0x1,
+        msb: 3,
+        lsb: 0,
+        val: 0x08,
+    },
+    RegI2cField {
+        reg_add: 0x0,
+        msb: 7,
+        lsb: 0,
+        val: 0x66,
+    },
+];
+
+const H2_ENABLE_POST_I2C: [RegOp; 6] = [
+    RegOp::Write(0x6000_E018, 0x0006_5000),
+    RegOp::Rmw(0x6000_E000, 0x0003_8000, 0),
+    RegOp::Rmw(0x6000_E000, 0x0000_7F80, 15 << 7),
+    RegOp::Rmw(0x6000_E004, 0x00FF_F000, 200 << 12),
+    RegOp::Rmw(0x6000_E004, 0, 1 << 24),
+    RegOp::Rmw(0x600B_2800, 0, 1 << 24),
+];
+
+const H2_I2C_DIS: [RegI2cField; 7] = [
+    RegI2cField {
+        reg_add: 0x4,
+        msb: 3,
+        lsb: 0,
+        val: 0x60,
+    },
+    RegI2cField {
+        reg_add: 0x3,
+        msb: 7,
+        lsb: 0,
+        val: 0x0,
+    },
+    RegI2cField {
+        reg_add: 0x1,
+        msb: 3,
+        lsb: 0,
+        val: 0x60,
+    },
+    RegI2cField {
+        reg_add: 0x0,
+        msb: 7,
+        lsb: 0,
+        val: 0x0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 1,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 3,
+        lsb: 1,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x7,
+        msb: 5,
+        lsb: 5,
+        val: 0,
+    },
+];
+
+const P4_ENABLE_PRE_I2C: [RegOp; 5] = [
+    RegOp::Rmw(0x500E_601C, 0, 1 << 5),
+    RegOp::Rmw(0x500E_60A0, 0, 1 << 0),
+    RegOp::Rmw(0x5012_7010, 0, 1 << 31),
+    RegOp::Rmw(0x5011_515C, 0, (1 << 26) | (1 << 27)),
+    RegOp::Rmw(0x500D_E000, 0, 1 << 0),
+];
+
+const P4_I2C_EN_INIT: [RegI2cField; 2] = [
+    RegI2cField {
+        reg_add: 0x1,
+        msb: 3,
+        lsb: 0,
+        val: 0x08,
+    },
+    RegI2cField {
+        reg_add: 0x0,
+        msb: 7,
+        lsb: 0,
+        val: 0x76,
+    },
+];
+
+const P4_ENABLE_MID_OPS: [RegOp; 3] = [
+    RegOp::Write(0x500D_E018, 0x00AC_B2CB),
+    RegOp::Rmw(0x500D_E000, 0x0003_C000, 0),
+    RegOp::Rmw(0x500D_E000, 0x3C00_0000, (3 << 26) | (3 << 28)),
+];
+
+const P4_I2C_EN_GRP1: [RegI2cField; 2] = [
+    RegI2cField {
+        reg_add: 0x9,
+        msb: 4,
+        lsb: 4,
+        val: 1,
+    },
+    RegI2cField {
+        reg_add: 0x9,
+        msb: 3,
+        lsb: 0,
+        val: 0,
+    },
+];
+
+const P4_LP_TRNG_ENABLE_OPS: [RegOp; 4] = [
+    RegOp::Rmw(P4_LP_TRNG_DATE_REG, 0, 1 << 31),
+    RegOp::Rmw(P4_LP_TRNG_RSTN_REG, 1 << 0, 0),
+    RegOp::Rmw(P4_LP_TRNG_RSTN_REG, 0, 1 << 0),
+    RegOp::Rmw(P4_LP_TRNG_CFG_REG, 0x0000_03FF, 1 | (255 << 1) | (1 << 9)),
+];
+
+const P4_LP_TRNG_DISABLE_OPS: [RegOp; 2] = [
+    RegOp::Rmw(P4_LP_TRNG_CFG_REG, (1 << 0) | (1 << 9), 0),
+    RegOp::Rmw(P4_LP_TRNG_DATE_REG, 1 << 31, 0),
+];
+
+const P4_DISABLE_ADC_OPS: [RegOp; 4] = [
+    RegOp::Rmw(P4_ADC_CTRL2_REG, 1 << 24, 0),
+    RegOp::Write(0x500D_E018, 0x00FF_FFFF),
+    RegOp::Rmw(0x500D_E000, 0x3C00_0000, 0),
+    RegOp::Rmw(0x5012_7010, 1 << 31, 0),
+];
+
+const P4_I2C_DIS_FIELDS: [RegI2cField; 4] = [
+    RegI2cField {
+        reg_add: 0x1,
+        msb: 3,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x0,
+        msb: 7,
+        lsb: 0,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x9,
+        msb: 4,
+        lsb: 4,
+        val: 0,
+    },
+    RegI2cField {
+        reg_add: 0x9,
+        msb: 3,
+        lsb: 0,
+        val: 0,
+    },
+];
+
+fn mmio_read(addr: u32, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<u32, ()> {
+    ensure(addr != 0, ())?;
+    ensure(addr.trailing_zeros() >= 2, ())?;
+    Ok(mmio(MmioCmd::Read(addr)))
+}
+
+fn mmio_write(addr: u32, val: u32, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    ensure(addr != 0, ())?;
+    ensure(addr.trailing_zeros() >= 2, ())?;
+    // Write command returns a dummy zero across all MMIO backends.
+    let _ = mmio(MmioCmd::Write(addr, val));
+    Ok(())
+}
+
+fn mmio_rmw(
+    addr: u32,
+    clear_mask: u32,
+    set_mask: u32,
+    mmio: &mut impl FnMut(MmioCmd) -> u32,
+) -> Result<u32, ()> {
+    ensure(addr != 0, ())?;
+    ensure(addr.trailing_zeros() >= 2, ())?;
+    Ok(mmio(MmioCmd::Rmw(addr, clear_mask, set_mask)))
+}
+
+fn apply_reg_ops(ops: &[RegOp], mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    ensure(!ops.is_empty(), ())?;
+    let mut applied = 0usize;
+    for &op in ops {
+        match op {
+            RegOp::Write(addr, val) => mmio_write(addr, val, mmio)?,
+            RegOp::Rmw(addr, clear_mask, set_mask) => {
+                // Pre-boot state is restored symmetrically by the disable table.
+                let _ = mmio_rmw(addr, clear_mask, set_mask, mmio)?;
+            }
+        }
+        applied += 1;
+    }
+    ensure(applied == ops.len(), ())?;
+    Ok(())
+}
+
+fn poll_regi2c_idle(ctrl_reg: u32, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    ensure(ctrl_reg != 0, ())?;
+    ensure(ctrl_reg.trailing_zeros() >= 2, ())?;
+    let mut idle = false;
+    for _ in 0..REGI2C_MAX_POLLS {
+        if (mmio_read(ctrl_reg, mmio)? & REGI2C_BUSY_BIT) == 0 {
+            idle = true;
+            break;
+        }
+    }
+    ensure(idle, ())?;
+    Ok(())
+}
+
+fn select_regi2c_ctrl(
+    bus: RegI2cBusKind,
+    mmio: &mut impl FnMut(MmioCmd) -> u32,
+) -> Result<u32, ()> {
+    let ctrl_reg = match bus {
+        RegI2cBusKind::Gen2Extmem {
+            wifi_clk_en,
+            ana_base,
+        } => {
+            // Gate and enable SAR analog I2C path before accessing slave 0x69.
+            let _ = mmio_rmw(wifi_clk_en, 0, 1 << 18, mmio)?;
+            // Enable SAR slave clock in ANA_CONFIG_REG (+0x44) and ANA_CONFIG2_REG (+0x48).
+            let _ = mmio_rmw(ana_base + 0x44, 1 << 18, 0, mmio)?;
+            // Set ANA_SAR_CFG2 / ANA_I2C_SAR_FORCE_PU bit.
+            let _ = mmio_rmw(ana_base + 0x48, 0, 1 << 16, mmio)?;
+            ana_base
+        }
+        RegI2cBusKind::Gen3Hp {
+            lpcon_clk_conf,
+            ana_base,
+            has_ana_pd_pu,
+        } => {
+            // Enable modem LPCON I2C master clock (BIT(2)).
+            let _ = mmio_rmw(lpcon_clk_conf, 0, 1 << 2, mmio)?;
+            if has_ana_pd_pu {
+                // Clear SAR_I2C force-PD and assert force-PU before selection.
+                let _ = mmio_rmw(ana_base + 0x1C, 1 << 18, 0, mmio)?;
+                // Assert SAR_I2C force-PU bit on Gen3 ANA_CONF2.
+                let _ = mmio_rmw(ana_base + 0x20, 0, 1 << 16, mmio)?;
+            }
+            let sel = mmio_read(ana_base + 0x20, mmio)? & (1 << 11);
+            mmio_write(ana_base + 0x1C, 0x00FF_FDFF, mmio)?;
+            ana_base + if sel != 0 { 0 } else { 4 }
+        }
+        RegI2cBusKind::Gen4P4 {
+            lpperi_clk_en,
+            ana_base,
+        } => {
+            // Enable LPPERI LP I2C master clock (BIT(27)).
+            let _ = mmio_rmw(lpperi_clk_en, 0, 1 << 27, mmio)?;
+            mmio_write(ana_base + 0x20, 0, mmio)?;
+            mmio_write(ana_base + 0x1C, 0, mmio)?;
+            // Select SAR_I2C slave (0x69 -> BIT(7)) on I2C0 master.
+            let _ = mmio_rmw(ana_base + 0x20, 0, 1 << 7, mmio)?;
+            ana_base
+        }
+    };
+    ensure(ctrl_reg != 0, ())?;
+    ensure(ctrl_reg.trailing_zeros() >= 2, ())?;
+    Ok(ctrl_reg)
+}
+
+fn write_regi2c_field(
+    ctrl_reg: u32,
+    field: RegI2cField,
+    mmio: &mut impl FnMut(MmioCmd) -> u32,
+) -> Result<(), ()> {
+    ensure(ctrl_reg != 0, ())?;
+    ensure(ctrl_reg.trailing_zeros() >= 2, ())?;
+    ensure(field.msb >= field.lsb, ())?;
+    ensure(field.msb < 8, ())?;
+    poll_regi2c_idle(ctrl_reg, mmio)?;
+    let read_cmd = u32::from(I2C_SAR_ADC_BLOCK) | (u32::from(field.reg_add) << 8);
+    mmio_write(ctrl_reg, read_cmd, mmio)?;
+    poll_regi2c_idle(ctrl_reg, mmio)?;
+    let cur = (mmio_read(ctrl_reg, mmio)? >> 16) & 0xFF;
+    let width = u32::from(field.msb - field.lsb) + 1;
+    let mask_unshifted = if width >= 8 {
+        0xFF
+    } else {
+        (1u32 << width) - 1
+    };
+    let field_mask = mask_unshifted << u32::from(field.lsb);
+    let next_data =
+        (cur & !field_mask) | ((u32::from(field.val) << u32::from(field.lsb)) & field_mask);
+    let write_cmd = read_cmd | REGI2C_WR_BIT | ((next_data & 0xFF) << 16);
+    mmio_write(ctrl_reg, write_cmd, mmio)?;
+    poll_regi2c_idle(ctrl_reg, mmio)?;
+    Ok(())
+}
+
+fn apply_regi2c_fields(
+    bus: RegI2cBusKind,
+    fields: &[RegI2cField],
+    mmio: &mut impl FnMut(MmioCmd) -> u32,
+) -> Result<(), ()> {
+    ensure(!fields.is_empty(), ())?;
+    let ctrl_reg = select_regi2c_ctrl(bus, mmio)?;
+    ensure(ctrl_reg != 0, ())?;
+    ensure(ctrl_reg.trailing_zeros() >= 2, ())?;
+    let mut written = 0usize;
+    for &field in fields {
+        write_regi2c_field(ctrl_reg, field, mmio)?;
+        written += 1;
+    }
+    ensure(written == fields.len(), ())?;
+    Ok(())
+}
+
+fn enable_s2_s3_entropy(is_s3: bool, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    let bus = RegI2cBusKind::Gen2Extmem {
+        wifi_clk_en: if is_s3 { 0x6002_6014 } else { 0x3F42_6090 },
+        ana_base: 0x6000_E000,
+    };
+    if is_s3 {
+        ensure(ESP32S3_ENABLE_OPS.len() == 21, ())?;
+        apply_reg_ops(&ESP32S3_ENABLE_OPS, mmio)?;
+        apply_reg_ops(&ESP32S3_ENABLE_TAIL_OPS, mmio)?;
+        apply_regi2c_fields(bus, &ESP32S3_I2C_EN_FIELDS, mmio)?;
+    } else {
+        ensure(ESP32S2_PRE_I2C_OPS.len() == 5, ())?;
+        apply_reg_ops(&ESP32S2_PRE_I2C_OPS, mmio)?;
+        apply_regi2c_fields(bus, &ESP32S2_I2C_EN_FIELDS, mmio)?;
+        apply_reg_ops(&ESP32S2_POST_I2C_OPS, mmio)?;
+    }
+    ensure(ESP32S2_POST_I2C_OPS.len() == 11, ())?;
+    Ok(())
+}
+
+fn disable_s2_s3_entropy(is_s3: bool, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    let bus = RegI2cBusKind::Gen2Extmem {
+        wifi_clk_en: if is_s3 { 0x6002_6014 } else { 0x3F42_6090 },
+        ana_base: 0x6000_E000,
+    };
+    if is_s3 {
+        ensure(ESP32S3_DISABLE_OPS.len() == 5, ())?;
+        apply_regi2c_fields(bus, &ESP32S3_I2C_DIS_FIELDS, mmio)?;
+        apply_reg_ops(&ESP32S3_DISABLE_OPS, mmio)?;
+    } else {
+        ensure(ESP32S2_DISABLE_OPS.len() == 4, ())?;
+        apply_regi2c_fields(bus, &ESP32S2_I2C_DIS_FIELDS, mmio)?;
+        apply_reg_ops(&ESP32S2_DISABLE_OPS, mmio)?;
+    }
+    ensure(ESP32S3_I2C_DIS_FIELDS.len() == 4, ())?;
+    Ok(())
+}
+
+fn enable_c2_c3_entropy(is_c3: bool, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    let clk_conf = if is_c3 { 0x6000_8070 } else { 0x6000_8068 };
+    let sensor_ctrl = if is_c3 { 0x6000_811C } else { 0x6000_8108 };
+    let ana_conf = if is_c3 { 0x6000_8034 } else { 0x6000_802C };
+    let ana_base = if is_c3 { 0x6000_E000 } else { 0x6004_E800 };
+    ensure(clk_conf != 0 && sensor_ctrl != 0, ())?;
+    let pre_ops = [
+        RegOp::Rmw(clk_conf, 0, 1 << 10),
+        RegOp::Rmw(sensor_ctrl, 0xC000_0000, 3 << 30),
+        RegOp::Rmw(ana_conf, 0, 1 << 22),
+    ];
+    apply_reg_ops(&pre_ops, mmio)?;
+    let bus = RegI2cBusKind::Gen2Extmem {
+        wifi_clk_en: 0x6002_6014,
+        ana_base,
+    };
+    apply_regi2c_fields(bus, &C2_C3_I2C_EN_FIELDS, mmio)?;
+    apply_reg_ops(&C2_C3_SAR_ENABLE_OPS, mmio)?;
+    ensure(C2_C3_SAR_ENABLE_OPS.len() == 15, ())?;
+    Ok(())
+}
+
+fn disable_c2_c3_entropy(is_c3: bool, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    let sensor_ctrl = if is_c3 { 0x6000_811C } else { 0x6000_8108 };
+    let ana_base = if is_c3 { 0x6000_E000 } else { 0x6004_E800 };
+    ensure(sensor_ctrl != 0 && ana_base != 0, ())?;
+    let bus = RegI2cBusKind::Gen2Extmem {
+        wifi_clk_en: 0x6002_6014,
+        ana_base,
+    };
+    apply_regi2c_fields(bus, &C2_C3_I2C_DIS_FIELDS, mmio)?;
+    apply_reg_ops(&C2_C3_SAR_DISABLE_OPS, mmio)?;
+    // Power down SAR force bits in RTC_CNTL_SENSOR_CTRL_REG.
+    let _ = mmio_rmw(sensor_ctrl, 0xC000_0000, 0, mmio)?;
+    ensure(C2_C3_SAR_DISABLE_OPS.len() == 6, ())?;
+    Ok(())
+}
+
+fn enable_gen3_entropy(soc: &SocProfile, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    ensure(
+        matches!(
+            soc.family,
+            SocFamily::Esp32C5 | SocFamily::Esp32C6 | SocFamily::Esp32H2
+        ),
+        (),
+    )?;
+    match soc.family {
+        SocFamily::Esp32C5 => {
+            let bus = RegI2cBusKind::Gen3Hp {
+                lpcon_clk_conf: 0x600A_F018,
+                ana_base: 0x600A_F800,
+                has_ana_pd_pu: false,
+            };
+            apply_reg_ops(&C5_ENABLE_PRE_I2C, mmio)?;
+            apply_regi2c_fields(bus, &C5_I2C_EN, mmio)?;
+            apply_reg_ops(&C5_ENABLE_POST_I2C, mmio)?;
+        }
+        SocFamily::Esp32C6 => {
+            let bus = RegI2cBusKind::Gen3Hp {
+                lpcon_clk_conf: 0x600A_F018,
+                ana_base: 0x600A_F800,
+                has_ana_pd_pu: true,
+            };
+            apply_reg_ops(&C6_ENABLE_PRE_I2C, mmio)?;
+            apply_regi2c_fields(bus, &C6_I2C_EN, mmio)?;
+            apply_reg_ops(&C6_ENABLE_POST_I2C, mmio)?;
+        }
+        SocFamily::Esp32H2 => {
+            let bus = RegI2cBusKind::Gen3Hp {
+                lpcon_clk_conf: 0x600A_D008,
+                ana_base: 0x600A_D800,
+                has_ana_pd_pu: true,
+            };
+            apply_reg_ops(&H2_ENABLE_PRE_I2C, mmio)?;
+            apply_regi2c_fields(bus, &H2_I2C_EN, mmio)?;
+            apply_reg_ops(&H2_ENABLE_POST_I2C, mmio)?;
+            if soc.rng_data_reg == 0x600B_280C {
+                // Enable LPPERI_RNG_CFG_ENABLE on ESP32-H2 rev >= 1.2.
+                let _ = mmio_rmw(0x600B_2808, 0, 0x3, mmio)?;
+            }
+        }
+        _ => return Err(()),
+    }
+    ensure(soc.rng_data_reg != 0, ())?;
+    Ok(())
+}
+
+fn disable_gen3_entropy(soc: &SocProfile, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    ensure(
+        matches!(
+            soc.family,
+            SocFamily::Esp32C5 | SocFamily::Esp32C6 | SocFamily::Esp32H2
+        ),
+        (),
+    )?;
+    match soc.family {
+        SocFamily::Esp32C5 => {
+            let bus = RegI2cBusKind::Gen3Hp {
+                lpcon_clk_conf: 0x600A_F018,
+                ana_base: 0x600A_F800,
+                has_ana_pd_pu: false,
+            };
+            apply_reg_ops(&C5_DISABLE_PRE_I2C, mmio)?;
+            apply_regi2c_fields(bus, &C5_I2C_DIS, mmio)?;
+            apply_reg_ops(&C5_DISABLE_POST_I2C, mmio)?;
+        }
+        SocFamily::Esp32C6 => {
+            let bus = RegI2cBusKind::Gen3Hp {
+                lpcon_clk_conf: 0x600A_F018,
+                ana_base: 0x600A_F800,
+                has_ana_pd_pu: true,
+            };
+            apply_reg_ops(&C6_H2_DISABLE_PRE_I2C, mmio)?;
+            apply_regi2c_fields(bus, &C6_I2C_DIS, mmio)?;
+            apply_reg_ops(&C6_H2_DISABLE_POST_I2C, mmio)?;
+        }
+        SocFamily::Esp32H2 => {
+            let bus = RegI2cBusKind::Gen3Hp {
+                lpcon_clk_conf: 0x600A_D008,
+                ana_base: 0x600A_D800,
+                has_ana_pd_pu: true,
+            };
+            if soc.rng_data_reg == 0x600B_280C {
+                // Disable LPPERI_RNG_CFG_ENABLE on ESP32-H2 rev >= 1.2.
+                let _ = mmio_rmw(0x600B_2808, 0x3, 0, mmio)?;
+            }
+            apply_reg_ops(&C6_H2_DISABLE_PRE_I2C, mmio)?;
+            apply_regi2c_fields(bus, &H2_I2C_DIS, mmio)?;
+            apply_reg_ops(&C6_H2_DISABLE_POST_I2C, mmio)?;
+        }
+        _ => return Err(()),
+    }
+    ensure(soc.rng_data_reg != 0, ())?;
+    Ok(())
+}
+
+const fn p4_rng_data_reg_for_rev(major_rev: u8) -> u32 {
+    if major_rev >= 3 {
+        P4_LP_TRNG_DATA_REG
+    } else {
+        P4_LP_SYS_RNG_DATA_REG
+    }
+}
+
+fn decode_p4_major_chip_rev(efuse_mac_sys_2: u32) -> u8 {
+    let lo = (efuse_mac_sys_2 >> 4) & 0x3;
+    let hi = (efuse_mac_sys_2 >> 23) & 0x1;
+    ((hi << 2) | lo) as u8
+}
+
+fn p4_major_chip_rev(mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<u8, ()> {
+    ensure(P4_EFUSE_MAC_SYS_2_REG != 0, ())?;
+    let reg = mmio_read(P4_EFUSE_MAC_SYS_2_REG, mmio)?;
+    let major = decode_p4_major_chip_rev(reg);
+    ensure(major <= 7, ())?;
+    Ok(major)
+}
+
+fn poll_p4_adc_done(mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    ensure(P4_ADC_INT_RAW_REG != 0, ())?;
+    ensure(P4_ADC_INT_CLR_REG != 0, ())?;
+    let mut done = false;
+    for _ in 0..ADC_DONE_MAX_POLLS {
+        if (mmio_read(P4_ADC_INT_RAW_REG, mmio)? & (1 << 31)) != 0 {
+            done = true;
+            break;
+        }
+    }
+    if done {
+        mmio_write(P4_ADC_INT_CLR_REG, 1 << 31, mmio)?;
+    }
+    ensure(P4_ADC_INT_CLR_REG.trailing_zeros() >= 2, ())?;
+    Ok(())
+}
+
+fn enable_p4_entropy(mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(u32, u8), ()> {
+    let bus = RegI2cBusKind::Gen4P4 {
+        lpperi_clk_en: 0x5012_0000,
+        ana_base: 0x5012_4000,
+    };
+    ensure(!P4_ENABLE_PRE_I2C.is_empty(), ())?;
+    apply_reg_ops(&P4_ENABLE_PRE_I2C, mmio)?;
+    apply_regi2c_fields(bus, &P4_I2C_EN_INIT, mmio)?;
+    apply_reg_ops(&P4_ENABLE_MID_OPS, mmio)?;
+    apply_regi2c_fields(bus, &P4_I2C_EN_GRP1, mmio)?;
+    let div_num = mmio_read(P4_HP_ADC_CLK_DIV_REG, mmio)? & 0xFF;
+    let target = if div_num == 0 {
+        100
+    } else {
+        (div_num * 25).min(0xFFF)
+    };
+    let start_ops = [
+        RegOp::Rmw(0x500D_E000, 1 << 0, 0),
+        RegOp::Rmw(P4_ADC_CTRL2_REG, 0x00FF_F000, (1 << 24) | (target << 12)),
+    ];
+    apply_reg_ops(&start_ops, mmio)?;
+    poll_p4_adc_done(mmio)?;
+    let major_rev = p4_major_chip_rev(mmio)?;
+    if major_rev >= 3 {
+        apply_reg_ops(&P4_LP_TRNG_ENABLE_OPS, mmio)?;
+    } else {
+        // Enable LP_SYSTEM RNG timer and SAR entropy mixing on rev < v3.0.
+        let _ = mmio_rmw(P4_LP_SYS_RNG_CFG_REG, 0, (1 << 0) | (1 << 9), mmio)?;
+    }
+    let data_reg = p4_rng_data_reg_for_rev(major_rev);
+    ensure(data_reg != 0, ())?;
+    ensure(data_reg.trailing_zeros() >= 2, ())?;
+    ensure(major_rev <= 7, ())?;
+    Ok((data_reg, major_rev))
+}
+
+fn disable_p4_entropy(major_rev: u8, mmio: &mut impl FnMut(MmioCmd) -> u32) -> Result<(), ()> {
+    ensure(major_rev <= 7, ())?;
+    if major_rev >= 3 {
+        apply_reg_ops(&P4_LP_TRNG_DISABLE_OPS, mmio)?;
+    } else {
+        // Disable LP_SYSTEM RNG SAR mixing and timer on rev < v3.0.
+        let _ = mmio_rmw(P4_LP_SYS_RNG_CFG_REG, (1 << 0) | (1 << 9), 0, mmio)?;
+    }
+    apply_reg_ops(&P4_DISABLE_ADC_OPS, mmio)?;
+    let bus = RegI2cBusKind::Gen4P4 {
+        lpperi_clk_en: 0x5012_0000,
+        ana_base: 0x5012_4000,
+    };
+    apply_regi2c_fields(bus, &P4_I2C_DIS_FIELDS, mmio)?;
+    ensure(P4_DISABLE_ADC_OPS.len() == 4, ())?;
+    ensure(!P4_I2C_DIS_FIELDS.is_empty(), ())?;
+    Ok(())
+}
+
+fn enable_entropy_for_soc(
+    soc: &SocProfile,
+    mmio: &mut impl FnMut(MmioCmd) -> u32,
+) -> Result<(u32, u8), ()> {
+    ensure(soc.rng_data_reg != 0, ())?;
+    ensure(soc.rng_data_reg.trailing_zeros() >= 2, ())?;
+    match soc.family {
+        SocFamily::Esp32 => {
+            apply_reg_ops(&ESP32_ENABLE_OPS, mmio)?;
+            Ok((soc.rng_data_reg, 0))
+        }
+        SocFamily::Esp32S2 => {
+            enable_s2_s3_entropy(false, mmio)?;
+            Ok((soc.rng_data_reg, 0))
+        }
+        SocFamily::Esp32S3 => {
+            enable_s2_s3_entropy(true, mmio)?;
+            Ok((soc.rng_data_reg, 0))
+        }
+        SocFamily::Esp32C2 => {
+            enable_c2_c3_entropy(false, mmio)?;
+            Ok((soc.rng_data_reg, 0))
+        }
+        SocFamily::Esp32C3 => {
+            enable_c2_c3_entropy(true, mmio)?;
+            Ok((soc.rng_data_reg, 0))
+        }
+        SocFamily::Esp32C5 | SocFamily::Esp32C6 | SocFamily::Esp32H2 => {
+            enable_gen3_entropy(soc, mmio)?;
+            Ok((soc.rng_data_reg, 0))
+        }
+        SocFamily::Esp32P4 => enable_p4_entropy(mmio),
+    }
+}
+
+fn disable_entropy_for_soc(
+    soc: &SocProfile,
+    p4_rev: u8,
+    mmio: &mut impl FnMut(MmioCmd) -> u32,
+) -> Result<(), ()> {
+    ensure(soc.rng_data_reg != 0, ())?;
+    ensure(soc.rng_data_reg.trailing_zeros() >= 2, ())?;
+    match soc.family {
+        SocFamily::Esp32 => apply_reg_ops(&ESP32_DISABLE_OPS, mmio),
+        SocFamily::Esp32S2 => disable_s2_s3_entropy(false, mmio),
+        SocFamily::Esp32S3 => disable_s2_s3_entropy(true, mmio),
+        SocFamily::Esp32C2 => disable_c2_c3_entropy(false, mmio),
+        SocFamily::Esp32C3 => disable_c2_c3_entropy(true, mmio),
+        SocFamily::Esp32C5 | SocFamily::Esp32C6 | SocFamily::Esp32H2 => {
+            disable_gen3_entropy(soc, mmio)
+        }
+        SocFamily::Esp32P4 => disable_p4_entropy(p4_rev, mmio),
+    }
+}
+
+fn noop_mmio_exec(cmd: MmioCmd) -> u32 {
+    match cmd {
+        MmioCmd::Read(addr) => {
+            // Host stub ignores MMIO read address and returns zero.
+            let _ = addr;
+            0
+        }
+        MmioCmd::Write(addr, val) => {
+            // Host stub ignores MMIO write operands and returns zero.
+            let _ = (addr, val);
+            0
+        }
+        MmioCmd::Rmw(addr, clear, set) => {
+            // Host stub ignores MMIO RMW operands and returns zero.
+            let _ = (addr, clear, set);
+            0
+        }
+    }
+}
+
 /// Bare-metal multi-SoC SAR-ADC / LPPERI + `RNG_DATA_REG` MMIO driver.
 #[derive(Debug, Default)]
 pub struct TargetRngMmio {
-    clk_en_orig: u32,
-    sar_ctrl_prev: u32,
-    aux_cfg_state: u32,
+    active_data_reg: u32,
+    p4_major_rev: u8,
+    entropy_enabled: bool,
 }
 
 impl TargetRngMmio {
@@ -318,9 +1626,17 @@ impl TargetRngMmio {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            clk_en_orig: 0,
-            sar_ctrl_prev: 0,
-            aux_cfg_state: 0,
+            active_data_reg: 0,
+            p4_major_rev: 0,
+            entropy_enabled: false,
+        }
+    }
+
+    fn effective_data_reg(&self) -> u32 {
+        if self.active_data_reg != 0 {
+            self.active_data_reg
+        } else {
+            rng_data_reg_for_soc(&ACTIVE_SOC)
         }
     }
 }
@@ -328,23 +1644,23 @@ impl TargetRngMmio {
 // DEVIATION R8-8: Bare-metal RNG volatile MMIO helper requires target_arch cfg.
 // Approved by Jose Molina on 2026-12-13.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-fn rng_save_and_set(addr: u32, set_mask: u32) -> u32 {
-    if ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err()
-        || ensure(set_mask != 0, ()).is_err()
-    {
+fn rng_rmw(addr: u32, clear_mask: u32, set_mask: u32) -> u32 {
+    if ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
         return 0;
     }
     // DEVIATION R9-1: Volatile RNG entropy register RMW requires unsafe.
     // Approved by Jose Molina on 2026-12-13.
     // DEVIATION R9-2: Raw pointer cast to verified SoC RNG entropy MMIO reg.
     // Approved by Jose Molina on 2026-12-13.
-    // JUSTIFICATION: Enable hardware entropy source while capturing original
-    // register value for RAII Drop restoration before app jump.
-    // SAFETY: `addr` is non-zero, 4-byte aligned, and taken from
-    // `rng_entropy_config_for_soc(&ACTIVE_SOC)` during single-core boot.
+    // JUSTIFICATION: Read or update hardware entropy register for SAR-ADC/TRNG
+    // setup and symmetric teardown before application jump.
+    // SAFETY: `addr` is non-zero, 4-byte aligned, and taken from static per-SoC
+    // entropy descriptor tables during single-core boot.
     unsafe {
         let orig = core::ptr::read_volatile(addr as *const u32);
-        core::ptr::write_volatile(addr as *mut u32, orig | set_mask);
+        if clear_mask != 0 || set_mask != 0 {
+            core::ptr::write_volatile(addr as *mut u32, (orig & !clear_mask) | set_mask);
+        }
         orig
     }
 }
@@ -360,10 +1676,9 @@ fn rng_restore(addr: u32, orig: u32) {
     // Approved by Jose Molina on 2026-12-13.
     // DEVIATION R9-2: Raw pointer cast to verified SoC RNG entropy MMIO reg.
     // Approved by Jose Molina on 2026-12-13.
-    // JUSTIFICATION: Restore pre-boot entropy clock/SAR/LPPERI register before
-    // jumping to the application.
-    // SAFETY: `addr` is non-zero, 4-byte aligned, and taken from
-    // `rng_entropy_config_for_soc(&ACTIVE_SOC)` during single-core teardown.
+    // JUSTIFICATION: Write hardware entropy control/pattern/reset register.
+    // SAFETY: `addr` is non-zero, 4-byte aligned, and taken from static per-SoC
+    // entropy descriptor tables during single-core boot or teardown.
     unsafe {
         core::ptr::write_volatile(addr as *mut u32, orig);
     }
@@ -378,20 +1693,38 @@ impl RngMmio for TargetRngMmio {
         {
             return;
         }
+        self.entropy_enabled = false;
         // DEVIATION R8-8: Bare-metal RNG entropy enable requires target_arch
         // cfg; host builds record zeroed defaults safely. Approved by Jose
         // Molina on 2026-12-13.
         #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
         {
-            self.clk_en_orig = rng_save_and_set(cfg.reg0_addr, cfg.reg0_set_mask);
-            self.sar_ctrl_prev = rng_save_and_set(cfg.reg1_addr, cfg.reg1_set_mask);
-            self.aux_cfg_state = rng_save_and_set(cfg.reg2_addr, cfg.reg2_set_mask);
+            let mut exec = |cmd: MmioCmd| -> u32 {
+                match cmd {
+                    MmioCmd::Read(addr) => rng_rmw(addr, 0, 0),
+                    MmioCmd::Write(addr, val) => {
+                        rng_restore(addr, val);
+                        0
+                    }
+                    MmioCmd::Rmw(addr, clear, set) => rng_rmw(addr, clear, set),
+                }
+            };
+            if let Ok((data_reg, rev)) = enable_entropy_for_soc(&ACTIVE_SOC, &mut exec) {
+                self.active_data_reg = data_reg;
+                self.p4_major_rev = rev;
+            }
+            self.entropy_enabled = true;
         }
-        let _ = cfg;
+        if !self.entropy_enabled {
+            // Host builds exercise the enable descriptor with a no-op stub.
+            let _ = enable_entropy_for_soc(&ACTIVE_SOC, &mut noop_mmio_exec);
+            self.active_data_reg = cfg.data_reg;
+            self.entropy_enabled = true;
+        }
     }
 
     fn read_rng_word(&self) -> u32 {
-        let data_reg = rng_data_reg_for_soc(&ACTIVE_SOC);
+        let data_reg = self.effective_data_reg();
         if ensure(data_reg != 0, ()).is_err()
             || ensure(data_reg.trailing_zeros() >= 2, ()).is_err()
             || ensure(MAX_RNG_BYTES == 4096, ()).is_err()
@@ -409,7 +1742,7 @@ impl RngMmio for TargetRngMmio {
             // Approved by Jose Molina on 2026-12-13.
             // JUSTIFICATION: Read 32-bit hardware entropy word from SoC HWRNG.
             // SAFETY: `data_reg` is verified non-zero and 4-byte aligned from
-            // `ACTIVE_SOC.rng_data_reg`.
+            // `ACTIVE_SOC.rng_data_reg` or rev-checked P4 `LP_TRNG_DATA_REG`.
             unsafe { core::ptr::read_volatile(data_reg as *const u32) }
         }
         // DEVIATION R8-8: Host stub for RNG_DATA_REG read.
@@ -433,15 +1766,27 @@ impl RngMmio for TargetRngMmio {
         // Jose Molina on 2026-12-13.
         #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
         {
-            rng_restore(cfg.reg2_addr, self.aux_cfg_state);
-            rng_restore(cfg.reg1_addr, self.sar_ctrl_prev);
-            rng_restore(cfg.reg0_addr, self.clk_en_orig);
+            let mut exec = |cmd: MmioCmd| -> u32 {
+                match cmd {
+                    MmioCmd::Read(addr) => rng_rmw(addr, 0, 0),
+                    MmioCmd::Write(addr, val) => {
+                        rng_restore(addr, val);
+                        0
+                    }
+                    MmioCmd::Rmw(addr, clear, set) => rng_rmw(addr, clear, set),
+                }
+            };
+            // Best-effort teardown prior to application jump.
+            let _ = disable_entropy_for_soc(&ACTIVE_SOC, self.p4_major_rev, &mut exec);
+            self.entropy_enabled = false;
         }
-        let prev_saved = self.clk_en_orig | self.sar_ctrl_prev | self.aux_cfg_state;
-        self.clk_en_orig = 0;
-        self.sar_ctrl_prev = 0;
-        self.aux_cfg_state = 0;
-        let _ = (cfg, prev_saved);
+        if self.entropy_enabled {
+            // Host builds exercise the disable descriptor with a no-op stub.
+            let _ = disable_entropy_for_soc(&ACTIVE_SOC, self.p4_major_rev, &mut noop_mmio_exec);
+        }
+        self.active_data_reg = 0;
+        self.p4_major_rev = 0;
+        self.entropy_enabled = false;
     }
 }
 
@@ -693,5 +2038,216 @@ mod tests {
         assert_eq!(c5.reg1_addr, 0x600B_2824);
         let p4 = rng_entropy_config_for_soc(&ESP32P4_PROFILE);
         assert_eq!(p4.reg0_addr, 0x5011_01C0);
+    }
+
+    struct SimRegBank {
+        regs: [(u32, u32); 64],
+        len: usize,
+        writes: usize,
+        i2c_regs: [u8; 16],
+    }
+
+    impl SimRegBank {
+        fn new() -> Self {
+            Self {
+                regs: [(0, 0); 64],
+                len: 0,
+                writes: 0,
+                i2c_regs: [0; 16],
+            }
+        }
+
+        fn get(&self, addr: u32) -> u32 {
+            for &(a, v) in &self.regs[..self.len] {
+                if a == addr {
+                    return v;
+                }
+            }
+            0
+        }
+
+        fn set(&mut self, addr: u32, val: u32) {
+            for entry in &mut self.regs[..self.len] {
+                if entry.0 == addr {
+                    entry.1 = val;
+                    return;
+                }
+            }
+            if self.len < self.regs.len() {
+                self.regs[self.len] = (addr, val);
+                self.len += 1;
+            }
+        }
+
+        fn exec(&mut self, cmd: MmioCmd) -> u32 {
+            match cmd {
+                MmioCmd::Read(addr) => {
+                    if addr == P4_ADC_INT_RAW_REG {
+                        return 1 << 31;
+                    }
+                    self.get(addr)
+                }
+                MmioCmd::Write(addr, val) => {
+                    self.writes += 1;
+                    if matches!(
+                        addr,
+                        0x6000_E000
+                            | 0x6000_E004
+                            | 0x6004_E800
+                            | 0x600A_F800
+                            | 0x600A_F804
+                            | 0x600A_D800
+                            | 0x600A_D804
+                            | 0x5012_4000
+                    ) && (val & 0xFF) == u32::from(I2C_SAR_ADC_BLOCK)
+                    {
+                        let reg_add = ((val >> 8) & 0xFF) as usize;
+                        if (val & REGI2C_WR_BIT) != 0 {
+                            let data = ((val >> 16) & 0xFF) as u8;
+                            if reg_add < self.i2c_regs.len() {
+                                self.i2c_regs[reg_add] = data;
+                            }
+                            self.set(addr, val & !REGI2C_BUSY_BIT);
+                        } else {
+                            let cur = if reg_add < self.i2c_regs.len() {
+                                u32::from(self.i2c_regs[reg_add])
+                            } else {
+                                0
+                            };
+                            self.set(addr, (val & !0x00FF_0000) | (cur << 16));
+                        }
+                    } else {
+                        self.set(addr, val);
+                    }
+                    0
+                }
+                MmioCmd::Rmw(addr, clear_mask, set_mask) => {
+                    self.writes += 1;
+                    let orig = self.get(addr);
+                    self.set(addr, (orig & !clear_mask) | set_mask);
+                    orig
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_esp32_full_sar_i2s_enable_and_symmetric_disable() {
+        let mut sim = SimRegBank::new();
+        let (data_reg, _) =
+            enable_entropy_for_soc(&ESP32_PROFILE, &mut |cmd| sim.exec(cmd)).unwrap();
+        assert_eq!(data_reg, ESP32_PROFILE.rng_data_reg);
+        assert_ne!(sim.get(0x3FF0_00CC) & (1 << 15), 0);
+        assert_ne!(sim.get(0x3FF0_00C0) & (1 << 4), 0);
+        assert_eq!(sim.get(0x3FF6_602C), 0xADAD_ADAD);
+        assert_eq!(sim.get(0x3FF6_6038), 0xADAD_ADAD);
+        assert_ne!(sim.get(0x3FF4_880C) & 0x000C_0000, 0);
+        assert_ne!(sim.get(0x3FF4_8800) & (1 << 27), 0);
+        assert_ne!(sim.get(0x3FF4_8890) & (1 << 28), 0);
+        assert_ne!(sim.get(0x3FF6_6010) & (1 << 26), 0);
+        assert_ne!(sim.get(0x3FF4_F0A8) & ((1 << 5) | (1 << 4) | (1 << 3)), 0);
+        assert_ne!(sim.get(0x3FF4_F008) & (1 << 5), 0);
+
+        disable_entropy_for_soc(&ESP32_PROFILE, 0, &mut |cmd| sim.exec(cmd)).unwrap();
+        assert_eq!(sim.get(0x3FF4_F008) & (1 << 5), 0);
+        assert_eq!(sim.get(0x3FF0_00C0) & (1 << 4), 0);
+        assert_eq!(sim.get(0x3FF4_8800) & (1 << 27), 0);
+        assert_eq!(sim.get(0x3FF4_8890) & (1 << 28), 0);
+        assert_eq!(sim.get(0x3FF4_882C) & ((1 << 4) | 0x3), 0);
+        assert_eq!(sim.get(0x3FF6_6010) & ((1 << 2) | (1 << 5) | (1 << 26)), 0);
+        assert_eq!(sim.get(0x3FF4_880C) & 0x000C_0000, 0);
+        assert_eq!(sim.get(0x3FF4_80A8) & 0xE000_0000, 0);
+    }
+
+    #[test]
+    fn test_all_nine_socs_complete_sar_and_trng_init_and_disable() {
+        let non_p4 = [
+            (&ESP32S2_PROFILE, 0x3F44_0004u32, 0x3F40_883Cu32),
+            (&ESP32S3_PROFILE, 0x6004_0004u32, 0x6000_883Cu32),
+            (&ESP32C2_PROFILE, 0x6004_0004u32, 0x6000_8108u32),
+            (&ESP32C3_PROFILE, 0x6004_0004u32, 0x6000_811Cu32),
+            (&ESP32C5_PROFILE, 0x6000_E004u32, 0x600B_2800u32),
+            (&ESP32C6_PROFILE, 0x6000_E004u32, 0x600B_2800u32),
+            (&ESP32H2_PROFILE, 0x6000_E004u32, 0x600B_2800u32),
+        ];
+        for (soc, timer_reg, aux_reg) in non_p4 {
+            let mut sim = SimRegBank::new();
+            let (data_reg, rev) = enable_entropy_for_soc(soc, &mut |cmd| sim.exec(cmd)).unwrap();
+            assert_eq!(data_reg, soc.rng_data_reg);
+            assert_eq!(rev, 0);
+            assert_ne!(sim.get(timer_reg) & (1 << 24), 0, "{}", soc.name);
+            assert_ne!(sim.get(aux_reg), 0, "{}", soc.name);
+            assert!(sim.writes >= 10, "{} writes={}", soc.name, sim.writes);
+
+            disable_entropy_for_soc(soc, rev, &mut |cmd| sim.exec(cmd)).unwrap();
+            assert_eq!(sim.get(timer_reg) & (1 << 24), 0, "{}", soc.name);
+        }
+
+        // C2/C3 enable DIG_CLK8M_EN, APB_SARADC reset release, and pattern table.
+        let mut c3_sim = SimRegBank::new();
+        c3_sim.set(0x600C_0018, 1 << 28);
+        enable_entropy_for_soc(&ESP32C3_PROFILE, &mut |cmd| c3_sim.exec(cmd)).unwrap();
+        assert_ne!(c3_sim.get(0x6000_8070) & (1 << 10), 0);
+        assert_eq!(c3_sim.get(0x600C_0018) & (1 << 28), 0);
+        assert_eq!(c3_sim.get(0x6004_0018), 0x009C_FFFF);
+        assert_eq!(c3_sim.i2c_regs[7] & (1 << 6), 1 << 6);
+        disable_entropy_for_soc(&ESP32C3_PROFILE, 0, &mut |cmd| c3_sim.exec(cmd)).unwrap();
+        assert_eq!(c3_sim.i2c_regs[7] & (1 << 6), 0);
+
+        // C6 sets PCR_SARADC, APB_SARADC pattern/timer, PMU I2C, and LPPERI RNG clk.
+        let mut c6_sim = SimRegBank::new();
+        enable_entropy_for_soc(&ESP32C6_PROFILE, &mut |cmd| c6_sim.exec(cmd)).unwrap();
+        assert_eq!(c6_sim.get(0x6000_E018), 0x0096_5000);
+        assert_ne!(c6_sim.get(0x6009_6080) & (1 << 2), 0);
+        assert_ne!(c6_sim.get(0x600B_2800) & (1 << 24), 0);
+        assert_eq!(c6_sim.i2c_regs[0], 0x66);
+        assert_eq!(c6_sim.i2c_regs[1], 0x08);
+        disable_entropy_for_soc(&ESP32C6_PROFILE, 0, &mut |cmd| c6_sim.exec(cmd)).unwrap();
+        assert_eq!(c6_sim.get(0x600B_2800) & (1 << 24), 0);
+        assert_eq!(c6_sim.get(0x6009_6080), 0x5);
+    }
+
+    #[test]
+    fn test_esp32p4_chip_rev_selects_lp_sys_vs_dedicated_lp_trng() {
+        // Rev v1.0 (major=1, minor=0): uses LP_SYSTEM_REG_RNG_DATA_REG + SAR mixing.
+        let mut sim_v1 = SimRegBank::new();
+        sim_v1.set(P4_EFUSE_MAC_SYS_2_REG, 1 << 4);
+        sim_v1.set(P4_HP_ADC_CLK_DIV_REG, 4);
+        let (data_v1, rev_v1) =
+            enable_entropy_for_soc(&ESP32P4_PROFILE, &mut |cmd| sim_v1.exec(cmd)).unwrap();
+        assert_eq!(rev_v1, 1);
+        assert_eq!(data_v1, P4_LP_SYS_RNG_DATA_REG);
+        assert_ne!(sim_v1.get(P4_LP_SYS_RNG_CFG_REG) & ((1 << 0) | (1 << 9)), 0);
+        assert_eq!(sim_v1.get(P4_LP_TRNG_CFG_REG), 0);
+        assert_eq!(sim_v1.get(0x500D_E018), 0x00AC_B2CB);
+        assert_eq!(sim_v1.i2c_regs[0], 0x76);
+        assert_eq!(sim_v1.i2c_regs[1], 0x08);
+        assert_ne!(sim_v1.get(P4_ADC_INT_CLR_REG) & (1 << 31), 0);
+
+        disable_entropy_for_soc(&ESP32P4_PROFILE, rev_v1, &mut |cmd| sim_v1.exec(cmd)).unwrap();
+        assert_eq!(sim_v1.get(P4_LP_SYS_RNG_CFG_REG) & ((1 << 0) | (1 << 9)), 0);
+        assert_eq!(sim_v1.get(P4_ADC_CTRL2_REG) & (1 << 24), 0);
+
+        // Rev v3.0 (major=3: lo=3 -> 0x3 << 4): uses dedicated LP_TRNG (0x5012_6000).
+        let mut sim_v3 = SimRegBank::new();
+        sim_v3.set(P4_EFUSE_MAC_SYS_2_REG, 3 << 4);
+        let (data_v3, rev_v3) =
+            enable_entropy_for_soc(&ESP32P4_PROFILE, &mut |cmd| sim_v3.exec(cmd)).unwrap();
+        assert_eq!(rev_v3, 3);
+        assert_eq!(data_v3, P4_LP_TRNG_DATA_REG);
+        assert_ne!(sim_v3.get(P4_LP_TRNG_DATE_REG) & (1 << 31), 0);
+        assert_ne!(sim_v3.get(P4_LP_TRNG_RSTN_REG) & 1, 0);
+        assert_eq!(
+            sim_v3.get(P4_LP_TRNG_CFG_REG) & 0x3FF,
+            1 | (255 << 1) | (1 << 9)
+        );
+
+        disable_entropy_for_soc(&ESP32P4_PROFILE, rev_v3, &mut |cmd| sim_v3.exec(cmd)).unwrap();
+        assert_eq!(sim_v3.get(P4_LP_TRNG_CFG_REG) & ((1 << 0) | (1 << 9)), 0);
+        assert_eq!(sim_v3.get(P4_LP_TRNG_DATE_REG) & (1 << 31), 0);
+
+        // Rev v4.0 (major=4: hi=1 at bit 23, lo=0): also selects LP_TRNG.
+        assert_eq!(decode_p4_major_chip_rev(1 << 23), 4);
+        assert_eq!(p4_rng_data_reg_for_rev(4), P4_LP_TRNG_DATA_REG);
     }
 }

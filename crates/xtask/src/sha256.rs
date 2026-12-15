@@ -117,6 +117,10 @@ const fn s1(x: u32) -> u32 {
 /// `2^64` bits).
 pub const MAX_MESSAGE_BYTES: u64 = u64::MAX >> 3;
 
+/// Maximum 64-byte SHA-256 blocks accepted in a single [`Sha256::update`] call
+/// (256 MiB, sized for host bootloader images).
+const MAX_UPDATE_BLOCKS: usize = 4_194_304;
+
 /// Error returned when a SHA-256 input exceeds the RFC 6234 maximum length
 /// (`< 2^64` bits, i.e., `<= 2^61 - 1` bytes) or internal buffer invariants.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,6 +185,7 @@ impl Sha256 {
     pub fn update(&mut self, mut data: &[u8]) -> Result<(), Sha256LengthError> {
         ensure_len(self.buf_len < 64)?;
         ensure_len(self.total_len_bytes <= MAX_MESSAGE_BYTES)?;
+        ensure_len(data.len() / 64 <= MAX_UPDATE_BLOCKS)?;
         let added = u64::try_from(data.len()).map_err(|_| Sha256LengthError)?;
         ensure_len(added <= MAX_MESSAGE_BYTES)?;
         let new_total = self
@@ -218,11 +223,7 @@ impl Sha256 {
         ensure_len(u64::try_from(data.len()).is_ok_and(|n| n <= MAX_MESSAGE_BYTES))?;
         let (chunks, remainder) = data.as_chunks::<64>();
         ensure_len(remainder.len() < 64)?;
-        ensure_len(chunks.len().saturating_mul(64) <= data.len())?;
-        for chunk in chunks {
-            ensure_len(chunk.len() == 64)?;
-            Self::transform_block(&mut self.state, chunk);
-        }
+        Self::process_chunks(&mut self.state, chunks)?;
 
         if !remainder.is_empty() {
             ensure_len(remainder.len() < 64)?;
@@ -236,6 +237,20 @@ impl Sha256 {
         ensure_len(self.buf_len < 64)?;
         ensure_len(self.total_len_bytes <= MAX_MESSAGE_BYTES)?;
         ensure_len(self.total_len_bytes == new_total)?;
+        Ok(())
+    }
+
+    fn process_chunks(state: &mut [u32; 8], chunks: &[[u8; 64]]) -> Result<(), Sha256LengthError> {
+        ensure_len(chunks.len() <= MAX_UPDATE_BLOCKS)?;
+        let mut processed_blocks: usize = 0;
+        for i in 0..MAX_UPDATE_BLOCKS {
+            let Some(chunk) = chunks.get(i) else {
+                break;
+            };
+            Self::transform_block(state, chunk);
+            processed_blocks += 1;
+        }
+        ensure_len(processed_blocks == chunks.len())?;
         Ok(())
     }
 
@@ -384,6 +399,7 @@ impl Sha256 {
         Ok(out)
     }
 
+    #[cfg(test)]
     fn encode_hex(digest: [u8; 32]) -> String {
         let mut hex = String::with_capacity(64);
         for byte in digest {
@@ -418,6 +434,7 @@ impl Sha256 {
     ///
     /// Returns [`Sha256LengthError`] if `data.len()` exceeds
     /// [`MAX_MESSAGE_BYTES`].
+    #[cfg(test)]
     pub fn try_digest_hex(data: &[u8]) -> Result<String, Sha256LengthError> {
         ensure_len(u64::try_from(data.len()).is_ok_and(|n| n <= MAX_MESSAGE_BYTES))?;
         let digest = Self::try_digest(data)?;

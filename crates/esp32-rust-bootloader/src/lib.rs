@@ -108,9 +108,10 @@ pub use gpio16::{init_gpio16_psram_cs, Gpio16ReadReg, Gpio16WriteReg, GpioMmio};
 pub use gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 pub use hw_crypto::{
     CryptoHwError, EccPointVerifier, EcdsaCurve, HwEcc, HwSha256, HwSha256Stream,
-    Sha256Accelerator, ShaMmioOps, SoftwareSha256Accel, TargetHwSha256, TargetShaMmio,
-    MAX_SHA_BUSY_POLLS,
+    Sha256Accelerator, ShaMmioOps, SoftwareSha256Accel, MAX_SHA_BUSY_POLLS,
 };
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+pub use hw_crypto::{TargetHwSha256, TargetShaMmio};
 pub use image_verify::{
     parse_app_image_for_fast_wake, verify_app_image, verify_app_image_for_soc, ImageLoadMode,
     ImageVerifyError, SegmentKind, VerifiedImage, VerifiedSegment,

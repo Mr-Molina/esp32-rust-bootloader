@@ -13,8 +13,6 @@ const SECTOR_BYTES: u32 = 4096;
 
 /// Maximum supported strap hold duration in seconds.
 const MAX_HOLD_SEC: u8 = 60;
-/// Maximum hold-loop iterations (`60 * 1000` ms) for static loop bounds.
-const MAX_HOLD_MS: usize = 60_000;
 /// Maximum sectors erased in a single factory-reset pass (`16 MiB / 4 KiB`).
 const MAX_ERASE_SECTORS: u32 = 4096;
 /// Maximum GPIO pin index supported across ESP32-family `SoCs`.
@@ -178,6 +176,7 @@ pub fn check_long_hold_gpio<G: GpioMmio, W: WdtMmio>(
     hold_sec: u8,
     mut delay_1ms: impl FnMut(),
 ) -> Result<StrapHoldOutcome, StrapError> {
+    const MAX_HOLD_MS: usize = 60_000;
     ensure(
         (1..=MAX_HOLD_SEC).contains(&hold_sec),
         StrapError::InvalidHoldTime,

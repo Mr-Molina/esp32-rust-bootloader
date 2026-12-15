@@ -52,20 +52,18 @@ pub fn encode_efuse_esp32_3_4(
             .ok_or(EfuseError::InvalidInput)?;
         let mut xor_val = 0u8;
         let mut mul_val = 0u32;
-        for (i, &byte) in src.iter().enumerate() {
-            if let Some(slot) = dst.get_mut(i) {
-                *slot = byte;
-            }
+        for i in 0..6usize {
+            let byte = *src.get(i).ok_or(EfuseError::InvalidInput)?;
+            let slot = dst.get_mut(i).ok_or(EfuseError::InvalidInput)?;
+            *slot = byte;
             xor_val ^= byte;
             let weight = u32::try_from(i).map_err(|_| EfuseError::InvalidInput)? + 1;
             mul_val += weight * byte.count_ones();
         }
-        if let Some(slot6) = dst.get_mut(6) {
-            *slot6 = xor_val;
-        }
-        if let Some(slot7) = dst.get_mut(7) {
-            *slot7 = (mul_val & 0xFF) as u8;
-        }
+        let slot6 = dst.get_mut(6).ok_or(EfuseError::InvalidInput)?;
+        *slot6 = xor_val;
+        let slot7 = dst.get_mut(7).ok_or(EfuseError::InvalidInput)?;
+        *slot7 = (mul_val & 0xFF) as u8;
     }
     ensure(
         out_32b[6]
@@ -105,22 +103,24 @@ pub fn encode_efuse_rs_44_32(data_32b: &[u8; 32], parity_12b: &mut [u8; 12]) {
         rem.copy_within(1..12, 0);
         rem[11] = 0;
         if factor != 0 {
-            for (slot, &gen_coeff) in rem.iter_mut().zip(GEN.iter()) {
-                let mut a = gen_coeff;
-                let mut b = factor;
-                let mut prod = 0u8;
-                for _ in 0..8 {
-                    if (b & 1) != 0 {
-                        prod ^= a;
+            for i in 0..12usize {
+                if let (Some(&gen_val), Some(rem_slot)) = (GEN.get(i), rem.get_mut(i)) {
+                    let mut a = gen_val;
+                    let mut b = factor;
+                    let mut prod = 0u8;
+                    for _ in 0..8 {
+                        if (b & 1) != 0 {
+                            prod ^= a;
+                        }
+                        let hi = a & 0x80;
+                        a <<= 1;
+                        if hi != 0 {
+                            a ^= 0x1D;
+                        }
+                        b >>= 1;
                     }
-                    let hi = a & 0x80;
-                    a <<= 1;
-                    if hi != 0 {
-                        a ^= 0x1D;
-                    }
-                    b >>= 1;
+                    *rem_slot ^= prod;
                 }
-                *slot ^= prod;
             }
         }
     }
@@ -146,7 +146,10 @@ pub fn next_spi_boot_crypt_cnt_bit(cnt: u8) -> Result<u8, EfuseError> {
 ///
 /// # Errors
 /// Returns [`EfuseError::SaturatedCounter`] when all counter bits are burned.
-pub fn next_crypt_cnt_bit_for_scheme(scheme: FlashCryptScheme, cnt: u8) -> Result<u8, EfuseError> {
+pub(crate) fn next_crypt_cnt_bit_for_scheme(
+    scheme: FlashCryptScheme,
+    cnt: u8,
+) -> Result<u8, EfuseError> {
     match scheme {
         FlashCryptScheme::Esp32Aes256Cnt7 => {
             ensure((cnt & !0x7F) == 0, EfuseError::InvalidInput)?;
@@ -166,7 +169,7 @@ pub fn next_crypt_cnt_bit_for_scheme(scheme: FlashCryptScheme, cnt: u8) -> Resul
 /// # Errors
 /// Returns [`EfuseError::KeyManagerRecoveryFailed`] if the header magic is
 /// invalid.
-pub fn validate_key_manager_recovery_header(hdr: &[u8; 4]) -> Result<(), EfuseError> {
+pub(crate) fn validate_key_manager_recovery_header(hdr: &[u8; 4]) -> Result<(), EfuseError> {
     ensure(hdr[0] == 0x4B, EfuseError::KeyManagerRecoveryFailed)?;
     ensure(hdr[1] == 0x4D, EfuseError::KeyManagerRecoveryFailed)?;
     ensure(hdr[2] == 0x52, EfuseError::KeyManagerRecoveryFailed)?;

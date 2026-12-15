@@ -172,18 +172,58 @@ extern "C" fn start_rust() -> ! {
     esp32_rust_bootloader::run_bootloader()
 }
 
+/// Byte offset of `UART_STATUS_REG` from the UART peripheral base address.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+const UART_STATUS_OFFSET: u32 = 0x001C;
+
+/// Mask covering `UART_TXFIFO_CNT` (`[23:16]`) and `UART_ST_UTX_OUT` (`[27:24]`).
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+const UART_TX_BUSY_MASK: u32 = 0x0FFF_0000;
+
+/// Maximum poll iterations when draining the active UART TX FIFO on panic.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+const PANIC_UART_TX_DRAIN_MAX_POLLS: u32 = 500_000;
+
+/// Returns the `UART_STATUS_REG` MMIO address to drain on panic, or `None`
+/// when UART flushing is skipped (`log-none` or USB-Serial-JTAG console).
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+const fn panic_uart_status_reg_addr(
+    log_level: esp32_rust_bootloader::BootLogLevel,
+    usb_jtag_enabled: bool,
+    soc: &esp32_rust_bootloader::soc::SocProfile,
+    uart_num: u8,
+) -> Option<u32> {
+    if matches!(log_level, esp32_rust_bootloader::BootLogLevel::None) || usb_jtag_enabled {
+        return None;
+    }
+    match esp32_rust_bootloader::console::uart_base_for_soc(soc, uart_num) {
+        Some(base) if base != 0 => base.checked_add(UART_STATUS_OFFSET),
+        _ => None,
+    }
+}
+
+/// Polls a UART status source up to `max_polls` times until `UART_TX_BUSY_MASK`
+/// clears, returning `true` if the TX FIFO drained or `false` on timeout.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32", test))]
+fn drain_uart_tx_bounded<F>(max_polls: u32, mut read_status: F) -> bool
+where
+    F: FnMut() -> u32,
+{
+    let mut polls = 0u32;
+    while polls < max_polls {
+        if (read_status() & UART_TX_BUSY_MASK) == 0 {
+            return true;
+        }
+        polls += 1;
+    }
+    false
+}
+
 // DEVIATION R8-8: Target arch gate provides bare-metal panic handler.
 // Approved by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 #[panic_handler]
 fn panic(_info: &core::panic::PanicInfo) -> ! {
-    // JUSTIFICATION: Mask ROM UART0 flush drains pending bytes before reset
-    // without requiring the `RomCache` singleton.
-    // SAFETY: Matches Mask ROM `STATUS uart_tx_flush(uint8_t)` in `linkall.x`.
-    extern "C" {
-        fn uart_tx_flush(uart_no: u8) -> i32;
-    }
-
     // DEVIATION R9-1: Panic reset steals TargetWdtMmio to record breadcrumb.
     // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Diverging panic handler records a forensic breadcrumb and
@@ -192,11 +232,21 @@ fn panic(_info: &core::panic::PanicInfo) -> ! {
     // immediately inside `sw_reset_and_halt`.
     let mut wdt = unsafe { esp32_rust_bootloader::TargetWdtMmio::steal() };
     esp32_rust_bootloader::record_boot_stage(&mut wdt, esp32_rust_bootloader::BOOT_FAIL_PANIC);
-    // DEVIATION R9-1: Mask ROM uart_tx_flush FFI call requires unsafe.
-    // Approved by Jose Molina on 2026-12-12.
-    // JUSTIFICATION: Drain UART0 TX FIFO before reset latches.
-    // SAFETY: Valid UART ID 0; return status is ignored on panic.
-    let _ = unsafe { uart_tx_flush(0) }; // Intentionally ignore flush status.
+    if let Some(status_addr) = panic_uart_status_reg_addr(
+        esp32_rust_bootloader::ACTIVE_BOOT_LOG_LEVEL,
+        esp32_rust_bootloader::USB_JTAG_CONSOLE_ENABLED,
+        &esp32_rust_bootloader::soc::ACTIVE_SOC,
+        esp32_rust_bootloader::ACTIVE_BOOT_CONFIG.uart_num,
+    ) {
+        let status_reg = status_addr as *const u32;
+        // JUSTIFICATION: Bounded MMIO poll drains the active UART TX FIFO
+        // before reset without blocking indefinitely if UART is unclocked.
+        // SAFETY: `status_addr` is derived from `ACTIVE_SOC.uart{0,1}_base + 0x1C`
+        // (non-zero 4-byte-aligned MMIO address) with interrupts masked.
+        let _ = drain_uart_tx_bounded(PANIC_UART_TX_DRAIN_MAX_POLLS, || unsafe {
+            core::ptr::read_volatile(status_reg)
+        });
+    }
     esp32_rust_bootloader::sw_reset_and_halt(&mut wdt)
 }
 
@@ -350,8 +400,66 @@ mod tests {
             .expect("panic handler must exist");
         assert!(panic_fn.contains("TargetWdtMmio::steal()"));
         assert!(panic_fn.contains("BOOT_FAIL_PANIC"));
-        assert!(panic_fn.contains("uart_tx_flush(0)"));
+        assert!(panic_fn.contains("drain_uart_tx_bounded"));
+        assert!(panic_fn.contains("PANIC_UART_TX_DRAIN_MAX_POLLS"));
+        assert!(!prod_src.contains("uart_tx_flush"));
         assert!(panic_fn.contains("sw_reset_and_halt(&mut wdt)"));
         assert!(!prod_src.contains(concat!("#", "[allow(")));
+    }
+
+    #[test]
+    fn panic_uart_status_reg_addr_respects_console_mode_and_uart_num() {
+        use esp32_rust_bootloader::{soc::ESP32_PROFILE, BootLogLevel};
+
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::None, false, &ESP32_PROFILE, 0),
+            None
+        );
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::Error, true, &ESP32_PROFILE, 0),
+            None
+        );
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::Info, false, &ESP32_PROFILE, 0),
+            Some(ESP32_PROFILE.uart0_base + super::UART_STATUS_OFFSET)
+        );
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::Info, false, &ESP32_PROFILE, 1),
+            Some(ESP32_PROFILE.uart1_base + super::UART_STATUS_OFFSET)
+        );
+        assert_eq!(
+            super::panic_uart_status_reg_addr(BootLogLevel::Info, false, &ESP32_PROFILE, 2),
+            None
+        );
+    }
+
+    #[test]
+    fn drain_uart_tx_bounded_terminates_on_idle_and_timeout() {
+        assert_eq!(super::PANIC_UART_TX_DRAIN_MAX_POLLS, 500_000);
+
+        let mut idle_polls = 0u32;
+        assert!(super::drain_uart_tx_bounded(8, || {
+            idle_polls += 1;
+            0
+        }));
+        assert_eq!(idle_polls, 1);
+
+        let mut drain_polls = 0u32;
+        assert!(super::drain_uart_tx_bounded(8, || {
+            drain_polls += 1;
+            if drain_polls < 3 {
+                super::UART_TX_BUSY_MASK
+            } else {
+                0
+            }
+        }));
+        assert_eq!(drain_polls, 3);
+
+        let mut stuck_polls = 0u32;
+        assert!(!super::drain_uart_tx_bounded(5, || {
+            stuck_polls += 1;
+            super::UART_TX_BUSY_MASK
+        }));
+        assert_eq!(stuck_polls, 5);
     }
 }
