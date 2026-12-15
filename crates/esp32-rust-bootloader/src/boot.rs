@@ -5680,7 +5680,8 @@ mod tests {
         flash.write_raw(OTA1_OFFSET, &img1.bytes[..len1]);
         flash.fail_writes = true;
 
-        // seq=2 -> ota_1 ((2-1)%2 = 1, New, fails arm); seq=1 -> ota_0 ((1-1)%2 = 0, Valid).
+        // seq=2 -> ota_1 ((2-1)%2 = 1, New, fails arm);
+        // seq=1 -> ota_0 ((1-1)%2 = 0, Valid).
         let mut m = Mocks::new();
         assert_eq!(m.boot(&mut flash), Ok(0x4008_1000));
         let stages = m.wdt.stages();

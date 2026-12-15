@@ -644,7 +644,7 @@ mod tests {
             let nph = if octal_xspi_hdr { 1u32 } else { 0u32 };
             self.sfdp_table[1] = 0xFF00_0106 | (nph << 16);
             // Header 0: BFPT (id=0x00, rev 1.6, 16 dwords) at ptr=0x30.
-            self.sfdp_table[2] = (16u32 << 24) | (1u32 << 16) | (6u32 << 8) | 0x00;
+            self.sfdp_table[2] = (16u32 << 24) | (1u32 << 16) | (6u32 << 8);
             self.sfdp_table[3] = (0xFFu32 << 24) | 0x30;
             if octal_xspi_hdr {
                 // Parameter Header 1: xSPI Profile 1.0 (id_lsb=0x05, id_msb=0xFF).
