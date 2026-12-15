@@ -428,7 +428,17 @@ pub fn gpio_input_pull_regs_for_soc(
 /// matrix for `soc` using volatile MMIO.
 // DEVIATION R8-8: Target MMIO helpers are target-arch gated.
 // Approved by Jose Molina on 2026-12-13.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 pub(crate) fn configure_spi_wp_pin_mmio(soc: &SocProfile, pin: u8) {
     let Some(regs) = spi_wp_pin_regs_for_soc(soc, pin) else {
         return;
@@ -455,7 +465,17 @@ pub(crate) fn configure_spi_wp_pin_mmio(soc: &SocProfile, pin: u8) {
 /// `IO_MUX` pad on `soc`.
 // DEVIATION R8-8: Target MMIO helpers are target-arch gated.
 // Approved by Jose Molina on 2026-12-13.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 pub(crate) fn configure_gpio_input_pull_mmio(
     soc: &SocProfile,
     pin: u8,
@@ -581,21 +601,61 @@ pub fn init_gpio16_psram_cs<M: GpioMmio>(mmio: &mut M) -> bool {
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 use core::marker::PhantomData;
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 use core::sync::atomic::AtomicBool;
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 static XTENSA_GPIO_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 /// Real hardware MMIO singleton accessor for target GPIO 16 registers
 /// (`!Send + !Sync`).
 #[derive(Debug)]
@@ -606,7 +666,17 @@ pub struct XtensaGpioMmio {
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO MMIO impl.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 impl XtensaGpioMmio {
     /// Claims exclusive ownership of the Xtensa GPIO 16 MMIO singleton.
     ///
@@ -637,7 +707,17 @@ impl XtensaGpioMmio {
 
 // DEVIATION R8-8: Target arch gate for bare-metal GpioMmio trait impl.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 impl GpioMmio for XtensaGpioMmio {
     #[inline]
     fn read_u32(&self, reg: Gpio16ReadReg) -> u32 {
@@ -701,13 +781,17 @@ impl GpioMmio for XtensaGpioMmio {
         pin: u8,
         pull: crate::strap::StrapPullMode,
     ) -> Result<(), crate::strap::StrapError> {
+        crate::soc::ensure(
+            matches!(crate::soc::ACTIVE_SOC.family, SocFamily::Esp32),
+            crate::strap::StrapError::InvalidPin,
+        )?;
         let rdata3 = self.read_u32(Gpio16ReadReg::EfuseBlk0Rdata3);
         let pkg_ver = crate::clock_spi_psram::decode_efuse_pkg_ver(rdata3);
         crate::soc::ensure(
             is_valid_strap_gpio(pin, pkg_ver),
             crate::strap::StrapError::InvalidPin,
         )?;
-        configure_gpio_input_pull_mmio(&crate::soc::ACTIVE_SOC, pin, pull)
+        configure_gpio_input_pull_mmio(&crate::soc::ESP32_PROFILE, pin, pull)
     }
 
     fn configure_spi_wp_pin(&mut self, pin: u8) {
@@ -758,7 +842,17 @@ impl GpioMmio for XtensaGpioMmio {
 
 // DEVIATION R8-8: Target arch gate for bare-metal GPIO16 init wrapper.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 /// Initializes GPIO 16 on physical target hardware using the exclusive
 /// [`XtensaGpioMmio`] singleton. Self-guarding: reads the eFuse package version
 /// first and leaves GPIO16 untouched on packages where it is not PSRAM CS# (see
@@ -1062,6 +1156,54 @@ mod tests {
         assert!(!prod_src.contains("RtcCntlHoldForce"));
         assert!(prod_src.contains("pub fn init_gpio16_xtensa(mmio: &mut XtensaGpioMmio)"));
         assert!(prod_src.contains("configure_spi_wp_pin_mmio(&crate::soc::ACTIVE_SOC, pin)"));
+        assert!(prod_src
+            .contains("configure_gpio_input_pull_mmio(&crate::soc::ESP32_PROFILE, pin, pull)"));
+    }
+
+    #[test]
+    fn test_xtensa_gpio_mmio_is_gated_to_gen1_esp32_only() {
+        let gpio_prod = include_str!("gpio16.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("gpio16.rs production source");
+        let xtensa_section = gpio_prod
+            .split("static XTENSA_GPIO_MMIO_TAKEN")
+            .nth(1)
+            .expect("XtensaGpioMmio section");
+        assert!(!xtensa_section.contains("target_arch = \"riscv32\""));
+        let non_gen1_gates = [
+            "not(feature = \"esp32s2\")",
+            "not(feature = \"esp32s3\")",
+            "not(feature = \"esp32c2\")",
+            "not(feature = \"esp32c3\")",
+            "not(feature = \"esp32c5\")",
+            "not(feature = \"esp32c6\")",
+            "not(feature = \"esp32h2\")",
+            "not(feature = \"esp32p4\")",
+        ];
+        for needle in non_gen1_gates {
+            assert!(
+                xtensa_section.contains(needle),
+                "gpio16.rs missing {needle} gate"
+            );
+        }
+
+        let lib_src = include_str!("lib.rs");
+        let reexport_start = lib_src
+            .find("pub use gpio16::{init_gpio16_psram_cs")
+            .expect("lib.rs gpio16 re-export");
+        let reexport_idx = lib_src
+            .find("pub use gpio16::{init_gpio16_xtensa, XtensaGpioMmio};")
+            .expect("lib.rs XtensaGpioMmio re-export");
+        let reexport_gate = &lib_src[reexport_start..reexport_idx];
+        assert!(reexport_gate.contains("target_arch = \"xtensa\""));
+        assert!(!reexport_gate.contains("target_arch = \"riscv32\""));
+        for needle in non_gen1_gates {
+            assert!(
+                reexport_gate.contains(needle),
+                "lib.rs re-export missing {needle} gate"
+            );
+        }
     }
 
     #[test]

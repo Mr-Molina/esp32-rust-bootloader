@@ -11,9 +11,6 @@ use crate::soc::{ensure, SocFamily, SocProfile, ACTIVE_SOC};
 /// Maximum poll iterations while waiting for the hardware SHA engine.
 pub const MAX_SHA_BUSY_POLLS: usize = 100_000;
 
-/// Maximum poll iterations while waiting for the hardware `ECC_MULT` engine.
-pub const MAX_ECC_BUSY_POLLS: usize = 100_000;
-
 /// Maximum 64-byte SHA-256 blocks processed in a single accelerator call.
 const MAX_SHA_BLOCKS: usize = 65_536;
 
@@ -35,9 +32,9 @@ const GEN2_SHA_MODE_SHA256: u32 = 2;
 const SHA_MAX_REG_OFFSET: u32 = 0x100;
 
 /// Hardware `ECC_MULT` control register offset (`ECC_MULT_CONF_REG`).
-pub const ECC_MULT_CONF_REG: u32 = 0x1C;
+const ECC_MULT_CONF_REG: u32 = 0x1C;
 /// `ECC_MULT` point-on-curve verification work mode (`ECC_MODE_VERIFY`).
-pub const ECC_WORK_MODE_VERIFY: u32 = 2;
+const ECC_WORK_MODE_VERIFY: u32 = 2;
 /// `ECC_MULT_START` bit in `ECC_MULT_CONF_REG`.
 const ECC_MULT_START_BIT: u32 = 1 << 0;
 /// Maximum valid 32-bit aligned offset within the `ECC_MULT` aperture.
@@ -1069,12 +1066,13 @@ fn write_be_coord_to_ecc_mem<M: EccMmioOps>(
 /// Returns [`CryptoHwError::InvalidInputLength`] on malformed coordinate
 /// lengths, [`CryptoHwError::UnsupportedOnSoc`] when `mmio.hw_config()` is
 /// `None`, or [`CryptoHwError::BusyTimeout`] if `ECC_MULT` does not complete
-/// within [`MAX_ECC_BUSY_POLLS`].
-pub fn verify_point_with_mmio<M: EccMmioOps>(
+/// within `MAX_ECC_BUSY_POLLS`.
+fn verify_point_with_mmio<M: EccMmioOps>(
     mmio: &mut M,
     curve: EcdsaCurve,
     pubkey: &[u8],
 ) -> Result<bool, CryptoHwError> {
+    const MAX_ECC_BUSY_POLLS: usize = 100_000;
     let (coord_bytes, key_len_field) = match curve {
         EcdsaCurve::P192 => (24usize, 0u32 << 2),
         EcdsaCurve::P256 => (32usize, 1u32 << 2),
@@ -1129,73 +1127,6 @@ pub fn verify_point_with_mmio<M: EccMmioOps>(
 // Constant-time-friendly software NIST point-on-curve verifier (P-192/256/384)
 // ---------------------------------------------------------------------------
 
-const P192_P: [u32; 6] = [
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFE,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-];
-const P192_B: [u32; 6] = [
-    0xC146_B9B1,
-    0xFEB8_DEEC,
-    0x7224_3049,
-    0x0FA7_E9AB,
-    0xE59C_80E7,
-    0x6421_0519,
-];
-
-const P256_P: [u32; 8] = [
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0x0000_0000,
-    0x0000_0000,
-    0x0000_0000,
-    0x0000_0001,
-    0xFFFF_FFFF,
-];
-const P256_B: [u32; 8] = [
-    0x27D2_604B,
-    0x3BCE_3C3E,
-    0xCC53_B0F6,
-    0x651D_06B0,
-    0x7698_86BC,
-    0xB3EB_BD55,
-    0xAA3A_93E7,
-    0x5AC6_35D8,
-];
-
-const P384_P: [u32; 12] = [
-    0xFFFF_FFFF,
-    0x0000_0000,
-    0x0000_0000,
-    0xFFFF_FFFF,
-    0xFFFF_FFFE,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-    0xFFFF_FFFF,
-];
-const P384_B: [u32; 12] = [
-    0xD3EC_2AEF,
-    0x2A85_C8ED,
-    0x8A2E_D19D,
-    0xC656_398D,
-    0x5013_875A,
-    0x0314_088F,
-    0xFE81_4112,
-    0x181D_9C6E,
-    0xE3F8_2D19,
-    0x988E_056B,
-    0xE23E_E7E4,
-    0xB331_2FA7,
-];
-
 const fn ecc_mont_m_dash(m0: u32) -> u32 {
     let mut inv = 1u32;
     let mut i = 0;
@@ -1206,13 +1137,17 @@ const fn ecc_mont_m_dash(m0: u32) -> u32 {
     inv.wrapping_neg()
 }
 
-fn ct_select<const W: usize>(a: &[u32; W], b: &[u32; W], pick_b_mask: u32) -> [u32; W] {
+fn ct_select<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+    pick_b_mask: u32,
+) -> Result<[u32; W], CryptoHwError> {
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        pick_b_mask == 0 || pick_b_mask == u32::MAX,
+        CryptoHwError::InvalidInputLength,
+    )?;
     let mut out = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure(pick_b_mask == 0 || pick_b_mask == u32::MAX, ()).is_err()
-    {
-        return out;
-    }
     for i in 0..W {
         let av = a.get(i).copied().unwrap_or(0);
         let bv = b.get(i).copied().unwrap_or(0);
@@ -1220,18 +1155,17 @@ fn ct_select<const W: usize>(a: &[u32; W], b: &[u32; W], pick_b_mask: u32) -> [u
             *slot = av ^ (pick_b_mask & (av ^ bv));
         }
     }
-    out
+    Ok(out)
 }
 
-fn ct_eq<const W: usize>(a: &[u32; W], b: &[u32; W]) -> bool {
-    if ensure((6..=12).contains(&W), ()).is_err() || ensure(a.len() == b.len(), ()).is_err() {
-        return false;
-    }
+fn ct_eq<const W: usize>(a: &[u32; W], b: &[u32; W]) -> Result<bool, CryptoHwError> {
+    ensure(W >= 6, CryptoHwError::InvalidCurve)?;
+    ensure(W <= 12, CryptoHwError::InvalidCurve)?;
     let mut diff = 0u32;
     for i in 0..W {
         diff |= a.get(i).copied().unwrap_or(0) ^ b.get(i).copied().unwrap_or(0);
     }
-    diff == 0
+    Ok(diff == 0)
 }
 
 #[inline]
@@ -1240,11 +1174,13 @@ const fn low_u32(val: u64) -> u32 {
     u32::from_le_bytes([b0, b1, b2, b3])
 }
 
-fn fe_add_raw<const W: usize>(a: &[u32; W], b: &[u32; W]) -> ([u32; W], u32) {
+fn fe_add_raw<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+) -> Result<([u32; W], u32), CryptoHwError> {
+    ensure(W >= 6, CryptoHwError::InvalidCurve)?;
+    ensure(W <= 12, CryptoHwError::InvalidCurve)?;
     let mut out = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err() || ensure(a.len() == b.len(), ()).is_err() {
-        return (out, 0);
-    }
     let mut carry = 0u64;
     for i in 0..W {
         let sum = u64::from(a.get(i).copied().unwrap_or(0))
@@ -1255,14 +1191,16 @@ fn fe_add_raw<const W: usize>(a: &[u32; W], b: &[u32; W]) -> ([u32; W], u32) {
         }
         carry = sum >> 32;
     }
-    (out, low_u32(carry))
+    Ok((out, low_u32(carry)))
 }
 
-fn fe_sub_raw<const W: usize>(a: &[u32; W], b: &[u32; W]) -> ([u32; W], u32) {
+fn fe_sub_raw<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+) -> Result<([u32; W], u32), CryptoHwError> {
+    ensure(W >= 6, CryptoHwError::InvalidCurve)?;
+    ensure(W <= 12, CryptoHwError::InvalidCurve)?;
     let mut out = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err() || ensure(a.len() == b.len(), ()).is_err() {
-        return (out, 0);
-    }
     let mut borrow = 0u64;
     for i in 0..W {
         let av = u64::from(a.get(i).copied().unwrap_or(0));
@@ -1273,29 +1211,37 @@ fn fe_sub_raw<const W: usize>(a: &[u32; W], b: &[u32; W]) -> ([u32; W], u32) {
         }
         borrow = u64::from(av < bv);
     }
-    (out, low_u32(borrow))
+    Ok((out, low_u32(borrow)))
 }
 
-fn fe_add_mod<const W: usize>(a: &[u32; W], b: &[u32; W], m: &[u32; W]) -> [u32; W] {
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure((m.first().copied().unwrap_or(0) & 1) == 1, ()).is_err()
-    {
-        return [0u32; W];
-    }
-    let (sum, carry) = fe_add_raw(a, b);
-    let (reduced, borrow) = fe_sub_raw(&sum, m);
+fn fe_add_mod<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+    m: &[u32; W],
+) -> Result<[u32; W], CryptoHwError> {
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        (m.first().copied().unwrap_or(0) & 1) == 1,
+        CryptoHwError::InvalidCurve,
+    )?;
+    let (sum, carry) = fe_add_raw(a, b)?;
+    let (reduced, borrow) = fe_sub_raw(&sum, m)?;
     let use_reduced = 0u32.wrapping_sub(u32::from(carry != 0 || borrow == 0));
     ct_select(&sum, &reduced, use_reduced)
 }
 
-fn fe_sub_mod<const W: usize>(a: &[u32; W], b: &[u32; W], m: &[u32; W]) -> [u32; W] {
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure((m.first().copied().unwrap_or(0) & 1) == 1, ()).is_err()
-    {
-        return [0u32; W];
-    }
-    let (diff, borrow) = fe_sub_raw(a, b);
-    let (wrapped, _) = fe_add_raw(&diff, m);
+fn fe_sub_mod<const W: usize>(
+    a: &[u32; W],
+    b: &[u32; W],
+    m: &[u32; W],
+) -> Result<[u32; W], CryptoHwError> {
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        (m.first().copied().unwrap_or(0) & 1) == 1,
+        CryptoHwError::InvalidCurve,
+    )?;
+    let (diff, borrow) = fe_sub_raw(a, b)?;
+    let (wrapped, _) = fe_add_raw(&diff, m)?;
     let use_wrapped = 0u32.wrapping_sub(u32::from(borrow != 0));
     ct_select(&diff, &wrapped, use_wrapped)
 }
@@ -1305,13 +1251,13 @@ fn ecc_mont_mul<const W: usize>(
     right: &[u32; W],
     modulus: &[u32; W],
     md: u32,
-) -> [u32; W] {
+) -> Result<[u32; W], CryptoHwError> {
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        (modulus.first().copied().unwrap_or(0) & 1) == 1,
+        CryptoHwError::InvalidCurve,
+    )?;
     let mut acc = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure((modulus.first().copied().unwrap_or(0) & 1) == 1, ()).is_err()
-    {
-        return acc;
-    }
     let mut top = 0u64;
     for outer in 0..W {
         let left_limb = u64::from(left.get(outer).copied().unwrap_or(0));
@@ -1347,27 +1293,35 @@ fn ecc_mont_mul<const W: usize>(
         }
         top = top_hi + (last_limb >> 32);
     }
-    let (reduced, borrow) = fe_sub_raw(&acc, modulus);
+    let (reduced, borrow) = fe_sub_raw(&acc, modulus)?;
     let use_reduced = 0u32.wrapping_sub(u32::from(top != 0 || borrow == 0));
     ct_select(&acc, &reduced, use_reduced)
 }
 
-fn ecc_mont_r2<const W: usize>(m: &[u32; W]) -> [u32; W] {
+fn ecc_mont_r2<const W: usize>(m: &[u32; W]) -> Result<[u32; W], CryptoHwError> {
+    const MAX_MONT_BITS: usize = 384;
+    ensure((6..=12).contains(&W), CryptoHwError::InvalidCurve)?;
+    ensure(
+        (m.first().copied().unwrap_or(0) & 1) == 1,
+        CryptoHwError::InvalidCurve,
+    )?;
     let mut cur = [0u32; W];
-    if ensure((6..=12).contains(&W), ()).is_err()
-        || ensure((m.first().copied().unwrap_or(0) & 1) == 1, ()).is_err()
-    {
-        return cur;
-    }
     if let Some(slot) = cur.get_mut(0) {
         *slot = 1;
     }
+    let target_bits = W * 32;
     for _ in 0..2 {
-        for _ in 0..(W * 32) {
-            cur = fe_add_mod(&cur, &cur, m);
+        let mut doubled = 0usize;
+        for bit_idx in 0..MAX_MONT_BITS {
+            if bit_idx >= target_bits {
+                break;
+            }
+            cur = fe_add_mod(&cur, &cur, m)?;
+            doubled += 1;
         }
+        ensure(doubled == target_bits, CryptoHwError::InvalidCurve)?;
     }
-    cur
+    Ok(cur)
 }
 
 fn parse_be_coord<const W: usize>(bytes: &[u8]) -> Result<[u32; W], CryptoHwError> {
@@ -1409,29 +1363,111 @@ fn verify_point_limbs<const W: usize>(
     let qx = parse_be_coord::<W>(x_coord_be)?;
     let qy = parse_be_coord::<W>(y_coord_be)?;
     let zero = [0u32; W];
-    let x_nz = !ct_eq(&qx, &zero);
-    let y_nz = !ct_eq(&qy, &zero);
-    let x_lt_p = fe_sub_raw(&qx, p).1 != 0;
-    let y_lt_p = fe_sub_raw(&qy, p).1 != 0;
+    let x_nz = !ct_eq(&qx, &zero)?;
+    let y_nz = !ct_eq(&qy, &zero)?;
+    let x_lt_p = fe_sub_raw(&qx, p)?.1 != 0;
+    let y_lt_p = fe_sub_raw(&qy, p)?.1 != 0;
     if !(x_nz && y_nz && x_lt_p && y_lt_p) {
         return Ok(false);
     }
     let pd = ecc_mont_m_dash(p.first().copied().unwrap_or(1));
-    let r2 = ecc_mont_r2(p);
+    let r2 = ecc_mont_r2(p)?;
     let mut three = [0u32; W];
     if let Some(slot) = three.get_mut(0) {
         *slot = 3;
     }
-    let x_m = ecc_mont_mul(&qx, &r2, p, pd);
-    let y_m = ecc_mont_mul(&qy, &r2, p, pd);
-    let b_m = ecc_mont_mul(b, &r2, p, pd);
-    let three_m = ecc_mont_mul(&three, &r2, p, pd);
-    let lhs = ecc_mont_mul(&y_m, &y_m, p, pd);
-    let x2 = ecc_mont_mul(&x_m, &x_m, p, pd);
-    let x3 = ecc_mont_mul(&x2, &x_m, p, pd);
-    let ax = ecc_mont_mul(&three_m, &x_m, p, pd);
-    let rhs = fe_add_mod(&fe_sub_mod(&x3, &ax, p), &b_m, p);
-    Ok(ct_eq(&lhs, &rhs))
+    let x_m = ecc_mont_mul(&qx, &r2, p, pd)?;
+    let y_m = ecc_mont_mul(&qy, &r2, p, pd)?;
+    let b_m = ecc_mont_mul(b, &r2, p, pd)?;
+    let three_m = ecc_mont_mul(&three, &r2, p, pd)?;
+    let lhs = ecc_mont_mul(&y_m, &y_m, p, pd)?;
+    let x2 = ecc_mont_mul(&x_m, &x_m, p, pd)?;
+    let x3 = ecc_mont_mul(&x2, &x_m, p, pd)?;
+    let ax = ecc_mont_mul(&three_m, &x_m, p, pd)?;
+    let rhs = fe_add_mod(&fe_sub_mod(&x3, &ax, p)?, &b_m, p)?;
+    ct_eq(&lhs, &rhs)
+}
+
+fn verify_p192_point(qx: &[u8], qy: &[u8]) -> Result<bool, CryptoHwError> {
+    const P192_P: [u32; 6] = [
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFE,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+    ];
+    const P192_B: [u32; 6] = [
+        0xC146_B9B1,
+        0xFEB8_DEEC,
+        0x7224_3049,
+        0x0FA7_E9AB,
+        0xE59C_80E7,
+        0x6421_0519,
+    ];
+    ensure(qx.len() == 24, CryptoHwError::InvalidInputLength)?;
+    ensure(qy.len() == 24, CryptoHwError::InvalidInputLength)?;
+    verify_point_limbs::<6>(qx, qy, &P192_P, &P192_B)
+}
+
+fn verify_p256_point(qx: &[u8], qy: &[u8]) -> Result<bool, CryptoHwError> {
+    const P256_P: [u32; 8] = [
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0000,
+        0x0000_0001,
+        0xFFFF_FFFF,
+    ];
+    const P256_B: [u32; 8] = [
+        0x27D2_604B,
+        0x3BCE_3C3E,
+        0xCC53_B0F6,
+        0x651D_06B0,
+        0x7698_86BC,
+        0xB3EB_BD55,
+        0xAA3A_93E7,
+        0x5AC6_35D8,
+    ];
+    ensure(qx.len() == 32, CryptoHwError::InvalidInputLength)?;
+    ensure(qy.len() == 32, CryptoHwError::InvalidInputLength)?;
+    verify_point_limbs::<8>(qx, qy, &P256_P, &P256_B)
+}
+
+fn verify_p384_point(qx: &[u8], qy: &[u8]) -> Result<bool, CryptoHwError> {
+    const P384_P: [u32; 12] = [
+        0xFFFF_FFFF,
+        0x0000_0000,
+        0x0000_0000,
+        0xFFFF_FFFF,
+        0xFFFF_FFFE,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+        0xFFFF_FFFF,
+    ];
+    const P384_B: [u32; 12] = [
+        0xD3EC_2AEF,
+        0x2A85_C8ED,
+        0x8A2E_D19D,
+        0xC656_398D,
+        0x5013_875A,
+        0x0314_088F,
+        0xFE81_4112,
+        0x181D_9C6E,
+        0xE3F8_2D19,
+        0x988E_056B,
+        0xE23E_E7E4,
+        0xB331_2FA7,
+    ];
+    ensure(qx.len() == 48, CryptoHwError::InvalidInputLength)?;
+    ensure(qy.len() == 48, CryptoHwError::InvalidInputLength)?;
+    verify_point_limbs::<12>(qx, qy, &P384_P, &P384_B)
 }
 
 /// Pure-Rust constant-time-friendly NIST point-on-curve verification
@@ -1441,7 +1477,8 @@ fn verify_point_limbs<const W: usize>(
 /// # Errors
 /// Returns [`CryptoHwError::InvalidInputLength`] if `pubkey.len()` does not
 /// match `curve` (`48`, `64`, or `96` bytes).
-pub fn verify_nist_point_sw(curve: EcdsaCurve, pubkey: &[u8]) -> Result<bool, CryptoHwError> {
+fn verify_nist_point_sw(curve: EcdsaCurve, pubkey: &[u8]) -> Result<bool, CryptoHwError> {
+    ensure(!pubkey.is_empty(), CryptoHwError::InvalidInputLength)?;
     let coord_bytes = match curve {
         EcdsaCurve::P192 => 24usize,
         EcdsaCurve::P256 => 32usize,
@@ -1457,12 +1494,10 @@ pub fn verify_nist_point_sw(curve: EcdsaCurve, pubkey: &[u8]) -> Result<bool, Cr
     let qy = pubkey
         .get(coord_bytes..coord_bytes * 2)
         .ok_or(CryptoHwError::InvalidInputLength)?;
-    ensure(qx.len() == coord_bytes, CryptoHwError::InvalidInputLength)?;
-    ensure(qy.len() == coord_bytes, CryptoHwError::InvalidInputLength)?;
     match curve {
-        EcdsaCurve::P192 => verify_point_limbs::<6>(qx, qy, &P192_P, &P192_B),
-        EcdsaCurve::P256 => verify_point_limbs::<8>(qx, qy, &P256_P, &P256_B),
-        EcdsaCurve::P384 => verify_point_limbs::<12>(qx, qy, &P384_P, &P384_B),
+        EcdsaCurve::P192 => verify_p192_point(qx, qy),
+        EcdsaCurve::P256 => verify_p256_point(qx, qy),
+        EcdsaCurve::P384 => verify_p384_point(qx, qy),
     }
 }
 
@@ -1516,11 +1551,13 @@ impl EccPointVerifier for HwEcc {
             CryptoHwError::InvalidInputLength,
         )?;
         ensure(sig.len() == coord_len, CryptoHwError::InvalidInputLength)?;
+        let use_hw_mmio = core::cell::Cell::new(false);
         // DEVIATION R8-8: Bare-metal ECC MMIO dispatch requires target_arch
         // cfg so host tests safely execute the software point verifier.
         // Approved by Jose Molina on 2026-12-13.
         #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-        if ecc_hw_config_for_soc(&ACTIVE_SOC).is_some() {
+        use_hw_mmio.set(ecc_hw_config_for_soc(&ACTIVE_SOC).is_some());
+        if use_hw_mmio.get() {
             return verify_point_with_mmio(&mut TargetEccMmio, curve, pubkey);
         }
         verify_nist_point_sw(curve, pubkey)
@@ -2040,5 +2077,42 @@ mod tests {
             pulse_clock_and_reset(bad_align, |_| Ok(0), |_, _| Ok(())),
             Err(CryptoHwError::InvalidInputLength)
         );
+    }
+
+    #[test]
+    fn ecc_field_helpers_return_errors_on_invalid_parameters() {
+        let a6 = [1u32; 6];
+        let b6 = [2u32; 6];
+        let even_m = [2u32, 0, 0, 0, 0, 1];
+        let odd_m = [0xFFFF_FFFFu32; 6];
+        let bad_w = [1u32; 5];
+        assert_eq!(
+            ct_select(&a6, &b6, 1),
+            Err(CryptoHwError::InvalidInputLength)
+        );
+        assert_eq!(ct_select(&a6, &b6, u32::MAX), Ok(b6));
+        assert_eq!(
+            ct_select(&bad_w, &bad_w, 0),
+            Err(CryptoHwError::InvalidCurve)
+        );
+        assert_eq!(ct_eq(&bad_w, &bad_w), Err(CryptoHwError::InvalidCurve));
+        assert_eq!(ct_eq(&a6, &a6), Ok(true));
+        assert_eq!(fe_add_raw(&bad_w, &bad_w), Err(CryptoHwError::InvalidCurve));
+        assert_eq!(fe_sub_raw(&bad_w, &bad_w), Err(CryptoHwError::InvalidCurve));
+        assert_eq!(
+            fe_add_mod(&a6, &b6, &even_m),
+            Err(CryptoHwError::InvalidCurve)
+        );
+        assert_eq!(
+            fe_sub_mod(&a6, &b6, &even_m),
+            Err(CryptoHwError::InvalidCurve)
+        );
+        assert_eq!(
+            ecc_mont_mul(&a6, &b6, &even_m, 1),
+            Err(CryptoHwError::InvalidCurve)
+        );
+        assert_eq!(ecc_mont_r2(&even_m), Err(CryptoHwError::InvalidCurve));
+        assert_eq!(ecc_mont_r2(&bad_w), Err(CryptoHwError::InvalidCurve));
+        assert!(ecc_mont_r2(&odd_m).is_ok());
     }
 }

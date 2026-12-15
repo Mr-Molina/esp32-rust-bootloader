@@ -32,20 +32,42 @@ use crate::wdt::WdtReg;
 pub const WDT_UNLOCK_KEY: u32 = 0x50D8_3AA1;
 /// `LP_WDT_SWD_AUTO_FEED_EN` bit (`BIT18`).
 pub const LP_SWD_AUTO_FEED_EN: u32 = 1 << 18;
-/// `HP_SYS_CLKRST_SOC_CLK_CTRL0_REG` (`HP_CORE1` reset hold).
+/// `HP_SYS_CLKRST_REF_CLK_CTRL0_REG` (`HP_CORE1` reset hold address).
 pub const P4_HP_CORE1_RESET_REG: u32 = 0x500E_6024;
-/// `HP_SYS_CLKRST_SOC_CLK_CTRL1_REG` (`HP_CORE1` clock gate).
+/// `HP_SYS_CLKRST_SOC_CLK_CTRL0_REG` offset from `sys_clk_base`.
+pub const P4_SOC_CLK_CTRL0_OFF: u32 = 0x0014;
+/// `HP_SYS_CLKRST_REG_CORE1_CPU_CLK_EN` bit (`BIT4`) in `SOC_CLK_CTRL0_REG`.
+pub const P4_CORE1_CPU_CLK_EN: u32 = 1 << 4;
+/// `HP_SYS_CLKRST_HP_RST_EN0_REG` offset from `sys_clk_base`.
+pub const P4_HP_RST_EN0_OFF: u32 = 0x00C0;
+/// `HP_SYS_CLKRST_REG_RST_EN_CORE1_GLOBAL` bit (`BIT8`) in `HP_RST_EN0_REG`.
+pub const P4_RST_EN_CORE1_GLOBAL: u32 = 1 << 8;
+/// `HP_SYS_CLKRST_REF_CLK_CTRL1_REG` (`0x500E_6028`).
 pub const P4_HP_CORE1_CLKGATE_REG: u32 = 0x500E_6028;
 /// `LP_CLKRST_HP_CLK_CTRL_REG` (`HP_ROOT_CLK_SRC_SEL`).
 pub const P4_LP_CLKRST_HP_CLK_CTRL_REG: u32 = 0x5011_1040;
 /// `LP_SYSTEM_REG_LP_STORE0_REG` (`ESP32-P4` `DR_REG_LP_SYS_BASE + 0x2C`).
 pub const P4_LP_AON_STORE0_ADDR: u32 = 0x5011_002C;
-/// `LP_SYS_SYS_CTRL_REG` (`ESP32-P4` software system reset register).
+/// `LP_SYSTEM_REG_SYS_CTRL_REG` (`ESP32-P4` software system reset register).
 pub const P4_LP_SYS_CTRL_ADDR: u32 = 0x5011_0008;
-/// `LP_ANA_BOD_MODE0_CNTL_REG` (`ESP32-P4` brownout detector control).
-pub const P4_LP_ANA_BOD_MODE0_ADDR: u32 = 0x5012_A000;
-/// `LP_ANA_FIB_ENABLE_REG` (`ESP32-P4` analog glitch/FIB reset enable).
-pub const P4_LP_ANA_FIB_ENABLE_ADDR: u32 = 0x5012_A008;
+/// `LP_SYSTEM_REG_SYS_SW_RST` bit (`BIT1`) in `LP_SYSTEM_REG_SYS_CTRL_REG`.
+pub const P4_LP_SYS_SW_RST: u32 = 1 << 1;
+/// `LP_ANALOG_PERI_BOD_MODE0_CNTL_REG` (`DR_REG_LP_ANALOG_PERI_BASE + 0x0`).
+pub const P4_LP_ANA_BOD_MODE0_ADDR: u32 = 0x5011_3000;
+/// `LP_ANALOG_PERI_FIB_ENABLE_REG` (`DR_REG_LP_ANALOG_PERI_BASE + 0x1C`).
+pub const P4_LP_ANA_FIB_ENABLE_ADDR: u32 = 0x5011_301C;
+/// `LP_ANALOG_PERI_LP_ANA_FIB_BOD_RST` bit (`BIT1`) in `FIB_ENABLE_REG`.
+pub const P4_LP_ANA_FIB_BOD_RST: u32 = 1 << 1;
+/// `LP_ANALOG_PERI_BOD_MODE0_CLOSE_FLASH_ENA` bit (`BIT6`).
+pub const P4_BOD_MODE0_CLOSE_FLASH_ENA: u32 = 1 << 6;
+/// `LP_ANALOG_PERI_BOD_MODE0_PD_RF_ENA` bit (`BIT7`).
+pub const P4_BOD_MODE0_PD_RF_ENA: u32 = 1 << 7;
+/// `LP_ANALOG_PERI_BOD_MODE0_RESET_WAIT` mask (`[27:18]`).
+pub const P4_BOD_MODE0_RESET_WAIT_MASK: u32 = 0x3FF << 18;
+/// `LP_ANALOG_PERI_BOD_MODE0_RESET_SEL` bit (`BIT30`).
+pub const P4_BOD_MODE0_RESET_SEL: u32 = 1 << 30;
+/// `LP_ANALOG_PERI_BOD_MODE0_RESET_ENA` bit (`BIT31`).
+pub const P4_BOD_MODE0_RESET_ENA: u32 = 1 << 31;
 /// `SPI_MEM_CS1_DIS` bit (`BIT1`) in `SPI_MEM_MISC_REG`.
 pub const SPI_MEM_CS1_DIS: u32 = 1 << 1;
 /// `SPI_MEM_C_MMU_ITEM_CONTENT_REG` offset from `SPI0` (`0x5008_C37C`).
@@ -75,23 +97,23 @@ pub fn wdt_reg_addr_for_soc(soc: &SocProfile, reg: WdtReg) -> Option<u32> {
     let lp_wdt = soc.rtc_cntl_base;
     let timg0 = soc.timg0_base;
     let addr = match reg {
-        WdtReg::DportAppCpuCtrlA => P4_HP_CORE1_RESET_REG,
-        WdtReg::DportAppCpuCtrlB => P4_HP_CORE1_CLKGATE_REG,
-        WdtReg::RtcCntlOptions0 => P4_LP_SYS_CTRL_ADDR,
-        WdtReg::RtcCntlStore0 => P4_LP_AON_STORE0_ADDR,
-        WdtReg::RtcCntlBrownOut => P4_LP_ANA_BOD_MODE0_ADDR,
-        WdtReg::RtcCntlFibSel => P4_LP_ANA_FIB_ENABLE_ADDR,
+        WdtReg::RtcCntlStore0 => lp_wdt.checked_sub(0x6000)?.checked_add(0x002C)?,
         WdtReg::RtcCntlWdtConfig0 => lp_wdt,
-        WdtReg::RtcCntlWdtConfig1 => lp_wdt + 0x0004,
-        WdtReg::RtcCntlWdtFeed => lp_wdt + 0x0014,
-        WdtReg::RtcCntlWdtWprotect => lp_wdt + 0x0018,
-        WdtReg::RtcCntlSwdConf => lp_wdt + 0x001C,
-        WdtReg::RtcCntlSwdWprotect => lp_wdt + 0x0020,
-        WdtReg::Timg0WdtConfig0 => timg0 + 0x0048,
-        WdtReg::Timg0WdtWprotect => timg0 + 0x0064,
-        WdtReg::Timg1WdtConfig0 if soc.timg1_base != 0 => soc.timg1_base + 0x0048,
-        WdtReg::Timg1WdtWprotect if soc.timg1_base != 0 => soc.timg1_base + 0x0064,
-        WdtReg::RtcCntlSwCpuStall
+        WdtReg::RtcCntlWdtConfig1 => lp_wdt.checked_add(0x0004)?,
+        WdtReg::RtcCntlWdtFeed => lp_wdt.checked_add(0x0014)?,
+        WdtReg::RtcCntlWdtWprotect => lp_wdt.checked_add(0x0018)?,
+        WdtReg::RtcCntlSwdConf => lp_wdt.checked_add(0x001C)?,
+        WdtReg::RtcCntlSwdWprotect => lp_wdt.checked_add(0x0020)?,
+        WdtReg::Timg0WdtConfig0 => timg0.checked_add(0x0048)?,
+        WdtReg::Timg0WdtWprotect => timg0.checked_add(0x0064)?,
+        WdtReg::Timg1WdtConfig0 if soc.timg1_base != 0 => soc.timg1_base.checked_add(0x0048)?,
+        WdtReg::Timg1WdtWprotect if soc.timg1_base != 0 => soc.timg1_base.checked_add(0x0064)?,
+        WdtReg::DportAppCpuCtrlA
+        | WdtReg::DportAppCpuCtrlB
+        | WdtReg::RtcCntlOptions0
+        | WdtReg::RtcCntlBrownOut
+        | WdtReg::RtcCntlFibSel
+        | WdtReg::RtcCntlSwCpuStall
         | WdtReg::RtcCntlDigPwc
         | WdtReg::RtcCntlDigIso
         | WdtReg::RtcCntlSdioConf
@@ -329,15 +351,96 @@ impl<B: Gen4MmioBus> Gen4P4Hal<B> {
         self.bus
     }
 
-    /// Holds `HP_CORE1` in reset via `HP_SYS_CLKRST`.
+    /// Holds `HP_CORE1` in reset and gates its CPU clock via `HP_SYS_CLKRST`.
     ///
     /// # Errors
-    /// Returns an error if `sys_clk_base` is zero or `is_dual_core` is false.
+    /// Returns an error if `sys_clk_base` is zero/overflows or `is_dual_core`
+    /// is false.
     pub fn hold_secondary_core_in_reset(&mut self) -> Result<(), &'static str> {
         ensure(self.profile.is_dual_core, "expected dual-core ESP32-P4")?;
         ensure(self.profile.sys_clk_base != 0, "invalid HP_SYS_CLKRST base")?;
-        let val = self.bus.read_u32(P4_HP_CORE1_RESET_REG);
-        self.bus.write_u32(P4_HP_CORE1_RESET_REG, val | 0x2);
+        let hp_core1_reset = self
+            .profile
+            .sys_clk_base
+            .checked_add(0x0024)
+            .ok_or("HP_CORE1_RESET address overflow")?;
+        let soc_clk_ctrl0 = self
+            .profile
+            .sys_clk_base
+            .checked_add(P4_SOC_CLK_CTRL0_OFF)
+            .ok_or("SOC_CLK_CTRL0 address overflow")?;
+        let hp_rst_en0 = self
+            .profile
+            .sys_clk_base
+            .checked_add(P4_HP_RST_EN0_OFF)
+            .ok_or("HP_RST_EN0 address overflow")?;
+        ensure(
+            hp_core1_reset.trailing_zeros() >= 2 && soc_clk_ctrl0.trailing_zeros() >= 2,
+            "unaligned HP_SYS_CLKRST address",
+        )?;
+        let reset_val = self.bus.read_u32(hp_core1_reset);
+        self.bus.write_u32(hp_core1_reset, reset_val | 0x2);
+        let clk_val = self.bus.read_u32(soc_clk_ctrl0);
+        self.bus
+            .write_u32(soc_clk_ctrl0, clk_val & !P4_CORE1_CPU_CLK_EN);
+        let rst_val = self.bus.read_u32(hp_rst_en0);
+        self.bus
+            .write_u32(hp_rst_en0, rst_val | P4_RST_EN_CORE1_GLOBAL);
+        Ok(())
+    }
+
+    /// Configures ESP32-P4 brownout detector Mode 0 via `LP_ANALOG_PERI`.
+    ///
+    /// # Errors
+    /// Returns an error if `rtc_cntl_base` is invalid.
+    pub fn configure_brownout(&mut self) -> Result<(), &'static str> {
+        const BOD_MODE0_CFG_MASK: u32 = P4_BOD_MODE0_CLOSE_FLASH_ENA
+            | P4_BOD_MODE0_PD_RF_ENA
+            | P4_BOD_MODE0_RESET_WAIT_MASK
+            | P4_BOD_MODE0_RESET_SEL
+            | P4_BOD_MODE0_RESET_ENA;
+        ensure(self.profile.rtc_cntl_base != 0, "invalid lp_wdt base")?;
+        let lp_ana_base = self
+            .profile
+            .rtc_cntl_base
+            .checked_sub(0x3000)
+            .ok_or("LP_ANA base underflow")?;
+        let fib_reg = lp_ana_base
+            .checked_add(0x001C)
+            .ok_or("LP_ANA_FIB_ENABLE overflow")?;
+        ensure(
+            lp_ana_base != 0 && lp_ana_base.trailing_zeros() >= 2,
+            "unaligned LP_ANA base",
+        )?;
+        let fib = self.bus.read_u32(fib_reg);
+        self.bus.write_u32(fib_reg, fib & !P4_LP_ANA_FIB_BOD_RST);
+        let bod = self.bus.read_u32(lp_ana_base);
+        self.bus.write_u32(
+            lp_ana_base,
+            (bod & !BOD_MODE0_CFG_MASK) | BOD_MODE0_CFG_MASK,
+        );
+        Ok(())
+    }
+
+    /// Triggers an ESP32-P4 digital system software reset via
+    /// `LP_SYSTEM_REG_SYS_CTRL_REG`.
+    ///
+    /// # Errors
+    /// Returns an error if `rtc_cntl_base` is invalid.
+    pub fn trigger_sw_reset(&mut self) -> Result<(), &'static str> {
+        ensure(self.profile.rtc_cntl_base != 0, "invalid lp_wdt base")?;
+        let sys_ctrl = self
+            .profile
+            .rtc_cntl_base
+            .checked_sub(0x6000)
+            .and_then(|lp_sys| lp_sys.checked_add(0x0008))
+            .ok_or("LP_SYS_CTRL address out of range")?;
+        ensure(
+            sys_ctrl != 0 && sys_ctrl.trailing_zeros() >= 2,
+            "unaligned LP_SYS_CTRL address",
+        )?;
+        let cur = self.bus.read_u32(sys_ctrl);
+        self.bus.write_u32(sys_ctrl, cur | P4_LP_SYS_SW_RST);
         Ok(())
     }
 
@@ -446,11 +549,21 @@ impl<B: Gen4MmioBus> Gen4P4Hal<B> {
     /// Writes a forensic breadcrumb to `LP_SYSTEM_REG_LP_STORE0_REG`.
     ///
     /// # Errors
-    /// Returns an error if `code` is zero or `rtc_cntl_base` is zero.
+    /// Returns an error if `code` is zero or `rtc_cntl_base` is invalid.
     pub fn write_breadcrumb(&mut self, code: u32) -> Result<(), &'static str> {
         ensure(self.profile.rtc_cntl_base != 0, "invalid lp_wdt base")?;
         ensure(code != 0, "breadcrumb code must be non-zero")?;
-        self.bus.write_u32(P4_LP_AON_STORE0_ADDR, code);
+        let lp_store0 = self
+            .profile
+            .rtc_cntl_base
+            .checked_sub(0x6000)
+            .and_then(|lp_sys| lp_sys.checked_add(0x002C))
+            .ok_or("LP_STORE0 address out of range")?;
+        ensure(
+            lp_store0.trailing_zeros() >= 2,
+            "unaligned LP_STORE0 address",
+        )?;
+        self.bus.write_u32(lp_store0, code);
         Ok(())
     }
 }
@@ -580,6 +693,46 @@ impl WdtMmio for Gen4WdtMmio {
             return;
         }
         Gen4VolatileBus.write_u32(addr, val);
+    }
+
+    fn hal_generation(&self) -> HalGeneration {
+        HalGeneration::Gen4P4
+    }
+
+    fn hold_secondary_core_gen4(&mut self) {
+        if ensure(ACTIVE_SOC.hal_gen == HalGeneration::Gen4P4, ()).is_err()
+            || ensure(ACTIVE_SOC.sys_clk_base != 0, ()).is_err()
+        {
+            return;
+        }
+        if let Ok(mut hal) = Gen4P4Hal::new(Gen4VolatileBus, ACTIVE_SOC) {
+            // Best-effort Core 1 reset isolation on Gen4P4 early boot.
+            let _ = hal.hold_secondary_core_in_reset();
+        }
+    }
+
+    fn configure_brownout_gen4(&mut self) {
+        if ensure(ACTIVE_SOC.hal_gen == HalGeneration::Gen4P4, ()).is_err()
+            || ensure(ACTIVE_SOC.rtc_cntl_base != 0, ()).is_err()
+        {
+            return;
+        }
+        if let Ok(mut hal) = Gen4P4Hal::new(Gen4VolatileBus, ACTIVE_SOC) {
+            // Best-effort brownout configuration on Gen4P4 early boot.
+            let _ = hal.configure_brownout();
+        }
+    }
+
+    fn trigger_sw_reset_gen4(&mut self) {
+        if ensure(ACTIVE_SOC.hal_gen == HalGeneration::Gen4P4, ()).is_err()
+            || ensure(ACTIVE_SOC.rtc_cntl_base != 0, ()).is_err()
+        {
+            return;
+        }
+        if let Ok(mut hal) = Gen4P4Hal::new(Gen4VolatileBus, ACTIVE_SOC) {
+            // Best-effort digital system software reset on Gen4P4.
+            let _ = hal.trigger_sw_reset();
+        }
     }
 }
 
@@ -879,6 +1032,7 @@ mod tests {
     struct MockGen4Bus {
         writes: [(u32, u32); 32],
         count: usize,
+        default_read: u32,
     }
 
     impl MockGen4Bus {
@@ -886,6 +1040,15 @@ mod tests {
             Self {
                 writes: [(0, 0); 32],
                 count: 0,
+                default_read: 0x03,
+            }
+        }
+
+        fn with_read(default_read: u32) -> Self {
+            Self {
+                writes: [(0, 0); 32],
+                count: 0,
+                default_read,
             }
         }
     }
@@ -895,7 +1058,7 @@ mod tests {
             if addr == 0x3FF1_0270 {
                 0x13
             } else {
-                0x03
+                self.default_read
             }
         }
 
@@ -1020,5 +1183,64 @@ mod tests {
             clock_read_addr_for_soc(&ESP32P4_PROFILE, ClockReadReg::Spi1W0),
             Some(0x5008_D058)
         );
+        for incompatible in [
+            WdtReg::DportAppCpuCtrlA,
+            WdtReg::DportAppCpuCtrlB,
+            WdtReg::RtcCntlOptions0,
+            WdtReg::RtcCntlBrownOut,
+            WdtReg::RtcCntlFibSel,
+        ] {
+            assert_eq!(
+                wdt_reg_addr_for_soc(&ESP32P4_PROFILE, incompatible),
+                None,
+                "incompatible Gen1 WdtReg {incompatible:?} must return None on P4"
+            );
+        }
+    }
+
+    #[test]
+    fn gen4_derives_profile_bases_for_core1_brownout_sw_reset_and_breadcrumb() {
+        let mut shifted = ESP32P4_PROFILE;
+        shifted.sys_clk_base = 0x501E_6000;
+        shifted.rtc_cntl_base = 0x5021_6000;
+
+        let mut hal = Gen4P4Hal::new(MockGen4Bus::with_read(0x0000_0051), shifted).expect("gen4");
+        hal.hold_secondary_core_in_reset().expect("core1");
+        hal.configure_brownout().expect("bod");
+        hal.trigger_sw_reset().expect("sw reset");
+        hal.write_breadcrumb(0xB007_0001).expect("breadcrumb");
+
+        let bus = hal.into_bus();
+        let writes = &bus.writes[..bus.count];
+
+        // Core 1 reset/clock-gate derived from `sys_clk_base`, preserving bits.
+        assert!(writes.contains(&(0x501E_6024, 0x0000_0053)));
+        assert!(writes.contains(&(0x501E_6014, 0x0000_0041)));
+        assert!(writes.contains(&(0x501E_60C0, 0x0000_0151)));
+
+        // Brownout FIB + MODE0 derived from `rtc_cntl_base - 0x3000`.
+        assert!(writes.contains(&(0x5021_301C, 0x0000_0051 & !P4_LP_ANA_FIB_BOD_RST)));
+        let expected_bod = 0x0000_0051
+            | P4_BOD_MODE0_CLOSE_FLASH_ENA
+            | P4_BOD_MODE0_PD_RF_ENA
+            | P4_BOD_MODE0_RESET_WAIT_MASK
+            | P4_BOD_MODE0_RESET_SEL
+            | P4_BOD_MODE0_RESET_ENA;
+        assert!(writes.contains(&(0x5021_3000, expected_bod)));
+
+        // SW reset derived from `rtc_cntl_base - 0x6000 + 0x0008` (`BIT1`).
+        assert!(writes.contains(&(0x5021_0008, 0x0000_0051 | P4_LP_SYS_SW_RST)));
+        // Breadcrumb derived from `rtc_cntl_base - 0x6000 + 0x002C`.
+        assert!(writes.contains(&(0x5021_002C, 0xB007_0001)));
+
+        // Reject underflow / overflow profile bases cleanly.
+        let mut bad = ESP32P4_PROFILE;
+        bad.sys_clk_base = u32::MAX;
+        bad.rtc_cntl_base = 0x1000;
+        let mut bad_hal = Gen4P4Hal::new(MockGen4Bus::new(), bad).expect("gen4");
+        assert!(bad_hal.hold_secondary_core_in_reset().is_err());
+        assert!(bad_hal.configure_brownout().is_err());
+        assert!(bad_hal.trigger_sw_reset().is_err());
+        assert!(bad_hal.write_breadcrumb(0x1).is_err());
     }
 }

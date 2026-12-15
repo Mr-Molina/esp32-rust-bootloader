@@ -121,7 +121,11 @@ impl BootMmapScratch {
 
         cache.disable_and_flush();
         let mapped_ok = cache.mmu_map_pages(CpuId::Pro, self.vaddr_base, paddr_aligned, page_count);
-        ensure(mapped_ok, FlashError::ReadFailed)?;
+        if !mapped_ok {
+            cache.mmu_init(CpuId::Pro);
+            self.mapped = false;
+            return Err(FlashError::ReadFailed);
+        }
         self.mapped = true;
         ensure(self.mapped, FlashError::ReadFailed)?;
         cache.flush_cache(CpuId::Pro);
@@ -139,9 +143,39 @@ impl BootMmapScratch {
         self.mapped = false;
     }
 
+    fn read_chunk<C: CacheControl, F>(
+        &mut self,
+        cache: &mut C,
+        offset: u32,
+        dst_all: &mut [u8],
+        written: usize,
+        read_window: &mut F,
+    ) -> Result<usize, FlashError>
+    where
+        F: FnMut(u32, u32, &mut [u8]) -> Result<(), FlashError>,
+    {
+        ensure(
+            self.page_size > 0 && self.page_size.is_power_of_two(),
+            FlashError::ReadFailed,
+        )?;
+        ensure(written < dst_all.len(), FlashError::OutOfBounds)?;
+        let remaining = dst_all.len() - written;
+        let chunk_len = remaining.min(self.page_size as usize);
+        let written_u32 = u32::try_from(written).map_err(|_| FlashError::OutOfBounds)?;
+        let curr_off = offset
+            .checked_add(written_u32)
+            .ok_or(FlashError::OutOfBounds)?;
+        let vaddr = self.map_window(cache, curr_off, chunk_len)?;
+        let dst = dst_all
+            .get_mut(written..written + chunk_len)
+            .ok_or(FlashError::OutOfBounds)?;
+        read_window(vaddr, curr_off, dst)?;
+        Ok(chunk_len)
+    }
+
     /// Reads `out.len()` bytes starting at `offset` through `map_window` using
     /// `read_window(vaddr, paddr, dst)`, tearing down the scratch mapping on
-    /// completion.
+    /// completion or error.
     ///
     /// # Errors
     /// Returns [`FlashError`] on bounds overflow, mapping failure, or read
@@ -177,27 +211,24 @@ impl BootMmapScratch {
         }
 
         let mut written = 0usize;
+        let mut loop_result = Ok(());
         for _ in 0..MAX_MMAP_READ_CHUNKS {
             if written >= out.len() {
                 break;
             }
-            let remaining = out.len() - written;
-            let chunk_len = remaining.min(self.page_size as usize);
-            let written_u32 = u32::try_from(written).map_err(|_| FlashError::OutOfBounds)?;
-            let curr_off = offset
-                .checked_add(written_u32)
-                .ok_or(FlashError::OutOfBounds)?;
-            let vaddr = self.map_window(cache, curr_off, chunk_len)?;
-            let dst = out
-                .get_mut(written..written + chunk_len)
-                .ok_or(FlashError::OutOfBounds)?;
-            read_window(vaddr, curr_off, dst)?;
-            written += chunk_len;
+            match self.read_chunk(cache, offset, out, written, &mut read_window) {
+                Ok(chunk_len) => written += chunk_len,
+                Err(err) => {
+                    loop_result = Err(err);
+                    break;
+                }
+            }
         }
 
         self.teardown(cache);
-        ensure(written == out.len(), FlashError::OutOfBounds)?;
         ensure(!self.is_mapped(), FlashError::ReadFailed)?;
+        loop_result?;
+        ensure(written == out.len(), FlashError::OutOfBounds)?;
         Ok(())
     }
 
@@ -466,5 +497,121 @@ mod tests {
             assert!(scratch.vaddr_base() + 2 * scratch.page_size() <= prof.drom0_end);
             assert!(mmu_slot_index_for_soc(prof, scratch.vaddr_base()).is_some());
         }
+    }
+
+    #[test]
+    fn read_with_mapper_tears_down_on_read_window_and_map_window_errors() {
+        struct FailingCache {
+            fail_map_on_call: Option<u32>,
+            map_calls: u32,
+            mmu_init_calls: u32,
+            flush_calls: u32,
+            cache_enabled: bool,
+            mapping_live: bool,
+        }
+
+        impl CacheControl for FailingCache {
+            fn disable_and_flush(&mut self) {
+                self.cache_enabled = false;
+            }
+            fn mmu_init(&mut self, _cpu: CpuId) {
+                self.mmu_init_calls += 1;
+                self.mapping_live = false;
+            }
+            fn mmu_map_pages(
+                &mut self,
+                _cpu: CpuId,
+                _vaddr: u32,
+                _paddr: u32,
+                _page_count: u32,
+            ) -> bool {
+                self.map_calls += 1;
+                if self.fail_map_on_call == Some(self.map_calls) {
+                    return false;
+                }
+                self.mapping_live = true;
+                true
+            }
+            fn flush_cache(&mut self, _cpu: CpuId) {
+                self.flush_calls += 1;
+            }
+            fn enable_cache(&mut self, _cpu: CpuId) {
+                self.cache_enabled = true;
+            }
+            fn flush_uart0(&mut self) {}
+            fn delay_us(&mut self, _us: u32) {}
+        }
+
+        // 1. Failure inside read_window on second chunk must tear down MMU & disable cache.
+        let mut cache = FailingCache {
+            fail_map_on_call: None,
+            map_calls: 0,
+            mmu_init_calls: 0,
+            flush_calls: 0,
+            cache_enabled: false,
+            mapping_live: false,
+        };
+        let mut scratch = BootMmapScratch::new();
+        let page_size = scratch.page_size() as usize;
+        let mut backing = [0u8; 65_552];
+        let out = &mut backing[..page_size + 16];
+        let mut chunk_idx = 0u32;
+        let res = scratch.read_with_mapper(&mut cache, 0, out, |_vaddr, _paddr, dst| {
+            chunk_idx += 1;
+            if chunk_idx == 2 {
+                return Err(FlashError::ReadFailed);
+            }
+            dst.fill(0xA5);
+            Ok(())
+        });
+        assert_eq!(res, Err(FlashError::ReadFailed));
+        assert!(!scratch.is_mapped());
+        assert!(!cache.mapping_live);
+        assert!(!cache.cache_enabled);
+        assert_eq!(cache.mmu_init_calls, 1);
+        assert!(cache.flush_calls >= 3);
+
+        // 2. Failure in map_window on second chunk must clear prior mapping and tear down.
+        let mut cache2 = FailingCache {
+            fail_map_on_call: Some(2),
+            map_calls: 0,
+            mmu_init_calls: 0,
+            flush_calls: 0,
+            cache_enabled: false,
+            mapping_live: false,
+        };
+        let mut scratch2 = BootMmapScratch::new();
+        let out2 = &mut backing[..page_size + 16];
+        let res2 = scratch2.read_with_mapper(&mut cache2, 0, out2, |_vaddr, _paddr, dst| {
+            dst.fill(0x5A);
+            Ok(())
+        });
+        assert_eq!(res2, Err(FlashError::ReadFailed));
+        assert!(!scratch2.is_mapped());
+        assert!(!cache2.mapping_live);
+        assert!(!cache2.cache_enabled);
+        assert!(cache2.mmu_init_calls >= 1);
+
+        // 3. Direct map_window failure after a prior successful mapping must reset mapped & mmu_init.
+        let mut cache3 = FailingCache {
+            fail_map_on_call: Some(2),
+            map_calls: 0,
+            mmu_init_calls: 0,
+            flush_calls: 0,
+            cache_enabled: false,
+            mapping_live: false,
+        };
+        let mut scratch3 = BootMmapScratch::new();
+        assert!(scratch3.map_window(&mut cache3, 0, 16).is_ok());
+        assert!(scratch3.is_mapped());
+        assert!(cache3.mapping_live);
+        assert!(cache3.cache_enabled);
+
+        let err3 = scratch3.map_window(&mut cache3, 0, 16);
+        assert_eq!(err3, Err(FlashError::ReadFailed));
+        assert!(!scratch3.is_mapped());
+        assert!(!cache3.mapping_live);
+        assert!(!cache3.cache_enabled);
+        assert_eq!(cache3.mmu_init_calls, 1);
     }
 }

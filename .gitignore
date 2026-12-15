@@ -1,1 +1,4 @@
 /target
+.agents/security_audit_state.json
+.agents/.manifest_hash
+

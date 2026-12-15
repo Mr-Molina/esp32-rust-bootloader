@@ -20,10 +20,6 @@ use crate::image_verify::LoadableDigest;
 use crate::image_verify::SegmentKind;
 use crate::image_verify::VerifiedImage;
 use crate::image_verify::MAX_SEGMENTS;
-use crate::image_verify::SOC_DROM_HIGH;
-use crate::image_verify::SOC_DROM_LOW;
-use crate::image_verify::SOC_IROM_HIGH;
-use crate::image_verify::SOC_IROM_LOW;
 use crate::rom_boundary::AlignedBounce64;
 use crate::rom_boundary::CacheControl;
 use crate::rom_boundary::CpuId;
@@ -506,8 +502,8 @@ pub const fn compute_mmu_mapping_for_soc(
             page_size,
             flash_cap,
             max_xip_bytes,
-            drom_window: (SOC_DROM_LOW, SOC_DROM_HIGH),
-            irom_window: (SOC_IROM_LOW, SOC_IROM_HIGH),
+            drom_window: (ACTIVE_SOC.drom0_start, ACTIVE_SOC.drom0_end),
+            irom_window: (ACTIVE_SOC.irom0_start, ACTIVE_SOC.irom0_end),
         },
     )
 }
@@ -2926,9 +2922,12 @@ mod tests {
 
     #[test]
     fn test_compute_mmu_mapping_for_soc_full_capacity_and_page_sizes() {
-        // ESP32 16 MiB flash: ota_1 at 0x0042_0000 (> 4 MiB) and 0x00F0_0000 succeed.
+        let drom_base = ACTIVE_SOC.drom0_start;
+        let irom_base = ACTIVE_SOC.irom0_start;
+
+        // 16 MiB flash: ota_1 at 0x0042_0000 (> 4 MiB) and 0x00F0_0000 succeed.
         let p_ota1 = compute_mmu_mapping_for_soc(
-            0x3F40_0000,
+            drom_base,
             0x0042_0000,
             0x2_0000,
             65_536,
@@ -2936,11 +2935,12 @@ mod tests {
             16 * 1024 * 1024,
         )
         .expect("ota_1 above 4 MiB must map on 16 MiB flash");
+        assert_eq!(p_ota1.vaddr_aligned, drom_base);
         assert_eq!(p_ota1.paddr_aligned, 0x0042_0000);
         assert_eq!(p_ota1.page_count, 2);
 
         let p_high = compute_mmu_mapping_for_soc(
-            0x3F40_0000,
+            irom_base,
             0x00F0_0000,
             0x1_0000,
             65_536,
@@ -2948,11 +2948,12 @@ mod tests {
             16 * 1024 * 1024,
         )
         .expect("15 MiB offset must map on 16 MiB flash");
+        assert_eq!(p_high.vaddr_aligned, irom_base);
         assert_eq!(p_high.page_count, 1);
 
         // S3/P4 64 MiB flash: 0x0200_0000 (32 MiB) succeeds.
         let p_s3 = compute_mmu_mapping_for_soc(
-            0x3F40_0000,
+            drom_base,
             0x0200_0000,
             0x4_0000,
             65_536,
@@ -2965,7 +2966,7 @@ mod tests {
         // Rejects offsets >= min(flash_cap, max_xip_bytes).
         assert_eq!(
             compute_mmu_mapping_for_soc(
-                0x3F40_0000,
+                drom_base,
                 0x0080_0000,
                 0x1_0000,
                 65_536,
@@ -2976,7 +2977,7 @@ mod tests {
         );
         assert_eq!(
             compute_mmu_mapping_for_soc(
-                0x3F40_0000,
+                drom_base,
                 0x0100_0000,
                 0x1_0000,
                 65_536,
@@ -2988,7 +2989,7 @@ mod tests {
 
         // 16 KiB (C2) and 32 KiB (C6) page sizes.
         let p_16k = compute_mmu_mapping_for_soc(
-            0x3F40_4000,
+            drom_base + 0x4000,
             0x0010_4000,
             0x8000,
             16_384,
@@ -2999,7 +3000,7 @@ mod tests {
         assert_eq!(p_16k.page_count, 2);
 
         let p_32k = compute_mmu_mapping_for_soc(
-            0x3F40_8000,
+            drom_base + 0x8000,
             0x0020_8000,
             0x1_0000,
             32_768,
@@ -3008,6 +3009,87 @@ mod tests {
         )
         .expect("32 KiB pages must map");
         assert_eq!(p_32k.page_count, 2);
+    }
+
+    #[test]
+    fn test_compute_mmu_mapping_for_soc_uses_active_soc_windows() {
+        let page_size = ACTIVE_SOC.mmu_page_size;
+        let max_xip = ACTIVE_SOC.max_xip_flash_bytes;
+
+        let drom_plan = compute_mmu_mapping_for_soc(
+            ACTIVE_SOC.drom0_start,
+            0x0001_0000,
+            page_size,
+            page_size,
+            max_xip,
+            max_xip,
+        )
+        .expect("ACTIVE_SOC.drom0_start must map");
+        assert_eq!(
+            Ok(drom_plan),
+            compute_mmu_mapping_for_profile(
+                &ACTIVE_SOC,
+                0x0001_0000,
+                ACTIVE_SOC.drom0_start,
+                page_size,
+                max_xip
+            )
+        );
+
+        let irom_plan = compute_mmu_mapping_for_soc(
+            ACTIVE_SOC.irom0_start,
+            0x0002_0000,
+            page_size,
+            page_size,
+            max_xip,
+            max_xip,
+        )
+        .expect("ACTIVE_SOC.irom0_start must map");
+        assert_eq!(
+            Ok(irom_plan),
+            compute_mmu_mapping_for_profile(
+                &ACTIVE_SOC,
+                0x0002_0000,
+                ACTIVE_SOC.irom0_start,
+                page_size,
+                max_xip
+            )
+        );
+
+        // Reject virtual addresses beyond ACTIVE_SOC DROM/IROM upper bounds or in DRAM.
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                ACTIVE_SOC.drom0_end,
+                0x0001_0000,
+                page_size,
+                page_size,
+                max_xip,
+                max_xip,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                ACTIVE_SOC.irom0_end,
+                0x0001_0000,
+                page_size,
+                page_size,
+                max_xip,
+                max_xip,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
+        assert_eq!(
+            compute_mmu_mapping_for_soc(
+                ACTIVE_SOC.app_dram.0,
+                0x0001_0000,
+                page_size,
+                page_size,
+                max_xip,
+                max_xip,
+            ),
+            Err(BootJumpError::MmuMappingInvalid)
+        );
     }
 
     #[test]

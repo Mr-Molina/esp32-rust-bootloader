@@ -268,6 +268,10 @@ enum Sha256Backend {
     HardwareNext,
 }
 
+/// Global exclusive-ownership guard for the single physical `SoC` SHA-256
+/// peripheral.
+static HW_SHA_LOCK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Pure `#![no_std]` streaming SHA-256 state machine for `u32`-bounded
 /// SPI flash images, with optional zero-duplication hardware SHA-256 block
 /// acceleration.
@@ -276,13 +280,22 @@ enum Sha256Backend {
 /// bytes (`2^64 - 1` bits). If that limit is exceeded or hardware compression
 /// fails, [`Self::try_finalize`] returns `None` instead of wrapping the 64-bit
 /// bit-length suffix.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Sha256 {
     state: [u32; 8],
     block: [u8; 64],
     block_len: usize,
     total_bits: Option<u64>,
     backend: Sha256Backend,
+    hw_lock: Option<&'static core::sync::atomic::AtomicBool>,
+}
+
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        if let Some(lock) = self.hw_lock {
+            lock.store(false, core::sync::atomic::Ordering::Release);
+        }
+    }
 }
 
 impl Sha256 {
@@ -295,16 +308,52 @@ impl Sha256 {
             block_len: 0,
             total_bits: Some(0),
             backend: Sha256Backend::Software,
+            hw_lock: None,
         }
     }
 
-    /// Activates the active `SoC` hardware SHA-256 peripheral on this hasher
-    /// when available, keeping software SHA-256 on host builds or unsupported
-    /// targets.
-    pub(crate) fn enable_hw(&mut self) {
-        if crate::soc::ACTIVE_SOC.sha_base != 0 && crate::hw_crypto::hw_sha256_init().is_ok() {
-            self.backend = Sha256Backend::HardwareFirst;
+    /// Creates a new hardware-accelerated SHA-256 session after acquiring
+    /// exclusive ownership of the global `SoC` SHA-256 peripheral.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::hw_crypto::CryptoHwError::UnsupportedOnSoc`] when the
+    /// active `SoC` lacks a SHA peripheral or on host builds, and
+    /// [`crate::hw_crypto::CryptoHwError::BusyTimeout`] if another hardware
+    /// SHA-256 session is active or peripheral initialization times out.
+    pub(crate) fn new_with_hw() -> Result<Self, crate::hw_crypto::CryptoHwError> {
+        Self::new_with_hw_init(
+            crate::soc::ACTIVE_SOC.sha_base,
+            &HW_SHA_LOCK,
+            crate::hw_crypto::hw_sha256_init,
+        )
+    }
+
+    fn new_with_hw_init<F>(
+        sha_base: u32,
+        hw_lock: &'static core::sync::atomic::AtomicBool,
+        init_hw: F,
+    ) -> Result<Self, crate::hw_crypto::CryptoHwError>
+    where
+        F: FnOnce() -> Result<(), crate::hw_crypto::CryptoHwError>,
+    {
+        crate::soc::ensure(
+            sha_base != 0,
+            crate::hw_crypto::CryptoHwError::UnsupportedOnSoc,
+        )?;
+        crate::soc::ensure(
+            !hw_lock.load(core::sync::atomic::Ordering::Acquire),
+            crate::hw_crypto::CryptoHwError::BusyTimeout,
+        )?;
+        hw_lock.store(true, core::sync::atomic::Ordering::Release);
+        if let Err(err) = init_hw() {
+            hw_lock.store(false, core::sync::atomic::Ordering::Release);
+            return Err(err);
         }
+        let mut hasher = Self::new();
+        hasher.backend = Sha256Backend::HardwareFirst;
+        hasher.hw_lock = Some(hw_lock);
+        Ok(hasher)
     }
 
     /// Feeds arbitrary data bytes into the hasher.
@@ -624,7 +673,7 @@ const fn max_chip_rev_is_set(max_chip_rev_full: u16) -> bool {
 /// little-endian `load_addr` and `data_len` followed by the payload bytes.
 /// [`verify_app_image`] computes it in the same pass that checks the
 /// full-image SHA-256; the loader recomputes it over the bytes it writes.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct LoadableDigest {
     sha: Sha256,
 }
@@ -1451,17 +1500,26 @@ fn read_header_and_init_hash<F: FlashIo>(
         (1..=MAX_SEGMENTS).contains(&segment_count),
         ImageVerifyError::OutOfBounds,
     )?;
-    let mut hash_state = VerifyHashState {
-        sha256: Sha256::new(),
+    let mut sha256 = if matches!(mode, ImageLoadMode::FullVerify) && ctx.soc.sha_base != 0 {
+        match Sha256::new_with_hw() {
+            Ok(hw_sha) => hw_sha,
+            Err(
+                crate::hw_crypto::CryptoHwError::UnsupportedOnSoc
+                | crate::hw_crypto::CryptoHwError::BusyTimeout,
+            ) => Sha256::new(),
+            Err(_) => return Err(ImageVerifyError::HashMismatch),
+        }
+    } else {
+        Sha256::new()
+    };
+    if matches!(mode, ImageLoadMode::FullVerify) {
+        sha256.update(header_buf);
+    }
+    let hash_state = VerifyHashState {
+        sha256,
         loadable: LoadableDigest::new(),
         xor_checksum: ESP_CHECKSUM_MAGIC,
     };
-    if matches!(mode, ImageLoadMode::FullVerify) {
-        if ctx.soc.sha_base != 0 {
-            hash_state.sha256.enable_hw();
-        }
-        hash_state.sha256.update(header_buf);
-    }
     Ok((
         ParsedImageHeader {
             segment_count,
@@ -3037,5 +3095,74 @@ mod tests {
             ),
             Err(ImageVerifyError::UnsupportedChipRevision)
         );
+    }
+
+    #[test]
+    fn sha256_new_with_hw_guards_concurrent_sessions_and_releases_on_drop() {
+        static TEST_LOCK: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+        assert!(core::mem::needs_drop::<Sha256>());
+        assert!(!TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+
+        let first = Sha256::new_with_hw_init(0x3FF0_3000, &TEST_LOCK, || Ok(()))
+            .expect("first hardware session should acquire lock");
+        assert!(TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+
+        let mut init_called = false;
+        let second_err = Sha256::new_with_hw_init(0x3FF0_3000, &TEST_LOCK, || {
+            init_called = true;
+            Ok(())
+        })
+        .expect_err("concurrent hardware session must be rejected");
+        assert_eq!(second_err, crate::hw_crypto::CryptoHwError::BusyTimeout);
+        assert!(!init_called, "hw init must not run when lock is held");
+
+        // Verification succeeds via software fallback without touching the lock.
+        let payload = [0x22u8; 64];
+        let (image_bytes, total_len) =
+            build_test_image(0x4008_0000, true, &[(0x4008_0000, &payload)]);
+        let mut flash = MockFlash::<2>::new();
+        flash
+            .write_raw(0, &image_bytes[..total_len])
+            .expect("write_raw");
+        assert!(verify_app_image(&mut flash, 0, 8192).is_ok());
+        assert!(TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+
+        drop(first);
+        assert!(!TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+
+        let second = Sha256::new_with_hw_init(0x3FF0_3000, &TEST_LOCK, || Ok(()))
+            .expect("lock should be re-acquirable after drop");
+        assert!(TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+        drop(second);
+        assert!(!TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn sha256_new_with_hw_releases_lock_on_init_failure_and_rejects_zero_base() {
+        static TEST_LOCK: core::sync::atomic::AtomicBool =
+            core::sync::atomic::AtomicBool::new(false);
+
+        let zero_base_err = Sha256::new_with_hw_init(0, &TEST_LOCK, || Ok(()))
+            .expect_err("zero sha_base must return UnsupportedOnSoc");
+        assert_eq!(
+            zero_base_err,
+            crate::hw_crypto::CryptoHwError::UnsupportedOnSoc
+        );
+        assert!(!TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+
+        let init_err = Sha256::new_with_hw_init(0x3FF0_3000, &TEST_LOCK, || {
+            Err(crate::hw_crypto::CryptoHwError::HardwareFailure)
+        })
+        .expect_err("hw init error must propagate");
+        assert_eq!(init_err, crate::hw_crypto::CryptoHwError::HardwareFailure);
+        assert!(!TEST_LOCK.load(core::sync::atomic::Ordering::Acquire));
+
+        let host_err = Sha256::new_with_hw().expect_err("host build has no MMIO SHA");
+        assert!(matches!(
+            host_err,
+            crate::hw_crypto::CryptoHwError::UnsupportedOnSoc
+                | crate::hw_crypto::CryptoHwError::BusyTimeout
+        ));
     }
 }

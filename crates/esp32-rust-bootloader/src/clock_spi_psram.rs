@@ -368,8 +368,8 @@ pub const SPI_FLASH_SR1_QE_BIT: u8 = 0x40;
 /// SPI NOR status register 2 Quad-Enable bit (bit 1 of SR2, Winbond/GD).
 pub const SPI_FLASH_SR2_QE_BIT: u8 = 0x02;
 
-/// Flash offset of the ESP32 2nd-stage bootloader `0xE9` image header.
-pub const ESP_BOOTLOADER_FLASH_OFFSET: u32 = 0x1000;
+/// Flash offset of the active `SoC` 2nd-stage bootloader `0xE9` image header.
+pub const ESP_BOOTLOADER_FLASH_OFFSET: u32 = crate::soc::ACTIVE_SOC.bootloader_flash_offset;
 
 /// Mask ROM SPI flash chip geometry and status definition
 /// (`esp_rom_spiflash.h`).
@@ -2154,7 +2154,7 @@ unsafe fn probe_flash_id_and_header<C: ClockMmio>(
     // SAFETY: `hdr_word` is a valid 4-byte stack buffer at 20 MHz SPI1 clock.
     let read_rc = unsafe {
         esp_rom_spiflash_read(
-            ESP_BOOTLOADER_FLASH_OFFSET,
+            crate::soc::ACTIVE_SOC.bootloader_flash_offset,
             core::ptr::addr_of_mut!(hdr_word),
             4,
         )
@@ -3547,5 +3547,29 @@ mod tests {
         );
         assert_eq!(decode_jedec_flash_size(0x00EF_4013), None);
         assert_eq!(decode_jedec_flash_size(0x00EF_401C), None);
+    }
+
+    #[test]
+    fn test_bootloader_flash_offset_is_soc_aware() {
+        assert_eq!(
+            ESP_BOOTLOADER_FLASH_OFFSET,
+            crate::soc::ACTIVE_SOC.bootloader_flash_offset
+        );
+        for prof in &crate::soc::ALL_SOC_PROFILES {
+            let expected = match prof.family {
+                crate::soc::SocFamily::Esp32 | crate::soc::SocFamily::Esp32S2 => 0x1000,
+                crate::soc::SocFamily::Esp32S3
+                | crate::soc::SocFamily::Esp32C2
+                | crate::soc::SocFamily::Esp32C3
+                | crate::soc::SocFamily::Esp32C6
+                | crate::soc::SocFamily::Esp32H2 => 0x0000,
+                crate::soc::SocFamily::Esp32C5 | crate::soc::SocFamily::Esp32P4 => 0x2000,
+            };
+            assert_eq!(
+                prof.bootloader_flash_offset, expected,
+                "unexpected bootloader_flash_offset for {}",
+                prof.name
+            );
+        }
     }
 }

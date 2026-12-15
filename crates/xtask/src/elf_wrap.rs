@@ -60,8 +60,12 @@ impl ChipTarget {
     /// # Errors
     /// Returns an error if `name` is not one of the nine supported `SoCs`.
     pub fn from_name(name: &str) -> Result<Self, String> {
+        const MAX_CHIP_NAME_LEN: usize = 16;
         ensure(!name.is_empty(), "Empty --chip name")?;
-        ensure(name.len() <= 16, "Invalid --chip name length")?;
+        ensure(
+            name.len() <= MAX_CHIP_NAME_LEN,
+            "Invalid --chip name length",
+        )?;
         ensure(name.is_ascii(), "Non-ASCII --chip name")?;
         match name {
             "esp32" => Ok(Self::Esp32),
@@ -73,7 +77,14 @@ impl ChipTarget {
             "esp32c6" => Ok(Self::Esp32C6),
             "esp32h2" => Ok(Self::Esp32H2),
             "esp32p4" => Ok(Self::Esp32P4),
-            _ => Err(format!("Unsupported --chip '{name}'")),
+            _ => {
+                const PREFIX: &str = "Unsupported --chip '";
+                let mut msg = String::with_capacity(PREFIX.len() + MAX_CHIP_NAME_LEN + 1);
+                msg.push_str(PREFIX);
+                msg.push_str(name);
+                msg.push('\'');
+                Err(msg)
+            }
         }
     }
 
@@ -285,6 +296,14 @@ fn ensure(condition: bool, err: impl Into<String>) -> Result<(), String> {
     }
 }
 
+fn ensure_with(condition: bool, make_err: impl FnOnce() -> String) -> Result<(), String> {
+    if condition {
+        Ok(())
+    } else {
+        Err(make_err())
+    }
+}
+
 /// `IO_MUX_GPIO16_REG` MMIO address (`soc/io_mux_reg.h`).
 pub const IO_MUX_GPIO16_REG_ADDR: u32 = 0x3FF4_904C;
 /// GPIO 16 `IO_MUX` pull-up configuration word (`FUN_PU | FUN_IE | DRV=2 |
@@ -313,46 +332,110 @@ fn is_wanted_gpio16_store(store: &ConstStore) -> bool {
     store.addr == IO_MUX_GPIO16_REG_ADDR && store.value == GPIO16_PULLUP_CFG_VALUE
 }
 
+fn symbol_name_string(bytes: &[u8]) -> String {
+    const MAX_SYMBOL_NAME_BYTES: usize = 256;
+    let bounded = bytes
+        .get(..bytes.len().min(MAX_SYMBOL_NAME_BYTES))
+        .unwrap_or(bytes);
+    match std::str::from_utf8(bounded) {
+        Ok(valid) => String::from(valid),
+        Err(_) => match String::from_utf8_lossy(bounded) {
+            std::borrow::Cow::Borrowed(valid) => String::from(valid),
+            std::borrow::Cow::Owned(owned) => owned,
+        },
+    }
+}
+
 fn make_gpio16_evidence(
-    func: &FuncSymbol,
+    func: &FuncSymbol<'_>,
     store: &ConstStore,
     named_symbol: bool,
 ) -> Gpio16StoreEvidence {
     Gpio16StoreEvidence {
-        function: func.name.clone(),
+        function: symbol_name_string(func.name),
         function_addr: func.value,
         store_pc: store.pc,
         named_symbol,
     }
 }
 
+fn format_named_gpio16_error(funcs: &[FuncSymbol<'_>], segments: &[PtLoad<'_>]) -> String {
+    const MAX_ERR_NAMES: usize = 4;
+    let mut names = String::with_capacity(256);
+    let mut listed = 0usize;
+    let mut total = 0usize;
+    for func in funcs {
+        if !contains_subslice(func.name, GPIO16_INIT_SYMBOL_FRAGMENT.as_bytes())
+            || executable_bytes(segments, func.value, func.size).is_none()
+        {
+            continue;
+        }
+        total += 1;
+        if listed < MAX_ERR_NAMES {
+            if listed > 0 {
+                names.push_str(", ");
+            }
+            names.push('\'');
+            names.push_str(&symbol_name_string(func.name));
+            names.push('\'');
+            listed += 1;
+        }
+    }
+    let extra = total.saturating_sub(listed);
+    if extra > 0 {
+        format!(
+            "GPIO 16 init function(s) [{names}, ... (+{extra} more)] contain no provable 32-bit \
+             store of {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG {IO_MUX_GPIO16_REG_ADDR:#x}"
+        )
+    } else {
+        format!(
+            "GPIO 16 init function(s) [{names}] contain no provable 32-bit store of \
+             {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG {IO_MUX_GPIO16_REG_ADDR:#x}"
+        )
+    }
+}
+
 fn find_named_gpio16_store(
-    named: &[&(&FuncSymbol, &[u8])],
+    funcs: &[FuncSymbol<'_>],
     segments: &[PtLoad<'_>],
 ) -> Result<Gpio16StoreEvidence, String> {
-    ensure(!named.is_empty(), "Named GPIO 16 function list is empty")?;
-    for (func, code) in named {
+    ensure(!funcs.is_empty(), "Function symbol list is empty")?;
+    ensure(!segments.is_empty(), "No PT_LOAD segments available")?;
+    let mut named_count = 0usize;
+    for func in funcs {
+        if !contains_subslice(func.name, GPIO16_INIT_SYMBOL_FRAGMENT.as_bytes()) {
+            continue;
+        }
+        let Some(code) = executable_bytes(segments, func.value, func.size) else {
+            continue;
+        };
+        named_count += 1;
         ensure(!code.is_empty(), "Named GPIO 16 function code is empty")?;
-        let stores = find_constant_stores(code, func.value, segments)
-            .map_err(|e| format!("Cannot decode GPIO 16 init function '{}': {e}", func.name))?;
+        let stores = find_constant_stores(code, func.value, segments).map_err(|e| {
+            let sym = symbol_name_string(func.name);
+            format!("Cannot decode GPIO 16 init function '{sym}': {e}")
+        })?;
         if let Some(store) = stores.iter().find(|s| is_wanted_gpio16_store(s)) {
             return Ok(make_gpio16_evidence(func, store, true));
         }
     }
-    let fn_names: Vec<&str> = named.iter().map(|(f, _)| f.name.as_str()).collect();
-    Err(format!(
-        "GPIO 16 init function(s) {fn_names:?} contain no provable 32-bit store of \
-         {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG {IO_MUX_GPIO16_REG_ADDR:#x}"
-    ))
+    ensure(named_count > 0, "Named GPIO 16 function list is empty")?;
+    Err(format_named_gpio16_error(funcs, segments))
 }
 
 fn find_inlined_gpio16_store(
-    exec_funcs: &[(&FuncSymbol, &[u8])],
+    funcs: &[FuncSymbol<'_>],
     segments: &[PtLoad<'_>],
 ) -> Result<Gpio16StoreEvidence, String> {
+    ensure(!funcs.is_empty(), "Function symbol list is empty")?;
     ensure(!segments.is_empty(), "No PT_LOAD segments available")?;
+    let mut exec_count = 0usize;
     let mut undecodable = 0usize;
-    for (func, code) in exec_funcs {
+    for func in funcs {
+        let Some(code) = executable_bytes(segments, func.value, func.size) else {
+            continue;
+        };
+        exec_count += 1;
         match find_constant_stores(code, func.value, segments) {
             Ok(stores) => {
                 if let Some(store) = stores.iter().find(|s| is_wanted_gpio16_store(s)) {
@@ -363,15 +446,14 @@ fn find_inlined_gpio16_store(
         }
     }
     ensure(
-        undecodable <= exec_funcs.len(),
+        undecodable <= exec_count,
         "Undecodable function count exceeds executable function count",
     )?;
     Err(format!(
         "No function symbol containing '{GPIO16_INIT_SYMBOL_FRAGMENT}' in an executable segment, \
-         and none of {} executable function(s) ({undecodable} undecodable) contains a provable \
-         32-bit store of {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG \
-         {IO_MUX_GPIO16_REG_ADDR:#x}",
-        exec_funcs.len()
+         and none of {exec_count} executable function(s) ({undecodable} undecodable) contains a \
+         provable 32-bit store of {GPIO16_PULLUP_CFG_VALUE:#x} to IO_MUX_GPIO16_REG \
+         {IO_MUX_GPIO16_REG_ADDR:#x}"
     ))
 }
 
@@ -413,13 +495,12 @@ pub fn verify_gpio16_pullup_in_elf(elf_bytes: &[u8]) -> Result<Gpio16StoreEviden
     ensure(!elf_bytes.is_empty(), "ELF input is empty")?;
     let hdr = parse_elf32_header(elf_bytes)?;
     ensure(hdr.phnum > 0, "ELF has no program headers")?;
-    ensure(
-        hdr.machine == EM_XTENSA,
+    ensure_with(hdr.machine == EM_XTENSA, || {
         format!(
             "Unsupported ELF machine {} (expected EM_XTENSA={EM_XTENSA})",
             hdr.machine
-        ),
-    )?;
+        )
+    })?;
     validate_phdr_table(&hdr, elf_bytes.len())?;
     let shdrs = read_section_headers(elf_bytes, &hdr)?;
     ensure(!shdrs.is_empty(), "ELF has no section headers")?;
@@ -429,35 +510,29 @@ pub fn verify_gpio16_pullup_in_elf(elf_bytes: &[u8]) -> Result<Gpio16StoreEviden
     let funcs = collect_function_symbols(elf_bytes, &shdrs)?;
     ensure(!funcs.is_empty(), "ELF has no STT_FUNC symbols")?;
 
-    let exec_funcs: Vec<(&FuncSymbol, &[u8])> = funcs
-        .iter()
-        .filter_map(|f| executable_bytes(&segments, f.value, f.size).map(|code| (f, code)))
-        .collect();
-
-    let named: Vec<&(&FuncSymbol, &[u8])> = exec_funcs
-        .iter()
-        .filter(|(f, _)| f.name.contains(GPIO16_INIT_SYMBOL_FRAGMENT))
-        .collect();
-
-    if !named.is_empty() {
-        return find_named_gpio16_store(&named, &segments);
+    let has_named = funcs.iter().any(|f| {
+        contains_subslice(f.name, GPIO16_INIT_SYMBOL_FRAGMENT.as_bytes())
+            && executable_bytes(&segments, f.value, f.size).is_some()
+    });
+    if has_named {
+        return find_named_gpio16_store(&funcs, &segments);
     }
-    find_inlined_gpio16_store(&exec_funcs, &segments)
+    find_inlined_gpio16_store(&funcs, &segments)
 }
 
 /// A function symbol (`STT_FUNC`, non-zero size) from `.symtab`.
-#[derive(Debug, Clone)]
-struct FuncSymbol {
-    name: String,
+#[derive(Debug, Clone, Copy)]
+struct FuncSymbol<'a> {
+    name: &'a [u8],
     value: u32,
     size: u32,
 }
 
-fn parse_func_symbol_entry(
+fn parse_func_symbol_entry<'a>(
     syms: &[u8],
-    strs: &[u8],
+    strs: &'a [u8],
     base: usize,
-) -> Result<Option<FuncSymbol>, String> {
+) -> Result<Option<FuncSymbol<'a>>, String> {
     ensure(base + 16 <= syms.len(), "Truncated symbol entry")?;
     ensure(!strs.is_empty(), ".strtab is empty")?;
     ensure(syms.len() >= 16, ".symtab too small")?;
@@ -467,12 +542,12 @@ fn parse_func_symbol_entry(
     let st_info = syms
         .get(base + 12)
         .copied()
-        .ok_or_else(|| "Truncated symbol entry".to_string())?;
+        .ok_or_else(|| String::from("Truncated symbol entry"))?;
     let st_shndx = read_u16_le(syms, base + 14)?;
     if st_info & 0xF != STT_FUNC || st_size == 0 || st_shndx == 0 {
         return Ok(None);
     }
-    let name = String::from_utf8_lossy(cstr_at(strs, st_name)?).into_owned();
+    let name = cstr_at(strs, st_name)?;
     Ok(Some(FuncSymbol {
         name,
         value: st_value,
@@ -480,29 +555,30 @@ fn parse_func_symbol_entry(
     }))
 }
 
-fn collect_function_symbols(
-    elf_bytes: &[u8],
+fn collect_function_symbols<'a>(
+    elf_bytes: &'a [u8],
     shdrs: &[SectionHeader],
-) -> Result<Vec<FuncSymbol>, String> {
+) -> Result<Vec<FuncSymbol<'a>>, String> {
+    const MAX_FUNC_SYMBOLS: usize = 65_536;
     ensure(!elf_bytes.is_empty(), "ELF input is empty")?;
     ensure(!shdrs.is_empty(), "ELF has no section headers")?;
     let symtab = shdrs
         .iter()
         .find(|s| s.sh_type == SHT_SYMTAB)
         .ok_or_else(|| {
-            "ELF has no .symtab (stripped); GPIO 16 code verification needs function symbols"
-                .to_string()
+            String::from(
+                "ELF has no .symtab (stripped); GPIO 16 code verification needs function symbols",
+            )
         })?;
     let strtab_hdr = shdrs
         .get(symtab.link)
         .ok_or_else(|| format!(".symtab sh_link {} is out of range", symtab.link))?;
-    ensure(
-        strtab_hdr.sh_type == SHT_STRTAB,
+    ensure_with(strtab_hdr.sh_type == SHT_STRTAB, || {
         format!(
             ".symtab sh_link {} has section type {} (expected SHT_STRTAB={SHT_STRTAB})",
             symtab.link, strtab_hdr.sh_type
-        ),
-    )?;
+        )
+    })?;
     let syms = section_data(elf_bytes, symtab, ".symtab")?;
     let strs = section_data(elf_bytes, strtab_hdr, ".strtab")?;
     let entsize = if symtab.entsize == 0 {
@@ -510,24 +586,32 @@ fn collect_function_symbols(
     } else {
         symtab.entsize
     };
-    ensure(
-        entsize >= 16,
-        format!(".symtab sh_entsize {entsize} is smaller than 16"),
-    )?;
-    ensure(
-        syms.len().is_multiple_of(entsize),
+    ensure_with(entsize >= 16, || {
+        format!(".symtab sh_entsize {entsize} is smaller than 16")
+    })?;
+    ensure_with(syms.len().is_multiple_of(entsize), || {
         format!(
             ".symtab size {} is not a multiple of sh_entsize {entsize}",
             syms.len()
-        ),
-    )?;
+        )
+    })?;
 
-    let mut out = Vec::new();
-    for idx in 0..syms.len() / entsize {
+    let sym_count = syms.len() / entsize;
+    ensure_with(sym_count <= MAX_FUNC_SYMBOLS, || {
+        format!(".symtab entry count {sym_count} exceeds maximum {MAX_FUNC_SYMBOLS}")
+    })?;
+    let mut out = Vec::with_capacity(sym_count.min(256));
+    let mut processed = 0usize;
+    for idx in 0..MAX_FUNC_SYMBOLS {
+        if idx >= sym_count {
+            break;
+        }
         if let Some(sym) = parse_func_symbol_entry(syms, strs, idx * entsize)? {
             out.push(sym);
         }
+        processed += 1;
     }
+    ensure(processed == sym_count, "Symbol table loop terminated early")?;
     Ok(out)
 }
 
@@ -1932,6 +2016,13 @@ fn apply_wrap_flag(
     Ok(())
 }
 
+pub(crate) fn print_wrap_help() {
+    println!(
+        "Usage: cargo xtask wrap-esp-image-elf \
+         --input <BIN> --output <ELF> [--entry <HEX>]"
+    );
+}
+
 fn parse_wrap_args(args: &[OsString]) -> Result<Option<(PathBuf, PathBuf, Option<u32>)>, String> {
     const MAX_WRAP_ARGS: usize = 8;
     ensure(
@@ -1953,10 +2044,7 @@ fn parse_wrap_args(args: &[OsString]) -> Result<Option<(PathBuf, PathBuf, Option
             )
         })?;
         if matches!(flag, "--help" | "-h") {
-            println!(
-                "Usage: cargo xtask wrap-esp-image-elf \
-                 --input <BIN> --output <ELF> [--entry <HEX>]"
-            );
+            print_wrap_help();
             return Ok(None);
         }
         if !matches!(
@@ -3116,7 +3204,7 @@ fn format_bootloader_features(
     }
 }
 
-fn print_build_bootloader_help() {
+pub(crate) fn print_build_bootloader_help() {
     println!(
         "Usage: cargo xtask build-bootloader [--chip <SOC>] [--flash-mode <MODE>] \
          [--flash-freq <FREQ>] [--flash-size <SIZE>] [--part-offset <HEX|DEC>] \

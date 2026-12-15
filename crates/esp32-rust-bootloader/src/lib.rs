@@ -13,6 +13,20 @@ pub mod flash_enc;
 pub mod flash_mmap;
 pub mod flash_vendor;
 pub mod gpio16;
+#[cfg(any(
+    not(any(target_arch = "xtensa", target_arch = "riscv32")),
+    all(
+        target_arch = "xtensa",
+        not(feature = "esp32s2"),
+        not(feature = "esp32s3"),
+        not(feature = "esp32c2"),
+        not(feature = "esp32c3"),
+        not(feature = "esp32c5"),
+        not(feature = "esp32c6"),
+        not(feature = "esp32h2"),
+        not(feature = "esp32p4"),
+    )
+))]
 pub mod hal_gen1_esp32;
 pub mod hal_gen2_extmem;
 pub mod hal_gen3_pmu_lp;
@@ -80,7 +94,17 @@ pub use flash_vendor::{
     FlashVendorError, FlashVendorInitSummary, SfdpAddrBytes, SfdpParams,
 };
 pub use gpio16::{init_gpio16_psram_cs, Gpio16ReadReg, Gpio16WriteReg, GpioMmio};
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 pub use gpio16::{init_gpio16_xtensa, XtensaGpioMmio};
 pub use hw_crypto::{
     CryptoHwError, EccPointVerifier, EcdsaCurve, HwEcc, HwSha256, HwSha256Stream,

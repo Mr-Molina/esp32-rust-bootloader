@@ -34,6 +34,14 @@ pub const CMD_FAST_READ_4B: u8 = 0x0C;
 /// SPI flash 4-byte Quad I/O read opcode (`0xEC`).
 pub const CMD_QIO_4B: u8 = 0xEC;
 
+/// Octal OPI Single Transfer Rate (`8S-8S-8S`) read primary opcode (`0xEC`,
+/// paired with `0x13` bitwise-complement extension in OPI mode).
+pub const CMD_OCTAL_OPI_STR_READ: u8 = 0xEC;
+
+/// Octal OPI Double Transfer Rate (`8D-8D-8D`) read primary opcode (`0xEE`,
+/// paired with `0x11` bitwise-complement extension in OPI mode).
+pub const CMD_OCTAL_OPI_DTR_READ: u8 = 0xEE;
+
 /// SPI flash command to enter 4-byte addressing mode (`0xB7`).
 pub const CMD_ENTER_4B: u8 = 0xB7;
 
@@ -72,7 +80,8 @@ pub enum FlashAddrWidth {
     OctalOpi32Bit,
 }
 
-/// Bus read mode used to select 24-bit vs 32-bit SPI flash read opcodes.
+/// Bus read mode used to select 24-bit, 32-bit, or Octal OPI SPI flash read
+/// opcodes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlashReadBusMode {
     /// Standard 1-line SPI read (`0x03` / `0x13`).
@@ -81,6 +90,25 @@ pub enum FlashReadBusMode {
     FastRead,
     /// Quad I/O read (`0xEB` / `0xEC`).
     QuadIo,
+    /// Octal OPI Single Transfer Rate (`8S-8S-8S`) read (`0xEC` / `0x13`).
+    OctalOpiStr,
+    /// Octal OPI Double Transfer Rate (`8D-8D-8D`) read (`0xEE` / `0x11`).
+    OctalOpiDtr,
+}
+
+/// Resolved SPI NOR or xSPI Octal OPI read command opcode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlashReadOpcode {
+    /// Single-byte 1-line or Quad SPI read opcode.
+    Spi8Bit(u8),
+    /// 16-bit Octal OPI `(opcode, extension)` pair (e.g. `0xEC`/`0x13` or
+    /// `0xEE`/`0x11`).
+    Opi16Bit {
+        /// Primary 8-bit command opcode.
+        opcode: u8,
+        /// Secondary 8-bit command extension (bitwise complement in OPI mode).
+        extension: u8,
+    },
 }
 
 /// Addressing width capabilities decoded from SFDP BFPT DWORD 1 bits `[18:17]`.
@@ -137,6 +165,8 @@ pub enum FlashVendorError {
     InvalidSfdp,
     /// SPI1 command timed out.
     SpiTimeout,
+    /// Flash addressing width and read bus mode combination is invalid.
+    UnsupportedBusMode,
 }
 
 /// Returns `true` when JEDEC `mfg_id`, `chip_id`, and optional SFDP
@@ -171,22 +201,63 @@ pub const fn is_octal_opi_jedec(rdid: u32) -> bool {
     }
 }
 
-/// Returns the SPI NOR read opcode matching `width` and `bus_mode`.
-#[must_use]
-pub const fn read_opcode_for_width(width: FlashAddrWidth, bus_mode: FlashReadBusMode) -> u8 {
+/// Resolves the SPI NOR or Octal OPI read opcode matching `width` and
+/// `bus_mode`.
+///
+/// # Errors
+/// Returns [`FlashVendorError::UnsupportedBusMode`] when `width` and
+/// `bus_mode` form an invalid combination (such as
+/// [`FlashAddrWidth::OctalOpi32Bit`] paired with 1-line or Quad SPI bus
+/// modes, or non-OPI widths paired with Octal OPI bus modes).
+pub fn read_opcode_for_width(
+    width: FlashAddrWidth,
+    bus_mode: FlashReadBusMode,
+) -> Result<FlashReadOpcode, FlashVendorError> {
+    let is_octal_width = width == FlashAddrWidth::OctalOpi32Bit;
+    let is_octal_bus = matches!(
+        bus_mode,
+        FlashReadBusMode::OctalOpiStr | FlashReadBusMode::OctalOpiDtr
+    );
+    ensure(
+        !is_octal_width || is_octal_bus,
+        FlashVendorError::UnsupportedBusMode,
+    )?;
+    ensure(
+        is_octal_width || !is_octal_bus,
+        FlashVendorError::UnsupportedBusMode,
+    )?;
     match (width, bus_mode) {
-        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::Standard) => CMD_READ_3B,
-        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::FastRead) => CMD_FAST_READ_3B,
-        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::QuadIo) => CMD_QIO_3B,
-        (FlashAddrWidth::Addr32Bit | FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::Standard) => {
-            CMD_READ_4B
+        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::Standard) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_READ_3B))
         }
-        (FlashAddrWidth::Addr32Bit | FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::FastRead) => {
-            CMD_FAST_READ_4B
+        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::FastRead) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_FAST_READ_3B))
         }
-        (FlashAddrWidth::Addr32Bit | FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::QuadIo) => {
-            CMD_QIO_4B
+        (FlashAddrWidth::Addr24Bit, FlashReadBusMode::QuadIo) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_QIO_3B))
         }
+        (FlashAddrWidth::Addr32Bit, FlashReadBusMode::Standard) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_READ_4B))
+        }
+        (FlashAddrWidth::Addr32Bit, FlashReadBusMode::FastRead) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_FAST_READ_4B))
+        }
+        (FlashAddrWidth::Addr32Bit, FlashReadBusMode::QuadIo) => {
+            Ok(FlashReadOpcode::Spi8Bit(CMD_QIO_4B))
+        }
+        (FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::OctalOpiStr) => {
+            Ok(FlashReadOpcode::Opi16Bit {
+                opcode: CMD_OCTAL_OPI_STR_READ,
+                extension: !CMD_OCTAL_OPI_STR_READ,
+            })
+        }
+        (FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::OctalOpiDtr) => {
+            Ok(FlashReadOpcode::Opi16Bit {
+                opcode: CMD_OCTAL_OPI_DTR_READ,
+                extension: !CMD_OCTAL_OPI_DTR_READ,
+            })
+        }
+        _ => Err(FlashVendorError::UnsupportedBusMode),
     }
 }
 
@@ -829,21 +900,61 @@ mod tests {
     #[test]
     fn test_4byte_opcodes_exit_mode_and_octal_opi_detection() {
         assert_eq!(
-            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::Standard),
-            CMD_READ_4B
+            read_opcode_for_width(FlashAddrWidth::Addr24Bit, FlashReadBusMode::Standard),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_READ_3B))
         );
         assert_eq!(
-            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::FastRead),
-            CMD_FAST_READ_4B
-        );
-        assert_eq!(
-            read_opcode_for_width(FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::QuadIo),
-            CMD_QIO_4B
+            read_opcode_for_width(FlashAddrWidth::Addr24Bit, FlashReadBusMode::FastRead),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_FAST_READ_3B))
         );
         assert_eq!(
             read_opcode_for_width(FlashAddrWidth::Addr24Bit, FlashReadBusMode::QuadIo),
-            0xEB
+            Ok(FlashReadOpcode::Spi8Bit(0xEB))
         );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::Standard),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_READ_4B))
+        );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::FastRead),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_FAST_READ_4B))
+        );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::Addr32Bit, FlashReadBusMode::QuadIo),
+            Ok(FlashReadOpcode::Spi8Bit(CMD_QIO_4B))
+        );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::OctalOpiStr),
+            Ok(FlashReadOpcode::Opi16Bit {
+                opcode: 0xEC,
+                extension: 0x13,
+            })
+        );
+        assert_eq!(
+            read_opcode_for_width(FlashAddrWidth::OctalOpi32Bit, FlashReadBusMode::OctalOpiDtr),
+            Ok(FlashReadOpcode::Opi16Bit {
+                opcode: 0xEE,
+                extension: 0x11,
+            })
+        );
+        for invalid_bus in [
+            FlashReadBusMode::Standard,
+            FlashReadBusMode::FastRead,
+            FlashReadBusMode::QuadIo,
+        ] {
+            assert_eq!(
+                read_opcode_for_width(FlashAddrWidth::OctalOpi32Bit, invalid_bus),
+                Err(FlashVendorError::UnsupportedBusMode)
+            );
+        }
+        for non_opi_width in [FlashAddrWidth::Addr24Bit, FlashAddrWidth::Addr32Bit] {
+            for opi_bus in [FlashReadBusMode::OctalOpiStr, FlashReadBusMode::OctalOpiDtr] {
+                assert_eq!(
+                    read_opcode_for_width(non_opi_width, opi_bus),
+                    Err(FlashVendorError::UnsupportedBusMode)
+                );
+            }
+        }
 
         // Macronix MX25UM 32 MiB Octal OPI (W0 LE: 0xC2/0x81/0x39, SFDP 32M).
         let mut octal_mock = VendorFlashMock::new(0x0039_81C2, 0);

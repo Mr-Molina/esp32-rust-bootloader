@@ -747,9 +747,9 @@ pub const fn rsa_hw_layout_for_soc(soc: &crate::soc::SocProfile) -> Option<RsaHw
             return Some(RsaHwLayout {
                 rsa_base: soc.rsa_base,
                 clk_reg: 0x3FF0_001C,
-                clk_bit: 1 << 3,
+                clk_bit: 1 << 2,
                 rst_reg: 0x3FF0_0020,
-                rst_bit: 1 << 3,
+                rst_bit: 1 << 2,
                 pd_reg: 0x3FF0_00EC,
                 pd_bit: 1 << 0,
                 m_prime_off: 0x800,
@@ -2859,9 +2859,9 @@ mod tests {
         let esp32 = rsa_hw_layout_for_soc(&ESP32_PROFILE).expect("esp32 rsa layout");
         assert_eq!(esp32.rsa_base, 0x3FF0_2000);
         assert_eq!(esp32.clk_reg, 0x3FF0_001C);
-        assert_eq!(esp32.clk_bit, 1 << 3);
+        assert_eq!(esp32.clk_bit, 1 << 2);
         assert_eq!(esp32.rst_reg, 0x3FF0_0020);
-        assert_eq!(esp32.rst_bit, 1 << 3);
+        assert_eq!(esp32.rst_bit, 1 << 2);
         assert_eq!(esp32.pd_reg, 0x3FF0_00EC);
         assert_eq!(esp32.m_prime_off, 0x800);
         assert_eq!(esp32.mode_off, 0x804);
@@ -2947,6 +2947,23 @@ mod tests {
             assert_eq!(layout.modexp_start_off, 0x80C);
             assert_eq!(layout.done_poll_off, 0x818);
             assert_eq!(layout.done_poll_mode, RsaDonePollMode::Gen2PlusQueryIdle);
+        }
+    }
+
+    #[test]
+    fn esp32_rsa_dport_bitmask_uses_peri_en_rsa_bit_2() {
+        const DPORT_PERI_EN_RSA: u32 = 1 << 2;
+        const DPORT_PERI_EN_SECUREBOOT: u32 = 1 << 3;
+
+        let layout = rsa_hw_layout_for_soc(&crate::soc::ESP32_PROFILE);
+        assert!(layout.is_some());
+        if let Some(esp32) = layout {
+            assert_eq!(esp32.clk_reg, 0x3FF0_001C);
+            assert_eq!(esp32.rst_reg, 0x3FF0_0020);
+            assert_eq!(esp32.clk_bit, DPORT_PERI_EN_RSA);
+            assert_eq!(esp32.rst_bit, DPORT_PERI_EN_RSA);
+            assert_ne!(esp32.clk_bit, DPORT_PERI_EN_SECUREBOOT);
+            assert_ne!(esp32.rst_bit, DPORT_PERI_EN_SECUREBOOT);
         }
     }
 }

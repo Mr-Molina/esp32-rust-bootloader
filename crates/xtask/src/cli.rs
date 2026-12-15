@@ -15,56 +15,68 @@ const USAGE: &str = concat!(
     "Wrap a 0xE9 ESP32 image into an EM_XTENSA ELF32",
 );
 
-fn ensure(condition: bool, err: impl Into<String>) -> Result<(), String> {
+fn ensure(condition: bool, make_err: impl FnOnce() -> String) -> Result<(), String> {
     if condition {
         Ok(())
     } else {
-        Err(err.into())
+        Err(make_err())
     }
 }
 
+fn bounded_err_msg(prefix: &str, arg: &str, suffix: &str) -> String {
+    const MAX_ERR_ARG_BYTES: usize = 64;
+    let mut end = 0usize;
+    for (idx, ch) in arg.char_indices().take(MAX_ERR_ARG_BYTES) {
+        let next = idx + ch.len_utf8();
+        if next <= MAX_ERR_ARG_BYTES {
+            end = next;
+        } else {
+            break;
+        }
+    }
+    let clipped = arg.get(..end).unwrap_or("");
+    let mut msg = String::with_capacity(prefix.len() + clipped.len() + suffix.len());
+    msg.push_str(prefix);
+    msg.push_str(clipped);
+    msg.push_str(suffix);
+    msg
+}
+
 fn run_help(args: &[OsString]) -> Result<(), String> {
-    ensure(
-        args.len() <= 1,
-        format!(
-            "Unexpected extra argument '{}' for 'help'",
-            args.get(1)
-                .map_or_else(String::new, |extra| extra.to_string_lossy().into_owned())
-        ),
-    )?;
-    match args {
-        [] => {
+    ensure(args.len() <= 1, || {
+        let extra = args
+            .get(1)
+            .and_then(|item| item.to_str())
+            .unwrap_or("<non-UTF-8>");
+        bounded_err_msg("Unexpected extra argument '", extra, "' for 'help'")
+    })?;
+    let [sub] = args else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    ensure(sub.to_str().is_some(), || {
+        String::from("Invalid non-UTF-8 xtask subcommand")
+    })?;
+    let Some(sub_str) = sub.to_str() else {
+        return Err(String::from("Invalid non-UTF-8 xtask subcommand"));
+    };
+    ensure(!sub_str.is_empty(), || {
+        String::from("Unknown xtask subcommand ''")
+    })?;
+    match sub_str {
+        "build-bootloader" => {
+            elf_wrap::print_build_bootloader_help();
+            Ok(())
+        }
+        "wrap-esp-image-elf" => {
+            elf_wrap::print_wrap_help();
+            Ok(())
+        }
+        "help" => {
             println!("{USAGE}");
             Ok(())
         }
-        [sub] => {
-            ensure(
-                sub.to_str().is_some(),
-                format!(
-                    "Invalid non-UTF-8 xtask subcommand '{}'",
-                    sub.to_string_lossy()
-                ),
-            )?;
-            match sub.to_str() {
-                Some("build-bootloader") => {
-                    elf_wrap::run_build_bootloader(&[OsString::from("--help")])
-                }
-                Some("wrap-esp-image-elf") => elf_wrap::run(&[OsString::from("--help")]),
-                Some("help") => {
-                    println!("{USAGE}");
-                    Ok(())
-                }
-                Some(other) => Err(format!("Unknown xtask subcommand '{other}'")),
-                None => Err(format!(
-                    "Invalid non-UTF-8 xtask subcommand '{}'",
-                    sub.to_string_lossy()
-                )),
-            }
-        }
-        [_, extra, ..] => Err(format!(
-            "Unexpected extra argument '{}' for 'help'",
-            extra.to_string_lossy()
-        )),
+        other => Err(bounded_err_msg("Unknown xtask subcommand '", other, "'")),
     }
 }
 
@@ -75,49 +87,53 @@ fn run_help(args: &[OsString]) -> Result<(), String> {
 /// non-UTF-8, unexpected trailing arguments follow `--help`/`-h`/`help`, or
 /// the subcommand fails.
 pub fn run(args: &[OsString]) -> Result<(), String> {
+    const MAX_XTASK_ARGS: usize = 32;
     if args.is_empty() {
         eprintln!("{USAGE}");
     }
-    ensure(
-        !args.is_empty(),
-        "Missing xtask subcommand (run with --help for usage)",
-    )?;
+    ensure(!args.is_empty(), || {
+        String::from("Missing xtask subcommand (run with --help for usage)")
+    })?;
+    ensure(args.len() <= MAX_XTASK_ARGS, || {
+        String::from("Too many arguments for cargo xtask")
+    })?;
     let Some((cmd, rest)) = args.split_first() else {
-        return Err("Missing xtask subcommand (run with --help for usage)".to_string());
-    };
-
-    ensure(
-        cmd.to_str().is_some(),
-        format!(
-            "Invalid non-UTF-8 xtask subcommand '{}'",
-            cmd.to_string_lossy()
-        ),
-    )?;
-    let Some(cmd_str) = cmd.to_str() else {
-        return Err(format!(
-            "Invalid non-UTF-8 xtask subcommand '{}'",
-            cmd.to_string_lossy()
+        return Err(String::from(
+            "Missing xtask subcommand (run with --help for usage)",
         ));
     };
-    ensure(!cmd_str.is_empty(), "Unknown xtask subcommand ''")?;
+
+    ensure(cmd.to_str().is_some(), || {
+        String::from("Invalid non-UTF-8 xtask subcommand")
+    })?;
+    let Some(cmd_str) = cmd.to_str() else {
+        return Err(String::from("Invalid non-UTF-8 xtask subcommand"));
+    };
+    ensure(!cmd_str.is_empty(), || {
+        String::from("Unknown xtask subcommand ''")
+    })?;
 
     match cmd_str {
         "build-bootloader" => elf_wrap::run_build_bootloader(rest),
         "wrap-esp-image-elf" => elf_wrap::run(rest),
         "--help" | "-h" => {
-            ensure(
-                rest.is_empty(),
-                format!(
-                    "Unexpected argument '{}' after '{cmd_str}'",
-                    rest.first()
-                        .map_or_else(String::new, |extra| extra.to_string_lossy().into_owned())
-                ),
-            )?;
+            let suffix = if cmd_str == "-h" {
+                "' after '-h'"
+            } else {
+                "' after '--help'"
+            };
+            ensure(rest.is_empty(), || {
+                let extra = rest
+                    .first()
+                    .and_then(|item| item.to_str())
+                    .unwrap_or("<non-UTF-8>");
+                bounded_err_msg("Unexpected argument '", extra, suffix)
+            })?;
             println!("{USAGE}");
             Ok(())
         }
         "help" => run_help(rest),
-        other => Err(format!("Unknown xtask subcommand '{other}'")),
+        other => Err(bounded_err_msg("Unknown xtask subcommand '", other, "'")),
     }
 }
 
@@ -193,6 +209,24 @@ mod tests {
     fn unknown_subcommand_fails() {
         let err = run(&os_args(&["bogus-cmd"])).expect_err("unknown subcommand must fail");
         assert!(err.contains("bogus-cmd"), "{err}");
+    }
+
+    #[test]
+    fn excessive_arg_count_fails_closed() {
+        let args = vec![OsString::from("--help"); 33];
+        let err = run(&args).expect_err("more than 32 args must fail closed");
+        assert!(err.contains("Too many arguments"), "{err}");
+    }
+
+    #[test]
+    fn oversized_unknown_subcommand_error_is_bounded() {
+        let long_cmd = "x".repeat(256);
+        let err = run(&[OsString::from(long_cmd)]).expect_err("oversized subcommand must fail");
+        assert!(
+            err.len() <= 100,
+            "error length {} was not bounded",
+            err.len()
+        );
     }
 
     #[cfg(unix)]

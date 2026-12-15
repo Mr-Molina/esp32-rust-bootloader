@@ -7,9 +7,9 @@ use crate::efuse_ecc::{next_crypt_cnt_bit_for_scheme, FlashCryptScheme};
 use crate::otadata::crc32_le;
 use crate::partitions::{PartitionLayout, PartitionSpan};
 use crate::rom_boundary::{
-    is_flash_encryption_enabled, AlignedSectorBuf, EfuseControl, EfuseSecurityLockouts, FlashError,
-    FlashIo, BOOTLOADER_FLASH_OFFSET, BOOTLOADER_REGION_SIZE, EFUSE_FLASH_CRYPT_CONFIG_MAX,
-    FLASH_SECTOR_SIZE, FLASH_SECTOR_SIZE_U32,
+    is_flash_encryption_enabled, AlignedSectorBuf, EfuseControl, EfuseSecurityLockouts,
+    FlashDecryptState, FlashError, FlashIo, BOOTLOADER_FLASH_OFFSET, BOOTLOADER_REGION_SIZE,
+    EFUSE_FLASH_CRYPT_CONFIG_MAX, FLASH_SECTOR_SIZE, FLASH_SECTOR_SIZE_U32,
 };
 use crate::soc::ensure;
 use crate::wdt::{rtc_wdt_feed, WdtMmio};
@@ -166,6 +166,15 @@ struct EncryptSpanRequest<'a> {
     magic: Option<&'a [u8]>,
 }
 
+/// Returns the minimum partition-table flash offset that reserves two `4 KiB`
+/// crash-recovery sectors (`backup` + `journal`) directly below `part_offset`.
+#[must_use]
+pub(crate) const fn min_journal_part_offset(boot_offset: u32) -> u32 {
+    boot_offset
+        .saturating_add(BOOTLOADER_REGION_SIZE)
+        .saturating_add(2 * FLASH_SECTOR_SIZE_U32)
+}
+
 fn validate_migration_geometry(boot_offset: u32, part_offset: u32) -> Result<(), BootError> {
     ensure(
         boot_offset.is_multiple_of(FLASH_SECTOR_SIZE_U32),
@@ -183,7 +192,7 @@ fn validate_migration_geometry(boot_offset: u32, part_offset: u32) -> Result<(),
         BOOTLOADER_REGION_SIZE.is_multiple_of(FLASH_SECTOR_SIZE_U32),
         BootError::FlashEncryptionFailed,
     )?;
-    let min_part_offset = boot_offset + BOOTLOADER_REGION_SIZE + 2 * FLASH_SECTOR_SIZE_U32;
+    let min_part_offset = min_journal_part_offset(boot_offset);
     ensure(
         part_offset >= min_part_offset,
         BootError::FlashEncryptionFailed,
@@ -369,8 +378,9 @@ fn prepare_sector_plaintext<F: FlashIo>(
     )
 }
 
-fn encrypt_sector_atomic<F: FlashIo>(
+fn encrypt_sector_atomic<F: FlashIo, W: WdtMmio>(
     flash: &mut F,
+    wdt: &mut W,
     cursor: &mut JournalCursor,
     span_offset: u32,
     sec_idx: u32,
@@ -398,7 +408,8 @@ fn encrypt_sector_atomic<F: FlashIo>(
         SectorPrepMode::FreshBackup
     };
     prepare_sector_plaintext(flash, cursor, span_offset, sec_idx, prep_mode, sector_buf)?;
-    // Phase 2: erase target, write ciphertext, and commit journal slot.
+    // Phase 2: feed watchdog, erase target, write ciphertext, and commit slot.
+    rtc_wdt_feed(wdt);
     write_encrypted_sector_payload(
         flash,
         target_addr,
@@ -528,6 +539,7 @@ fn encrypt_span_with_cursor<F: FlashIo, W: WdtMmio>(
         rtc_wdt_feed(wdt);
         encrypt_sector_atomic(
             flash,
+            wdt,
             cursor,
             req.span.offset,
             sec_idx,
@@ -725,15 +737,18 @@ pub fn migrate_flash_encryption_idempotent_for_soc<
     encrypt_layout_partitions(flash, wdt, layout, &mut cursor, &mut sector_buf)?;
     encrypt_boot_and_part_table(flash, wdt, params.part_offset, &mut cursor, &mut sector_buf)?;
 
+    rtc_wdt_feed(wdt);
     flash
         .erase_sector_for_encryption(cursor.backup_sector)
         .map_err(|_| BootError::FlashEncryptionFailed)?;
+    rtc_wdt_feed(wdt);
     flash
         .erase_sector_for_encryption(cursor.journal_sector)
         .map_err(|_| BootError::FlashEncryptionFailed)?;
     efuse
         .burn_flash_crypt_cnt_bit(next_bit)
         .map_err(|_| BootError::FlashEncryptionFailed)?;
+    flash.set_hardware_decryption_active(FlashDecryptState::HardwareMmapDecrypt);
     apply_flash_encryption_lockouts(efuse, params.mode)?;
     emit_boot_log(log, BootLogLevel::Info, "I: boot: flash enc done");
     Ok(FlashEncryptionStatus::MigratedAndRebootRequired)
@@ -1211,5 +1226,98 @@ mod tests {
         xts_efuse.flash_crypt_cnt = 0x01;
         apply_flash_encryption_lockouts(&mut xts_efuse, FlashEncReleaseMode::Release).unwrap();
         assert_eq!(xts_efuse.read_flash_crypt_cnt(), 0x07);
+    }
+
+    #[test]
+    fn journaled_migration_feeds_wdt_every_sector_and_rejects_unreserved_offsets() {
+        struct CountingWdt {
+            feeds: usize,
+        }
+        impl WdtMmio for CountingWdt {
+            fn read_u32(&self, _reg: WdtReg) -> u32 {
+                0
+            }
+            fn write_u32(&mut self, reg: WdtReg, val: u32) {
+                if reg == WdtReg::RtcCntlWdtFeed && val == crate::wdt::RTC_CNTL_WDT_FEED {
+                    self.feeds += 1;
+                }
+            }
+        }
+
+        // Reject every SoC boot offset when fewer than two journal sectors
+        // exist below `part_offset`.
+        let layout_empty = PartitionLayout::empty();
+        for (boot_offset, part_offset) in [
+            (0x0000u32, 0x8000u32),
+            (0x1000u32, 0x8000u32),
+            (0x1000u32, 0x9000u32),
+            (0x2000u32, 0x9000u32),
+            (0x2000u32, 0xA000u32),
+        ] {
+            let mut flash = FaultInjectFlash::<32>::new(None);
+            let mut efuse = MockEfuse::new();
+            let mut wdt = CountingWdt { feeds: 0 };
+            let mut log = NoopLog;
+            let params = FlashEncMigrationParams {
+                boot_offset,
+                part_offset,
+                mode: FlashEncReleaseMode::Development,
+            };
+            let err = migrate_flash_encryption_idempotent_for_soc(
+                &mut flash,
+                &mut efuse,
+                &mut wdt,
+                &mut log,
+                &layout_empty,
+                params,
+            )
+            .unwrap_err();
+            assert_eq!(err, BootError::FlashEncryptionFailed);
+            assert_eq!(efuse.burn_count, 0);
+            assert_eq!(flash.encrypted_write_count, 0);
+        }
+
+        // Verify per-sector WDT feeding across a 16-sector factory + 4-sector
+        // NVS + 1-sector partition table + 7-sector bootloader migration.
+        const PART_OFFSET: u32 = 0xA000;
+        const FACTORY_OFFSET: u32 = 0x1_0000;
+        const NVS_OFFSET: u32 = 0x2_0000;
+        let mut flash = FaultInjectFlash::<64>::new(None);
+        flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9u8; 64]);
+        flash.write_raw(PART_OFFSET, &[0xAAu8, 0x50]);
+        flash.write_raw(FACTORY_OFFSET, &[0xE9u8; 64]);
+        flash.write_raw(NVS_OFFSET, &[0x55u8; 64]);
+
+        let mut layout = PartitionLayout::empty();
+        layout.factory = Some(PartitionSpan {
+            offset: FACTORY_OFFSET,
+            size: 0x1_0000,
+        });
+        layout.encrypted_data[0] = Some(PartitionSpan {
+            offset: NVS_OFFSET,
+            size: 0x4000,
+        });
+        layout.encrypted_data_count = 1;
+
+        let mut efuse = MockEfuse::new();
+        let mut wdt = CountingWdt { feeds: 0 };
+        let mut log = NoopLog;
+        let params = FlashEncMigrationParams {
+            boot_offset: BOOTLOADER_FLASH_OFFSET,
+            part_offset: PART_OFFSET,
+            mode: FlashEncReleaseMode::Development,
+        };
+        let status = migrate_flash_encryption_idempotent_for_soc(
+            &mut flash, &mut efuse, &mut wdt, &mut log, &layout, params,
+        )
+        .unwrap();
+        assert_eq!(status, FlashEncryptionStatus::MigratedAndRebootRequired);
+        // 16 factory + 4 NVS + 1 partition table + 7 bootloader = 28 sectors,
+        // each fed twice (before Phase 1 and Phase 2) plus 2 cleanup erases.
+        assert!(
+            wdt.feeds >= 58,
+            "expected >= 58 WDT feeds, got {}",
+            wdt.feeds
+        );
     }
 }

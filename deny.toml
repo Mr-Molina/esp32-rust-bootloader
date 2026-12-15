@@ -5,7 +5,13 @@ targets = [
     { triple = "x86_64-pc-windows-msvc" },
     { triple = "x86_64-unknown-linux-gnu" },
     { triple = "xtensa-esp32-none-elf" },
+    { triple = "xtensa-esp32s2-none-elf" },
+    { triple = "xtensa-esp32s3-none-elf" },
+    { triple = "riscv32imc-unknown-none-elf" },
+    { triple = "riscv32imac-unknown-none-elf" },
+    { triple = "riscv32imafc-unknown-none-elf" },
 ]
+all-features = true
 
 [advisories]
 unsound = "all"

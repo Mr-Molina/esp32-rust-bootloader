@@ -91,62 +91,74 @@ pub fn wdt_reg_addr_for_soc(soc: &SocProfile, reg: WdtReg) -> Option<u32> {
     Some(addr)
 }
 
+fn validated_gen3_base(base: u32) -> Result<u32, &'static str> {
+    ensure(base != 0, "zero gen3 mmio base")?;
+    ensure(base.trailing_zeros() >= 2, "unaligned gen3 mmio base")?;
+    ensure(
+        (0x6000_0000..0x6010_0000).contains(&base),
+        "gen3 mmio base outside aperture",
+    )?;
+    Ok(base)
+}
+
 fn gen3_spi_iomux_addr(
     soc: &SocProfile,
     spi0_off: u32,
     spi1_off: u32,
     gpio_pin: u8,
 ) -> Option<u32> {
-    if ensure(soc.spi0_base != 0 && soc.spi1_base != 0, ()).is_err()
-        || ensure(soc.io_mux_base != 0, ()).is_err()
-    {
+    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err() {
         return None;
     }
+    let spi0 = validated_gen3_base(soc.spi0_base).ok()?;
+    let spi1 = validated_gen3_base(soc.spi1_base).ok()?;
+    let io_mux = validated_gen3_base(soc.io_mux_base).ok()?;
     let addr = if spi0_off != u32::MAX {
-        soc.spi0_base + spi0_off
+        spi0.checked_add(spi0_off)?
     } else if spi1_off != u32::MAX {
-        soc.spi1_base + spi1_off
+        spi1.checked_add(spi1_off)?
     } else {
-        soc.io_mux_base + 0x0004 + u32::from(gpio_pin) * 4
+        let pin_off = u32::from(gpio_pin).checked_mul(4)?;
+        io_mux.checked_add(0x0004)?.checked_add(pin_off)?
     };
-    Some(addr)
+    validated_gen3_base(addr).ok()
 }
 
 fn gen3_pcr_clk_addrs(soc: &SocProfile) -> Option<(u32, u32)> {
-    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err()
-        || ensure(soc.sys_clk_base != 0, ()).is_err()
-    {
+    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err() {
         return None;
     }
-    let pair = match soc.family {
-        SocFamily::Esp32C5 | SocFamily::Esp32C6 => {
-            (soc.sys_clk_base + 0x0110, soc.sys_clk_base + 0x0118)
-        }
-        SocFamily::Esp32H2 => (soc.sys_clk_base + 0x010C, soc.sys_clk_base + 0x0114),
+    let sys_clk = validated_gen3_base(soc.sys_clk_base).ok()?;
+    let (sys_off, cpu_off) = match soc.family {
+        SocFamily::Esp32C5 | SocFamily::Esp32C6 => (0x0110, 0x0118),
+        SocFamily::Esp32H2 => (0x010C, 0x0114),
         _ => return None,
     };
-    Some(pair)
+    let pcr_sysclk = validated_gen3_base(sys_clk.checked_add(sys_off)?).ok()?;
+    let pcr_cpu_freq = validated_gen3_base(sys_clk.checked_add(cpu_off)?).ok()?;
+    Some((pcr_sysclk, pcr_cpu_freq))
 }
 
 /// Translates `reg` into a verified Generation 3 readable Clock/SPI/UART/eFuse
 /// MMIO address, or `None` when not present on `soc`.
 #[must_use]
 pub fn clock_read_addr_for_soc(soc: &SocProfile, reg: ClockReadReg) -> Option<u32> {
-    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err()
-        || ensure(soc.uart0_base != 0 && soc.efuse_base != 0, ()).is_err()
-    {
+    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err() {
         return None;
     }
+    let uart0 = validated_gen3_base(soc.uart0_base).ok()?;
+    let efuse = validated_gen3_base(soc.efuse_base).ok()?;
+    let timg0 = validated_gen3_base(soc.timg0_base).ok()?;
     let (pcr_sysclk, pcr_cpu_freq) = gen3_pcr_clk_addrs(soc)?;
     let addr = match reg {
         ClockReadReg::RtcCntl => return None,
-        ClockReadReg::EfuseBlk0Rdata3 => soc.efuse_base + 0x0038,
-        ClockReadReg::EfuseBlk0Rdata5 => soc.efuse_base + 0x0040,
+        ClockReadReg::EfuseBlk0Rdata3 => efuse.checked_add(0x0038)?,
+        ClockReadReg::EfuseBlk0Rdata5 => efuse.checked_add(0x0040)?,
         ClockReadReg::RtcCntlClkConf => pcr_sysclk,
         ClockReadReg::DportCpuPerConf => pcr_cpu_freq,
-        ClockReadReg::Uart0Status => soc.uart0_base + 0x001C,
-        ClockReadReg::Timg0RtcCaliCfg => soc.timg0_base + 0x0068,
-        ClockReadReg::Timg0RtcCaliCfg1 => soc.timg0_base + 0x006C,
+        ClockReadReg::Uart0Status => uart0.checked_add(0x001C)?,
+        ClockReadReg::Timg0RtcCaliCfg => timg0.checked_add(0x0068)?,
+        ClockReadReg::Timg0RtcCaliCfg1 => timg0.checked_add(0x006C)?,
         ClockReadReg::Spi0Ctrl => gen3_spi_iomux_addr(soc, 0x08, u32::MAX, 0)?,
         ClockReadReg::Spi0Ctrl2 => gen3_spi_iomux_addr(soc, 0x10, u32::MAX, 0)?,
         ClockReadReg::Spi0Clock => gen3_spi_iomux_addr(soc, 0x14, u32::MAX, 0)?,
@@ -170,21 +182,18 @@ pub fn clock_read_addr_for_soc(soc: &SocProfile, reg: ClockReadReg) -> Option<u3
         ClockReadReg::IoMuxGpio10 => gen3_spi_iomux_addr(soc, u32::MAX, u32::MAX, 10)?,
         ClockReadReg::IoMuxGpio11 => gen3_spi_iomux_addr(soc, u32::MAX, u32::MAX, 11)?,
     };
-    if ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
-        return None;
-    }
-    Some(addr)
+    validated_gen3_base(addr).ok()
 }
 
 /// Translates `reg` into a verified Generation 3 writable Clock/SPI/UART
 /// MMIO address, or `None` when not present on `soc`.
 #[must_use]
 pub fn clock_write_addr_for_soc(soc: &SocProfile, reg: ClockWriteReg) -> Option<u32> {
-    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err()
-        || ensure(soc.uart0_base != 0, ()).is_err()
-    {
+    if ensure(soc.hal_gen == HalGeneration::Gen3PmuLp, ()).is_err() {
         return None;
     }
+    let uart0 = validated_gen3_base(soc.uart0_base).ok()?;
+    let timg0 = validated_gen3_base(soc.timg0_base).ok()?;
     let (pcr_sysclk, pcr_cpu_freq) = gen3_pcr_clk_addrs(soc)?;
     let addr = match reg {
         ClockWriteReg::SysconXtalTickConf
@@ -192,8 +201,8 @@ pub fn clock_write_addr_for_soc(soc: &SocProfile, reg: ClockWriteReg) -> Option<
         | ClockWriteReg::RtcCntl => return None,
         ClockWriteReg::RtcCntlClkConf => pcr_sysclk,
         ClockWriteReg::DportCpuPerConf => pcr_cpu_freq,
-        ClockWriteReg::Uart0Clkdiv => soc.uart0_base + 0x0014,
-        ClockWriteReg::Timg0RtcCaliCfg => soc.timg0_base + 0x0068,
+        ClockWriteReg::Uart0Clkdiv => uart0.checked_add(0x0014)?,
+        ClockWriteReg::Timg0RtcCaliCfg => timg0.checked_add(0x0068)?,
         ClockWriteReg::Spi0Ctrl => gen3_spi_iomux_addr(soc, 0x08, u32::MAX, 0)?,
         ClockWriteReg::Spi0Ctrl2 => gen3_spi_iomux_addr(soc, 0x10, u32::MAX, 0)?,
         ClockWriteReg::Spi0Clock => gen3_spi_iomux_addr(soc, 0x14, u32::MAX, 0)?,
@@ -216,10 +225,7 @@ pub fn clock_write_addr_for_soc(soc: &SocProfile, reg: ClockWriteReg) -> Option<
         ClockWriteReg::IoMuxGpio10 => gen3_spi_iomux_addr(soc, u32::MAX, u32::MAX, 10)?,
         ClockWriteReg::IoMuxGpio11 => gen3_spi_iomux_addr(soc, u32::MAX, u32::MAX, 11)?,
     };
-    if ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
-        return None;
-    }
-    Some(addr)
+    validated_gen3_base(addr).ok()
 }
 
 struct Gen3GpioLayout {
@@ -966,11 +972,19 @@ mod tests {
             for reg in ClockReadReg::ALL {
                 if let Some(addr) = clock_read_addr_for_soc(&prof, reg) {
                     assert_not_esp32_mmio(addr);
+                    assert!(
+                        (0x6000_0000..0x6010_0000).contains(&addr),
+                        "Gen3 read address outside aperture: {addr:#010X}"
+                    );
                 }
             }
             for reg in ClockWriteReg::ALL {
                 if let Some(addr) = clock_write_addr_for_soc(&prof, reg) {
                     assert_not_esp32_mmio(addr);
+                    assert!(
+                        (0x6000_0000..0x6010_0000).contains(&addr),
+                        "Gen3 write address outside aperture: {addr:#010X}"
+                    );
                 }
             }
             for reg in Gpio16ReadReg::ALL {
@@ -1022,5 +1036,99 @@ mod tests {
         assert_eq!(c6_in, 0x6009_1000 + 0x0154 + 124 * 4);
         assert_eq!(c6_out, 0x6009_1000 + 0x0554 + 5 * 4);
         assert_eq!(c6_sig, 124);
+    }
+
+    #[test]
+    fn gen3_clock_addrs_reject_zero_timg0_unaligned_overflow_and_out_of_aperture() {
+        let mut zero_timg0 = ESP32C6_PROFILE;
+        zero_timg0.timg0_base = 0;
+        assert_eq!(
+            clock_read_addr_for_soc(&zero_timg0, ClockReadReg::Timg0RtcCaliCfg),
+            None
+        );
+        assert_eq!(
+            clock_read_addr_for_soc(&zero_timg0, ClockReadReg::Timg0RtcCaliCfg1),
+            None
+        );
+        assert_eq!(
+            clock_write_addr_for_soc(&zero_timg0, ClockWriteReg::Timg0RtcCaliCfg),
+            None
+        );
+        assert_eq!(
+            clock_read_addr_for_soc(&zero_timg0, ClockReadReg::Uart0Status),
+            None
+        );
+
+        for bad_base in [
+            0x3FF5_F000,
+            0x5000_0000,
+            0x6000_8002,
+            0x600F_FFC0,
+            0x6010_0000,
+            u32::MAX - 4,
+        ] {
+            let mut bad_timg0 = ESP32C5_PROFILE;
+            bad_timg0.timg0_base = bad_base;
+            assert_eq!(
+                clock_read_addr_for_soc(&bad_timg0, ClockReadReg::Timg0RtcCaliCfg),
+                None
+            );
+            assert_eq!(
+                clock_read_addr_for_soc(&bad_timg0, ClockReadReg::Timg0RtcCaliCfg1),
+                None
+            );
+            assert_eq!(
+                clock_write_addr_for_soc(&bad_timg0, ClockWriteReg::Timg0RtcCaliCfg),
+                None
+            );
+        }
+
+        let mut bad_uart = ESP32H2_PROFILE;
+        bad_uart.uart0_base = 0x600F_FFF0;
+        assert_eq!(
+            clock_read_addr_for_soc(&bad_uart, ClockReadReg::Uart0Status),
+            None
+        );
+        assert_eq!(
+            clock_write_addr_for_soc(&bad_uart, ClockWriteReg::Uart0Clkdiv),
+            None
+        );
+
+        let mut bad_spi0 = ESP32C6_PROFILE;
+        bad_spi0.spi0_base = 0x600F_FFF8;
+        assert_eq!(
+            clock_read_addr_for_soc(&bad_spi0, ClockReadReg::Spi0Ctrl),
+            None
+        );
+        assert_eq!(
+            clock_write_addr_for_soc(&bad_spi0, ClockWriteReg::Spi0Ctrl),
+            None
+        );
+
+        let mut bad_pcr = ESP32C5_PROFILE;
+        bad_pcr.sys_clk_base = 0x600F_FF00;
+        assert_eq!(
+            clock_read_addr_for_soc(&bad_pcr, ClockReadReg::RtcCntlClkConf),
+            None
+        );
+        assert_eq!(
+            clock_write_addr_for_soc(&bad_pcr, ClockWriteReg::DportCpuPerConf),
+            None
+        );
+
+        for prof in [ESP32C5_PROFILE, ESP32C6_PROFILE, ESP32H2_PROFILE] {
+            assert_eq!(
+                clock_read_addr_for_soc(&prof, ClockReadReg::Timg0RtcCaliCfg),
+                Some(prof.timg0_base + 0x0068)
+            );
+            assert_eq!(
+                clock_read_addr_for_soc(&prof, ClockReadReg::Timg0RtcCaliCfg1),
+                Some(prof.timg0_base + 0x006C)
+            );
+            assert_eq!(
+                clock_write_addr_for_soc(&prof, ClockWriteReg::Timg0RtcCaliCfg),
+                Some(prof.timg0_base + 0x0068)
+            );
+        }
     }
 }

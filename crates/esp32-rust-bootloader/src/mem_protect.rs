@@ -128,14 +128,18 @@ pub const PMP_OFF: u8 = 0x00;
 pub const PMP_TOR: u8 = 0x08;
 /// RISC-V PMP Naturally-Aligned Power-of-Two mode (`NAPOT`).
 pub const PMP_NAPOT: u8 = 0x18;
-/// RISC-V PMP lock bit (`L`, always cleared in bootloader builds).
+/// RISC-V PMP lock bit (`L`, enforces entry permissions in M-mode and locks until reset).
 pub const PMP_L: u8 = 0x80;
 
 /// Bitmask covering all four `PMP_L` lock bits inside a 32-bit `pmpcfg` CSR.
 const PMP_LOCK_WORD_MASK: u32 = 0x8080_8080;
 
+/// Bitmask covering the `PMP_L` lock bits for entries `4..=6` inside `pmpcfg1`.
+const PMP_CFG1_UNLOCKED_SLOTS_MASK: u32 = 0x0080_8080;
+
 /// Pre-encoded 8-entry RISC-V PMP CSR register image (`pmpaddr0..7`,
-/// `pmpcfg0..1`) with `PMP_L = 0` so the application can lock entries later.
+/// `pmpcfg0..1`) with `PMP_L` set on invariant `NoAccess` trap entries and
+/// remaining slots left unlocked (`PMP_L = 0`) for the application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RiscvPmpPlan {
     /// Values written to `pmpaddr0` through `pmpaddr7`.
@@ -229,10 +233,24 @@ fn align_up_4k(addr: u32) -> Result<u32, BootError> {
 }
 
 fn pack_pmp_plan(pmpaddr: [u32; 8], cfg: [u8; 8]) -> Result<RiscvPmpPlan, BootError> {
+    const PMP_PERM_MASK: u8 = PMP_R | PMP_W | PMP_X;
     let pmpcfg0 = u32::from_le_bytes([cfg[0], cfg[1], cfg[2], cfg[3]]);
     let pmpcfg1 = u32::from_le_bytes([cfg[4], cfg[5], cfg[6], cfg[7]]);
-    ensure((pmpcfg0 & PMP_LOCK_WORD_MASK) == 0, BootError::HardwareInit)?;
-    ensure((pmpcfg1 & PMP_LOCK_WORD_MASK) == 0, BootError::HardwareInit)?;
+    // Entry 0 (null-page guard) must lock NoAccess; entries 1..=3 remain unlocked.
+    ensure(
+        (pmpcfg0 & PMP_LOCK_WORD_MASK) == u32::from(PMP_L),
+        BootError::HardwareInit,
+    )?;
+    ensure((cfg[0] & PMP_PERM_MASK) == 0, BootError::HardwareInit)?;
+    // Entries 4..=6 remain unlocked; if entry 7 is locked it must be NoAccess.
+    ensure(
+        (pmpcfg1 & PMP_CFG1_UNLOCKED_SLOTS_MASK) == 0,
+        BootError::HardwareInit,
+    )?;
+    ensure(
+        (cfg[7] & PMP_L) == 0 || (cfg[7] & PMP_PERM_MASK) == 0,
+        BootError::HardwareInit,
+    )?;
     Ok(RiscvPmpPlan {
         pmpaddr,
         pmpcfg0,
@@ -277,7 +295,7 @@ fn build_split_sram_pmp_plan(soc: &SocProfile) -> Result<RiscvPmpPlan, BootError
         pmp_napot_addr(0x6000_0000, 0x0010_0000)?,
     ];
     let cfg = [
-        PMP_NAPOT,
+        PMP_L | PMP_NAPOT,
         PMP_NAPOT | PMP_R,
         PMP_NAPOT | PMP_R | PMP_X,
         PMP_OFF,
@@ -329,20 +347,21 @@ fn build_unified_sram_pmp_plan(soc: &SocProfile) -> Result<RiscvPmpPlan, BootErr
         pmp_napot_addr(0x8000_0000, 0x8000_0000)?,
     ];
     let cfg = [
-        PMP_NAPOT,
+        PMP_L | PMP_NAPOT,
         PMP_NAPOT | PMP_R | PMP_X,
         PMP_NAPOT | PMP_R | PMP_X,
         PMP_OFF,
         PMP_TOR | PMP_R | PMP_W | PMP_X,
         PMP_NAPOT | PMP_R | PMP_W | PMP_X,
         PMP_NAPOT | PMP_R | PMP_W,
-        PMP_NAPOT,
+        PMP_L | PMP_NAPOT,
     ];
     pack_pmp_plan(pmpaddr, cfg)
 }
 
-/// Computes the non-locked (`PMP_L = 0`) 8-entry RISC-V PMP CSR configuration
-/// derived from `soc`.
+/// Computes the 8-entry RISC-V PMP CSR configuration derived from `soc`,
+/// locking invariant `NoAccess` trap entries (`PMP_L`) while leaving
+/// remaining slots unlocked for the application.
 ///
 /// # Errors
 /// Returns `BootError::HardwareInit` if `soc` is not a RISC-V `SoC` or any
@@ -418,18 +437,20 @@ fn apply_arch_region_protection() -> Result<usize, BootError> {
 fn apply_arch_region_protection() -> Result<usize, BootError> {
     let plan = compute_riscv_pmp_plan(&crate::soc::ACTIVE_SOC)?;
     ensure(
-        (plan.pmpcfg0 & PMP_LOCK_WORD_MASK) == 0,
+        (plan.pmpcfg0 & PMP_LOCK_WORD_MASK) == u32::from(PMP_L),
         BootError::HardwareInit,
     )?;
     ensure(
-        (plan.pmpcfg1 & PMP_LOCK_WORD_MASK) == 0,
+        (plan.pmpcfg1 & PMP_CFG1_UNLOCKED_SLOTS_MASK) == 0,
         BootError::HardwareInit,
     )?;
     // DEVIATION R9-1: Programming RISC-V PMP CSRs requires inline assembly.
     // Approved by Jose Molina on 2026-12-13.
     // JUSTIFICATION: RISC-V PMP CSRs require csrw inline assembly.
-    // SAFETY: All entries are validated non-locked (PMP_L = 0) against
-    // ACTIVE_SOC bounds so bootloader RAM/ROM/MMIO remain accessible.
+    // SAFETY: Invariant NoAccess trap entries (null page and unmapped high
+    // aperture on unified SRAM) set PMP_L while remaining slots stay unlocked
+    // (PMP_L = 0) against ACTIVE_SOC bounds so bootloader RAM/ROM/MMIO remain
+    // accessible.
     unsafe {
         core::arch::asm!(
             "csrw pmpaddr0, {a0}",
@@ -597,12 +618,35 @@ mod tests {
         for soc in riscv_socs {
             let plan = compute_riscv_pmp_plan(soc).expect("RISC-V PMP plan must succeed");
             assert_eq!(plan.entry_count(), 8);
-            // Bootloader builds must never set PMP_L so the app can lock later.
-            assert_eq!(plan.pmpcfg0 & PMP_LOCK_WORD_MASK, 0, "soc {}", soc.name);
-            assert_eq!(plan.pmpcfg1 & PMP_LOCK_WORD_MASK, 0, "soc {}", soc.name);
-            // Entry 0 is always the 4 KiB null-page NoAccess NAPOT guard.
+            // Entry 0 (null-page guard) must lock M-mode; entries 1..=6 stay unlocked.
+            assert_eq!(
+                plan.pmpcfg0 & PMP_LOCK_WORD_MASK,
+                u32::from(PMP_L),
+                "soc {}",
+                soc.name
+            );
+            assert_eq!(
+                plan.pmpcfg1 & PMP_CFG1_UNLOCKED_SLOTS_MASK,
+                0,
+                "soc {}",
+                soc.name
+            );
+            // Entry 0 is always the locked 4 KiB null-page NoAccess NAPOT guard.
             assert_eq!(plan.pmpaddr[0], 0x01FF, "soc {}", soc.name);
-            assert_eq!((plan.pmpcfg0 & 0xFF) as u8, PMP_NAPOT, "soc {}", soc.name);
+            assert_eq!(
+                (plan.pmpcfg0 & 0xFF) as u8,
+                PMP_L | PMP_NAPOT,
+                "soc {}",
+                soc.name
+            );
+            // Entry 7 is locked NoAccess high-aperture trap on unified-SRAM SoCs.
+            let cfg7 = ((plan.pmpcfg1 >> 24) & 0xFF) as u8;
+            if soc.app_dram == soc.app_iram {
+                assert_eq!(cfg7, PMP_L | PMP_NAPOT, "soc {}", soc.name);
+                assert_eq!(plan.pmpaddr[7], 0x2FFF_FFFF, "soc {}", soc.name);
+            } else {
+                assert_eq!(cfg7, PMP_NAPOT | PMP_R | PMP_W, "soc {}", soc.name);
+            }
             // Entry 4 is TOR top-of-range over SRAM with R|W (and X on unified SRAM).
             assert!(plan.pmpaddr[4] > plan.pmpaddr[3], "soc {}", soc.name);
             let cfg4 = (plan.pmpcfg1 & 0xFF) as u8;
@@ -629,5 +673,49 @@ mod tests {
         assert_eq!(pmp_tor_addr(0x4080_0000), Ok(0x1020_0000));
         assert_eq!(pmp_tor_addr(0x0000_0000), Err(BootError::HardwareInit));
         assert_eq!(pmp_tor_addr(0x4080_0002), Err(BootError::HardwareInit));
+    }
+
+    #[test]
+    fn test_pack_pmp_plan_enforces_lock_invariants() {
+        let addrs = [0x01FF, 0, 0, 0, 0, 0, 0, 0x2FFF_FFFF];
+        let valid = [
+            PMP_L | PMP_NAPOT,
+            PMP_NAPOT | PMP_R,
+            PMP_OFF,
+            PMP_OFF,
+            PMP_OFF,
+            PMP_OFF,
+            PMP_OFF,
+            PMP_L | PMP_NAPOT,
+        ];
+        assert!(pack_pmp_plan(addrs, valid).is_ok());
+
+        let mut unlocked_null = valid;
+        unlocked_null[0] = PMP_NAPOT;
+        assert_eq!(
+            pack_pmp_plan(addrs, unlocked_null),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut permissive_locked_null = valid;
+        permissive_locked_null[0] = PMP_L | PMP_NAPOT | PMP_R;
+        assert_eq!(
+            pack_pmp_plan(addrs, permissive_locked_null),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut locked_mid_slot = valid;
+        locked_mid_slot[4] = PMP_L | PMP_TOR;
+        assert_eq!(
+            pack_pmp_plan(addrs, locked_mid_slot),
+            Err(BootError::HardwareInit)
+        );
+
+        let mut permissive_locked_high = valid;
+        permissive_locked_high[7] = PMP_L | PMP_NAPOT | PMP_R | PMP_W;
+        assert_eq!(
+            pack_pmp_plan(addrs, permissive_locked_high),
+            Err(BootError::HardwareInit)
+        );
     }
 }

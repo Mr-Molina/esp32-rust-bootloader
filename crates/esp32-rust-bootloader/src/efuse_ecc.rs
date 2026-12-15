@@ -86,13 +86,18 @@ pub fn encode_efuse_esp32_3_4(
 }
 
 /// Encodes 32 data bytes into 12 Reed-Solomon `RS(44, 32)` parity bytes over
-/// `GF(2^8)` with primitive polynomial `0x11D`, matching the ESP-IDF hardware
-/// eFuse RS controller.
+/// `GF(2^8)` with primitive polynomial `0x11D`, generator `alpha = 2`, and
+/// first consecutive root `fcr = 0` (`g(x) = prod_{i=0..11}(x + 2^i)`).
+///
+/// Matches ESP-IDF `efuse_hal_rs_calculate` / `ets_efuse_rs_calculate` and
+/// `espefuse.py` (`reedsolo.RSCodec(12)` over natural little-endian register
+/// byte order: `data_32b` maps to `EFUSE_PGM_DATA0..7` and `parity_12b` maps
+/// to `EFUSE_PGM_CHECK_VALUE0..2` as little-endian `u32` words).
 pub fn encode_efuse_rs_44_32(data_32b: &[u8; 32], parity_12b: &mut [u8; 12]) {
-    // Generator polynomial g(x) = prod_{i=0..11}(x + 2^i) in GF(2^8) (0x11D),
-    // coefficients from x^11 down to x^0.
+    // Generator polynomial g(x) = prod_{i=0..11}(x + 2^i) in GF(2^8, 0x11D),
+    // coefficients from x^11 down to x^0 (monic x^12 term implicit).
     const GEN: [u8; 12] = [
-        0xF2, 0xDF, 0x7A, 0x7F, 0x40, 0xF5, 0x0C, 0xF8, 0x1E, 0xD3, 0xEC, 0xB0,
+        0x44, 0x77, 0x43, 0x76, 0xDC, 0x1F, 0x07, 0x54, 0x5C, 0x7F, 0xD5, 0x61,
     ];
     let mut rem = [0u8; 12];
     for &byte in data_32b {
@@ -192,30 +197,119 @@ mod tests {
         );
     }
 
+    fn test_gf256_mul(mut a: u8, mut b: u8) -> u8 {
+        let mut prod = 0u8;
+        for _ in 0..8 {
+            if (b & 1) != 0 {
+                prod ^= a;
+            }
+            let hi = a & 0x80;
+            a <<= 1;
+            if hi != 0 {
+                a ^= 0x1D;
+            }
+            b >>= 1;
+        }
+        prod
+    }
+
+    fn test_gf256_pow2(exp: usize) -> u8 {
+        let mut val = 1u8;
+        for _ in 0..exp {
+            val = test_gf256_mul(val, 2);
+        }
+        val
+    }
+
+    fn test_rs_syndrome(codeword: &[u8; 44], root_exp: usize) -> u8 {
+        let root = test_gf256_pow2(root_exp);
+        let mut acc = 0u8;
+        for &coeff in codeword {
+            acc = test_gf256_mul(acc, root) ^ coeff;
+        }
+        acc
+    }
+
     #[test]
     fn rs_44_32_encoding_matches_gf256_0x11d_known_answer_vectors() {
-        let zeros = [0u8; 32];
-        let mut parity = [0xFFu8; 12];
-        encode_efuse_rs_44_32(&zeros, &mut parity);
-        assert_eq!(parity, [0u8; 12]);
+        let mut iota = [0u8; 32];
+        for (idx, slot) in iota.iter_mut().enumerate() {
+            *slot = idx as u8;
+        }
+        let mut single_last = [0u8; 32];
+        single_last[31] = 1;
+        let mut single_first = [0u8; 32];
+        single_first[0] = 1;
+        let mut head_tail = [0u8; 32];
+        head_tail[0] = 0xA5;
+        head_tail[31] = 0x01;
 
-        let mut single = [0u8; 32];
-        single[31] = 1;
-        encode_efuse_rs_44_32(&single, &mut parity);
-        assert_ne!(parity, [0u8; 12]);
+        // Verified against `reedsolo.RSCodec(12)` (`fcr=0, prim=0x11d, gen=2`),
+        // matching `espefuse.py` and ESP-IDF `ets_efuse_rs_calculate`.
+        let vectors: [([u8; 32], [u8; 12]); 6] = [
+            ([0u8; 32], [0u8; 12]),
+            (
+                single_last,
+                [
+                    0x44, 0x77, 0x43, 0x76, 0xDC, 0x1F, 0x07, 0x54, 0x5C, 0x7F, 0xD5, 0x61,
+                ],
+            ),
+            (
+                single_first,
+                [
+                    0xE1, 0x0F, 0x62, 0x6E, 0xAF, 0xEC, 0xC5, 0xFB, 0xC6, 0xE0, 0x97, 0x2F,
+                ],
+            ),
+            (
+                iota,
+                [
+                    0xA0, 0x4C, 0x47, 0x0D, 0x3F, 0xFC, 0xB2, 0x03, 0xDA, 0xE9, 0xF4, 0x13,
+                ],
+            ),
+            (
+                [0xFFu8; 32],
+                [
+                    0x13, 0xA3, 0x62, 0x92, 0x59, 0x74, 0x04, 0x25, 0x73, 0x75, 0xE0, 0xAA,
+                ],
+            ),
+            (
+                head_tail,
+                [
+                    0xAE, 0x6A, 0x3F, 0xE5, 0xBC, 0xBF, 0x5A, 0x2A, 0xF3, 0x30, 0x6F, 0x65,
+                ],
+            ),
+        ];
 
-        let mut alt = [0u8; 32];
-        alt[0] = 0xA5;
-        let mut parity_alt = [0u8; 12];
-        encode_efuse_rs_44_32(&alt, &mut parity_alt);
+        for (data, expected_parity) in vectors {
+            let mut parity = [0xFFu8; 12];
+            encode_efuse_rs_44_32(&data, &mut parity);
+            assert_eq!(parity, expected_parity);
 
-        let mut combined = [0u8; 32];
-        combined[0] = 0xA5;
-        combined[31] = 1;
-        let mut parity_comb = [0u8; 12];
-        encode_efuse_rs_44_32(&combined, &mut parity_comb);
-        for i in 0..12 {
-            assert_eq!(parity_comb[i], parity[i] ^ parity_alt[i]);
+            let mut codeword = [0u8; 44];
+            codeword[..32].copy_from_slice(&data);
+            codeword[32..44].copy_from_slice(&parity);
+            for root_exp in 0..12 {
+                assert_eq!(test_rs_syndrome(&codeword, root_exp), 0);
+            }
+        }
+
+        // Every single-byte impulse across all 32 data positions must produce
+        // zero syndromes across all 12 roots, and flipping any single codeword
+        // byte must yield a non-zero syndrome.
+        for pos in 0..32 {
+            let mut impulse = [0u8; 32];
+            impulse[pos] = 1;
+            let mut parity = [0u8; 12];
+            encode_efuse_rs_44_32(&impulse, &mut parity);
+            let mut codeword = [0u8; 44];
+            codeword[..32].copy_from_slice(&impulse);
+            codeword[32..44].copy_from_slice(&parity);
+            for root_exp in 0..12 {
+                assert_eq!(test_rs_syndrome(&codeword, root_exp), 0);
+            }
+            codeword[pos] ^= 0x01;
+            let any_nonzero = (0..12).any(|exp| test_rs_syndrome(&codeword, exp) != 0);
+            assert!(any_nonzero);
         }
     }
 

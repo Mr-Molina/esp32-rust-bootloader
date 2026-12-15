@@ -1,13 +1,17 @@
 //! Hardware RNG (`BootloaderRng`) backed by per-SoC SAR-ADC / LPPERI thermal
 //! entropy and automatic RAII register restoration before application jump.
 
+use core::cell::Cell;
+use core::sync::atomic::compiler_fence;
+use core::sync::atomic::Ordering;
+
 use crate::soc::{ensure, SocFamily, SocProfile, ACTIVE_SOC};
 
 /// Maximum single-call random output buffer size in bytes.
 pub const MAX_RNG_BYTES: usize = 4096;
 
 /// Number of identical consecutive 32-bit RNG words before failing closed.
-const STUCK_WORD_THRESHOLD: u8 = 8;
+const STUCK_WORD_THRESHOLD: u8 = 2;
 
 /// Legacy ESP32 DPORT hardware RNG data register alias (`wdev_rng`).
 pub const RNG_DATA_REG: u32 = 0x3FF7_5144;
@@ -111,7 +115,7 @@ pub const fn rng_entropy_config_for_soc(soc: &SocProfile) -> RngEntropyConfig {
 pub enum RngError {
     /// Output buffer exceeds the bounded single-call limit (`4096` bytes).
     BufferTooLarge,
-    /// Hardware RNG produced 8 consecutive identical 32-bit words.
+    /// Hardware RNG produced 2 consecutive identical 32-bit words.
     EntropyStuck,
 }
 
@@ -163,6 +167,10 @@ fn validate_rng_out(out: &[u8]) -> Result<usize, RngError> {
 /// RAII bootloader hardware RNG guard that restores entropy state on drop.
 pub struct BootloaderRng<'a, R: RngMmio> {
     mmio: &'a mut R,
+    prev_word: Cell<u32>,
+    same_run: Cell<u8>,
+    has_prev: Cell<bool>,
+    warmed_up: Cell<bool>,
 }
 
 impl<'a, R: RngMmio> BootloaderRng<'a, R> {
@@ -170,29 +178,72 @@ impl<'a, R: RngMmio> BootloaderRng<'a, R> {
     #[must_use]
     pub fn enable(mmio: &'a mut R) -> Self {
         let _ = ensure(MAX_RNG_BYTES == 4096, ());
-        let _ = ensure(STUCK_WORD_THRESHOLD == 8, ());
+        let _ = ensure(STUCK_WORD_THRESHOLD == 2, ());
         mmio.enable_sar_entropy();
-        Self { mmio }
+        Self {
+            mmio,
+            prev_word: Cell::new(0),
+            same_run: Cell::new(0),
+            has_prev: Cell::new(false),
+            warmed_up: Cell::new(false),
+        }
     }
 
-    /// Fills `out` with hardware-random bytes, spacing reads by `delay_us(10)`
-    /// and failing closed if 8 consecutive words are identical.
-    ///
-    /// # Errors
-    /// Returns `RngError::BufferTooLarge` if `out.len() > 4096`, or
-    /// `RngError::EntropyStuck` if 8 consecutive words match.
-    pub fn fill_random(
+    /// Updates continuous stuck-RNG tracking across warm-up and fill calls.
+    fn record_entropy_word(&self, word: u32) -> Result<(), RngError> {
+        ensure(
+            self.same_run.get() < STUCK_WORD_THRESHOLD,
+            RngError::EntropyStuck,
+        )?;
+        let mut prev = self.prev_word.get();
+        let mut run = self.same_run.get();
+        let mut has = self.has_prev.get();
+        let res = check_entropy_step(word, &mut prev, &mut run, &mut has);
+        self.prev_word.set(prev);
+        self.same_run.set(run);
+        self.has_prev.set(has);
+        res?;
+        ensure(self.has_prev.get(), RngError::EntropyStuck)?;
+        Ok(())
+    }
+
+    /// Discards initial startup words while enforcing continuous health checks.
+    fn warm_up_if_needed(&self, delay_us: &mut impl FnMut(u32)) -> Result<(), RngError> {
+        const WARMUP_WORDS: usize = 3;
+        ensure(
+            self.same_run.get() < STUCK_WORD_THRESHOLD,
+            RngError::EntropyStuck,
+        )?;
+        if self.warmed_up.get() {
+            ensure(self.has_prev.get(), RngError::EntropyStuck)?;
+            return Ok(());
+        }
+        for _ in 0..WARMUP_WORDS {
+            delay_us(10);
+            let word = self.mmio.read_rng_word();
+            self.record_entropy_word(word)?;
+        }
+        self.warmed_up.set(true);
+        ensure(self.warmed_up.get(), RngError::EntropyStuck)?;
+        ensure(self.has_prev.get(), RngError::EntropyStuck)?;
+        Ok(())
+    }
+
+    /// Fills `out` after startup warm-up using persisted repetition tracking.
+    fn fill_random_inner(
         &self,
         out: &mut [u8],
-        mut delay_us: impl FnMut(u32),
+        delay_us: &mut impl FnMut(u32),
     ) -> Result<(), RngError> {
         let word_count = validate_rng_out(out)?;
+        ensure(
+            self.same_run.get() < STUCK_WORD_THRESHOLD,
+            RngError::EntropyStuck,
+        )?;
         ensure(word_count <= MAX_RNG_BYTES / 4, RngError::BufferTooLarge)?;
-        ensure(STUCK_WORD_THRESHOLD == 8, RngError::EntropyStuck)?;
+        ensure(STUCK_WORD_THRESHOLD == 2, RngError::EntropyStuck)?;
         ensure(MAX_RNG_BYTES.is_multiple_of(4), RngError::BufferTooLarge)?;
-        let mut prev_word = 0u32;
-        let mut same_run = 0u8;
-        let mut has_prev = false;
+        self.warm_up_if_needed(delay_us)?;
         let mut offset = 0usize;
         for _ in 0..(MAX_RNG_BYTES / 4) {
             if offset >= out.len() {
@@ -200,7 +251,7 @@ impl<'a, R: RngMmio> BootloaderRng<'a, R> {
             }
             delay_us(10);
             let word = self.mmio.read_rng_word();
-            check_entropy_step(word, &mut prev_word, &mut same_run, &mut has_prev)?;
+            self.record_entropy_word(word)?;
             let bytes = word.to_le_bytes();
             for byte in bytes {
                 if offset >= out.len() {
@@ -213,7 +264,36 @@ impl<'a, R: RngMmio> BootloaderRng<'a, R> {
             }
         }
         ensure(offset == out.len(), RngError::BufferTooLarge)?;
-        ensure(same_run < STUCK_WORD_THRESHOLD, RngError::EntropyStuck)?;
+        ensure(
+            self.same_run.get() < STUCK_WORD_THRESHOLD,
+            RngError::EntropyStuck,
+        )?;
+        Ok(())
+    }
+
+    /// Fills `out` with hardware-random bytes, running a startup warm-up
+    /// check on first use, spacing reads by `delay_us(10)`, and failing
+    /// closed (after zeroizing `out`) if 2 consecutive words match.
+    ///
+    /// # Errors
+    /// Returns `RngError::BufferTooLarge` if `out.len() > 4096`, or
+    /// `RngError::EntropyStuck` if 2 consecutive words match.
+    pub fn fill_random(
+        &self,
+        out: &mut [u8],
+        mut delay_us: impl FnMut(u32),
+    ) -> Result<(), RngError> {
+        let res = self.fill_random_inner(out, &mut delay_us);
+        if let Err(err) = res {
+            out.fill(0);
+            compiler_fence(Ordering::SeqCst);
+            return Err(err);
+        }
+        ensure(out.len() <= MAX_RNG_BYTES, RngError::BufferTooLarge)?;
+        ensure(
+            self.same_run.get() < STUCK_WORD_THRESHOLD,
+            RngError::EntropyStuck,
+        )?;
         Ok(())
     }
 }
@@ -434,13 +514,141 @@ mod tests {
                 idx: Cell::new(0),
             };
             let rng = BootloaderRng::enable(&mut mmio);
-            let mut out = [0u8; 32];
+            let mut out = [0xAAu8; 32];
             assert_eq!(
                 rng.fill_random(&mut out, |_| {}),
                 Err(RngError::EntropyStuck)
             );
+            assert_eq!(out, [0u8; 32]);
         }
         assert!(restored.get());
+    }
+
+    #[test]
+    fn test_bootloader_rng_rejects_short_requests_and_residual_stuck_rng() {
+        let enabled = Cell::new(false);
+        let restored = Cell::new(false);
+
+        // Short <=28-byte requests (4, 12, 16 bytes) fail on stuck 0x0000_0000.
+        let zeros = [0u32; 4];
+        for len in [4usize, 12, 16, 28] {
+            let mut mmio = MockRngMmio {
+                enabled: &enabled,
+                restored: &restored,
+                words: &zeros,
+                idx: Cell::new(0),
+            };
+            let rng = BootloaderRng::enable(&mut mmio);
+            let mut out = [0x5Au8; 28];
+            assert_eq!(
+                rng.fill_random(&mut out[..len], |_| {}),
+                Err(RngError::EntropyStuck)
+            );
+            assert!(out[..len].iter().all(|&b| b == 0));
+        }
+
+        // 1 residual non-zero word followed by stuck zeros fails on 32-byte key.
+        let residual_then_stuck = [0xDEAD_BEEF, 0, 0, 0, 0, 0, 0, 0];
+        let mut mmio = MockRngMmio {
+            enabled: &enabled,
+            restored: &restored,
+            words: &residual_then_stuck,
+            idx: Cell::new(0),
+        };
+        let rng = BootloaderRng::enable(&mut mmio);
+        let mut key = [0xCCu8; 32];
+        assert_eq!(
+            rng.fill_random(&mut key, |_| {}),
+            Err(RngError::EntropyStuck)
+        );
+        assert_eq!(key, [0u8; 32]);
+
+        // Host TargetRngMmio (stuck at 0) also fails closed on short requests.
+        let mut host_mmio = TargetRngMmio::new();
+        let host_rng = BootloaderRng::enable(&mut host_mmio);
+        let mut nonce = [0x77u8; 12];
+        assert_eq!(
+            host_rng.fill_random(&mut nonce, |_| {}),
+            Err(RngError::EntropyStuck)
+        );
+        assert_eq!(nonce, [0u8; 12]);
+    }
+
+    #[test]
+    fn test_bootloader_rng_persists_state_across_calls_and_zeroizes_partial_out() {
+        let enabled = Cell::new(false);
+        let restored = Cell::new(false);
+
+        // Warm-up passes with [1, 2, 3], call 1 reads 4, call 2 gets 4 again -> stuck.
+        let cross_call_stuck = [1u32, 2, 3, 4, 4, 5, 6];
+        let mut mmio_cross = MockRngMmio {
+            enabled: &enabled,
+            restored: &restored,
+            words: &cross_call_stuck,
+            idx: Cell::new(0),
+        };
+        let rng_cross = BootloaderRng::enable(&mut mmio_cross);
+        let mut first = [0u8; 4];
+        assert_eq!(rng_cross.fill_random(&mut first, |_| {}), Ok(()));
+        assert_eq!(first, 4u32.to_le_bytes());
+
+        let mut second = [0xEEu8; 4];
+        assert_eq!(
+            rng_cross.fill_random(&mut second, |_| {}),
+            Err(RngError::EntropyStuck)
+        );
+        assert_eq!(second, [0u8; 4]);
+
+        // Fault remains latched on subsequent calls.
+        let mut third = [0x11u8; 4];
+        assert_eq!(
+            rng_cross.fill_random(&mut third, |_| {}),
+            Err(RngError::EntropyStuck)
+        );
+        assert_eq!(third, [0u8; 4]);
+
+        // Mid-stream stuck word after writing 16 bytes zeroizes the entire out slice.
+        let mid_stream_stuck = [
+            1u32,
+            2,
+            3,
+            0x1111_1111,
+            0x2222_2222,
+            0x3333_3333,
+            0x4444_4444,
+            0x4444_4444,
+        ];
+        let mut mmio_mid = MockRngMmio {
+            enabled: &enabled,
+            restored: &restored,
+            words: &mid_stream_stuck,
+            idx: Cell::new(0),
+        };
+        let rng_mid = BootloaderRng::enable(&mut mmio_mid);
+        let mut key32 = [0xA5u8; 32];
+        assert_eq!(
+            rng_mid.fill_random(&mut key32, |_| {}),
+            Err(RngError::EntropyStuck)
+        );
+        assert_eq!(key32, [0u8; 32]);
+
+        let mut oversized = [0u8; MAX_RNG_BYTES + 1];
+        assert_eq!(
+            rng_cross.fill_random(&mut oversized, |_| {}),
+            Err(RngError::BufferTooLarge)
+        );
+        let healthy_words = [1u32, 2, 3, 4];
+        let mut mmio_healthy = MockRngMmio {
+            enabled: &enabled,
+            restored: &restored,
+            words: &healthy_words,
+            idx: Cell::new(0),
+        };
+        let rng_healthy = BootloaderRng::enable(&mut mmio_healthy);
+        assert_eq!(
+            rng_healthy.fill_random(&mut oversized, |_| {}),
+            Err(RngError::BufferTooLarge)
+        );
     }
 
     #[test]

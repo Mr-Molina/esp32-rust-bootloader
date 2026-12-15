@@ -239,8 +239,8 @@ pub const ESP32S2_PROFILE: SocProfile = SocProfile {
     bootloader_flash_offset: 0x1000,
     is_dual_core: false,
     has_rtc_ram: true,
-    app_dram: (0x3FFB_0000, 0x3FFE_5000),
-    app_iram: (0x4002_0000, 0x4007_0000),
+    app_dram: (0x3FFB_0000, 0x3FFD_A000),
+    app_iram: (0x4002_0000, 0x4004_A000),
     rtc_fast_iram: Some((0x4007_0000, 0x4007_2000)),
     rtc_slow_ram: Some((0x5000_0000, 0x5000_2000)),
     name: "esp32s2",
@@ -843,16 +843,124 @@ pub const ALL_SOC_PROFILES: [SocProfile; 9] = [
     ESP32P4_PROFILE,
 ];
 
-/// Validates runtime invariants of a [`SocProfile`].
-///
-/// # Errors
-/// Returns a static diagnostic string if SRAM alignment, window bounds, or
-/// peripheral base addresses violate invariants.
-pub fn validate_soc_profile(profile: &SocProfile) -> Result<(), &'static str> {
+const fn ranges_disjoint(a: (u32, u32), b: (u32, u32)) -> bool {
+    a.0 >= a.1 || b.0 >= b.1 || a.1 <= b.0 || b.1 <= a.0
+}
+
+fn validate_boot_ram_disjoint(
+    profile: &SocProfile,
+    code_seg: (u32, u32),
+    data_seg: (u32, u32),
+    stack_seg: (u32, u32),
+) -> Result<(), &'static str> {
+    ensure(
+        ranges_disjoint(profile.app_dram, code_seg),
+        "app_dram overlaps iram_seg",
+    )?;
+    ensure(
+        ranges_disjoint(profile.app_dram, data_seg),
+        "app_dram overlaps dram_seg",
+    )?;
+    ensure(
+        ranges_disjoint(profile.app_dram, stack_seg),
+        "app_dram overlaps stack",
+    )?;
+    ensure(
+        ranges_disjoint(profile.app_iram, code_seg),
+        "app_iram overlaps iram_seg",
+    )?;
+    ensure(
+        ranges_disjoint(profile.app_iram, data_seg),
+        "app_iram overlaps dram_seg",
+    )?;
+    ensure(
+        ranges_disjoint(profile.app_iram, stack_seg),
+        "app_iram overlaps stack",
+    )?;
+    Ok(())
+}
+
+fn ensure_s2_phys_disjoint(
+    app_phys: (u32, u32),
+    code_phys: (u32, u32),
+    data_phys: (u32, u32),
+    stack_phys: (u32, u32),
+    rom_phys: (u32, u32),
+) -> Result<(), &'static str> {
+    ensure(
+        ranges_disjoint(app_phys, code_phys),
+        "esp32s2 app window aliases iram_seg",
+    )?;
+    ensure(
+        ranges_disjoint(app_phys, data_phys),
+        "esp32s2 app window aliases dram_seg",
+    )?;
+    ensure(
+        ranges_disjoint(app_phys, stack_phys),
+        "esp32s2 app window aliases stack",
+    )?;
+    ensure(
+        ranges_disjoint(app_phys, rom_phys),
+        "esp32s2 app window aliases ROM RAM",
+    )?;
+    Ok(())
+}
+
+fn validate_esp32s2_id_alias_disjoint(
+    profile: &SocProfile,
+    code_seg: (u32, u32),
+    data_seg: (u32, u32),
+    stack_seg: (u32, u32),
+) -> Result<(), &'static str> {
+    const S2_DRAM_LOW: u32 = 0x3FFB_0000;
+    const S2_DRAM_HIGH: u32 = 0x4000_0000;
+    const S2_IRAM_LOW: u32 = 0x4002_0000;
+    const S2_IRAM_HIGH: u32 = 0x4007_0000;
+
+    ensure(
+        profile.app_dram.0 >= S2_DRAM_LOW && profile.app_dram.1 <= S2_DRAM_HIGH,
+        "esp32s2 app_dram outside SRAM0/SRAM1",
+    )?;
+    ensure(
+        profile.app_iram.0 >= S2_IRAM_LOW && profile.app_iram.1 <= S2_IRAM_HIGH,
+        "esp32s2 app_iram outside SRAM0/SRAM1",
+    )?;
+    ensure(
+        code_seg.0 >= S2_IRAM_LOW && code_seg.1 <= S2_IRAM_HIGH,
+        "esp32s2 iram_seg outside SRAM0/SRAM1",
+    )?;
+    ensure(
+        data_seg.0 >= S2_DRAM_LOW && stack_seg.0 >= S2_DRAM_LOW && stack_seg.1 <= S2_DRAM_HIGH,
+        "esp32s2 dram/stack outside SRAM0/SRAM1",
+    )?;
+
+    let app_data_phys = (
+        profile.app_dram.0 - S2_DRAM_LOW,
+        profile.app_dram.1 - S2_DRAM_LOW,
+    );
+    let app_code_phys = (
+        profile.app_iram.0 - S2_IRAM_LOW,
+        profile.app_iram.1 - S2_IRAM_LOW,
+    );
+    let code_phys = (code_seg.0 - S2_IRAM_LOW, code_seg.1 - S2_IRAM_LOW);
+    let data_phys = (data_seg.0 - S2_DRAM_LOW, data_seg.1 - S2_DRAM_LOW);
+    let stack_phys = (stack_seg.0 - S2_DRAM_LOW, stack_seg.1 - S2_DRAM_LOW);
+    let rom_phys = (stack_seg.1 - S2_DRAM_LOW, S2_DRAM_HIGH - S2_DRAM_LOW);
+
+    ensure_s2_phys_disjoint(app_data_phys, code_phys, data_phys, stack_phys, rom_phys)?;
+    ensure_s2_phys_disjoint(app_code_phys, code_phys, data_phys, stack_phys, rom_phys)?;
+    Ok(())
+}
+
+fn validate_soc_ram_windows(profile: &SocProfile) -> Result<(), &'static str> {
     const STACK_RESERVE_BYTES: u32 = 0x2000;
     ensure(profile.stack_top.is_multiple_of(16), "stack_top unaligned")?;
     ensure(profile.iram_seg_len >= 0x8000, "iram_seg_len too small")?;
     ensure(profile.dram_seg_len >= 0x5000, "dram_seg_len too small")?;
+    let iram_end = profile
+        .iram_seg_origin
+        .checked_add(profile.iram_seg_len)
+        .ok_or("iram_seg overflow")?;
     let dram_end = profile
         .dram_seg_origin
         .checked_add(profile.dram_seg_len)
@@ -870,6 +978,23 @@ pub fn validate_soc_profile(profile: &SocProfile) -> Result<(), &'static str> {
         profile.app_iram.0 < profile.app_iram.1,
         "invalid app_iram window",
     )?;
+    let code_seg = (profile.iram_seg_origin, iram_end);
+    let data_seg = (profile.dram_seg_origin, dram_end);
+    let stack_seg = (stack_bottom, profile.stack_top);
+    validate_boot_ram_disjoint(profile, code_seg, data_seg, stack_seg)?;
+    if matches!(profile.family, SocFamily::Esp32S2) {
+        validate_esp32s2_id_alias_disjoint(profile, code_seg, data_seg, stack_seg)?;
+    }
+    Ok(())
+}
+
+/// Validates runtime invariants of a [`SocProfile`].
+///
+/// # Errors
+/// Returns a static diagnostic string if SRAM alignment, window bounds, or
+/// peripheral base addresses violate invariants.
+pub fn validate_soc_profile(profile: &SocProfile) -> Result<(), &'static str> {
+    validate_soc_ram_windows(profile)?;
     ensure(
         profile.drom0_start < profile.drom0_end,
         "invalid drom0 window",
@@ -1035,5 +1160,68 @@ mod tests {
         assert_eq!(ESP32P4_PROFILE.rom_cache_disable, 0x4FC0_04D0);
         assert_eq!(ESP32P4_PROFILE.rom_cache_enable, 0x4FC0_04D4);
         assert_eq!(ESP32P4_PROFILE.rom_cache_invalidate, 0x4FC0_0404);
+    }
+
+    #[test]
+    fn esp32s2_app_windows_exclude_bootloader_and_id_aliases() {
+        assert_eq!(ESP32S2_PROFILE.app_dram, (0x3FFB_0000, 0x3FFD_A000));
+        assert_eq!(ESP32S2_PROFILE.app_iram, (0x4002_0000, 0x4004_A000));
+        assert_eq!(super::validate_soc_profile(&ESP32S2_PROFILE), Ok(()));
+
+        // Direct overlap: app_iram reaches bootloader iram_seg.
+        let mut bad_direct_iram = ESP32S2_PROFILE;
+        bad_direct_iram.app_iram = (0x4002_0000, 0x4007_0000);
+        assert_eq!(
+            super::validate_soc_profile(&bad_direct_iram),
+            Err("app_iram overlaps iram_seg")
+        );
+
+        // Direct overlap: app_dram reaches bootloader dram_seg on ESP32.
+        let mut bad_direct_dram = ESP32_PROFILE;
+        bad_direct_dram.app_dram = (0x3FFB_0000, 0x3FFF_1000);
+        assert_eq!(
+            super::validate_soc_profile(&bad_direct_dram),
+            Err("app_dram overlaps dram_seg")
+        );
+
+        // Physical I/D alias: app_dram aliases bootloader iram_seg on D-bus.
+        let mut bad_alias_dram = ESP32S2_PROFILE;
+        bad_alias_dram.app_dram = (0x3FFB_0000, 0x3FFE_5000);
+        assert_eq!(
+            super::validate_soc_profile(&bad_alias_dram),
+            Err("esp32s2 app window aliases iram_seg")
+        );
+
+        // Physical I/D alias: app_iram aliases bootloader dram_seg on I-bus.
+        let mut bad_alias_iram_dram = ESP32S2_PROFILE;
+        bad_alias_iram_dram.app_iram = (0x4005_5000, 0x4005_6000);
+        assert_eq!(
+            super::validate_soc_profile(&bad_alias_iram_dram),
+            Err("esp32s2 app window aliases dram_seg")
+        );
+
+        // Physical I/D alias: app_iram aliases bootloader stack on I-bus.
+        let mut bad_alias_iram_stack = ESP32S2_PROFILE;
+        bad_alias_iram_stack.app_iram = (0x4005_AB00, 0x4005_CB00);
+        assert_eq!(
+            super::validate_soc_profile(&bad_alias_iram_stack),
+            Err("esp32s2 app window aliases stack")
+        );
+
+        // Physical I/D alias: app_iram aliases Mask ROM RAM on I-bus.
+        let mut bad_alias_iram_rom = ESP32S2_PROFILE;
+        bad_alias_iram_rom.app_iram = (0x4005_CB00, 0x4007_0000);
+        assert_eq!(
+            super::validate_soc_profile(&bad_alias_iram_rom),
+            Err("esp32s2 app window aliases ROM RAM")
+        );
+
+        // Mask ROM RAM direct overlap on D-bus.
+        let mut bad_dram_rom = ESP32S2_PROFILE;
+        bad_dram_rom.app_dram = (0x3FFE_CB00, 0x4000_0000);
+        assert_eq!(
+            super::validate_soc_profile(&bad_dram_rom),
+            Err("esp32s2 app window aliases ROM RAM")
+        );
     }
 }

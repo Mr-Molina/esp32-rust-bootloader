@@ -39,40 +39,119 @@ pub const GPIO_ENABLE_W1TS_REG: u32 = 0x3FF4_4024;
 /// Abstract 32-bit MMIO bus for `Gen1Esp32Hal` testing and bare-metal access.
 pub trait Gen1MmioBus {
     /// Reads a 32-bit MMIO register at `addr`.
-    fn read_u32(&self, addr: u32) -> u32;
+    ///
+    /// # Errors
+    /// Returns an error if `addr` is not an allowlisted, readable,
+    /// 4-byte-aligned ESP32 `DPORT`/`APB` MMIO address or if `ACTIVE_SOC` is
+    /// not `Gen1Esp32`.
+    fn read_u32(&self, addr: u32) -> Result<u32, &'static str>;
+
     /// Writes `val` to a 32-bit MMIO register at `addr`.
-    fn write_u32(&mut self, addr: u32, val: u32);
+    ///
+    /// # Errors
+    /// Returns an error if `addr` is not an allowlisted, 4-byte-aligned ESP32
+    /// `DPORT`/`APB` MMIO address or if `ACTIVE_SOC` is not `Gen1Esp32`.
+    fn write_u32(&mut self, addr: u32, val: u32) -> Result<(), &'static str>;
 }
 
-/// Bare-metal volatile MMIO bus for `Gen1Esp32Hal`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Gen1VolatileBus;
+/// Validates that `addr` is non-zero, 4-byte aligned, and inside the explicit
+/// ESP32 `DPORT`/`APB` MMIO allowlist while `ACTIVE_SOC` targets `Gen1Esp32`.
+///
+/// # Errors
+/// Returns an error if `ACTIVE_SOC` is not `Gen1Esp32` or if `addr` is null,
+/// unaligned, or outside the explicit ESP32 `DPORT`/`APB` MMIO allowlist.
+pub fn validate_gen1_mmio_addr(addr: u32) -> Result<(), &'static str> {
+    const DPORT_MMU_TABLE_BYTES: u32 = 256 * 4;
+    ensure(
+        crate::soc::ACTIVE_SOC.hal_gen == HalGeneration::Gen1Esp32,
+        "active soc is not Gen1Esp32",
+    )?;
+    ensure(addr != 0, "null gen1 mmio address")?;
+    ensure(addr.trailing_zeros() >= 2, "unaligned gen1 mmio address")?;
+    let in_pro_mmu = (DPORT_PRO_MMU_TABLE_BASE..DPORT_PRO_MMU_TABLE_BASE + DPORT_MMU_TABLE_BYTES)
+        .contains(&addr);
+    let in_app_mmu = (DPORT_APP_MMU_TABLE_BASE..DPORT_APP_MMU_TABLE_BASE + DPORT_MMU_TABLE_BYTES)
+        .contains(&addr);
+    let in_fixed_regs = matches!(
+        addr,
+        DPORT_APPCPU_CTRL_A_REG
+            | DPORT_APPCPU_CTRL_B_REG
+            | DPORT_PRO_CACHE_CTRL_REG
+            | DPORT_PRO_CACHE_CTRL1_REG
+            | DPORT_APP_CACHE_CTRL_REG
+            | DPORT_APP_CACHE_CTRL1_REG
+            | RTC_CNTL_WDTCONFIG0_REG
+            | RTC_CNTL_WDTWPROTECT_REG
+            | RTC_CNTL_STORE0_REG
+            | GPIO_OUT_W1TS_REG
+            | GPIO_ENABLE_W1TS_REG
+    );
+    ensure(
+        in_pro_mmu || in_app_mmu || in_fixed_regs,
+        "disallowed gen1 mmio address",
+    )?;
+    Ok(())
+}
 
+/// Bare-metal volatile MMIO bus singleton for `Gen1Esp32Hal`.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[derive(Debug)]
+pub struct Gen1VolatileBus {
+    _private: (),
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl Gen1VolatileBus {
+    /// Claims exclusive ownership of the `Gen1VolatileBus` singleton.
+    ///
+    /// # Errors
+    /// Returns an error if `ACTIVE_SOC` does not target `Gen1Esp32` or if the
+    /// singleton has already been claimed.
+    pub fn take() -> Result<Self, &'static str> {
+        static CLAIMED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        ensure(
+            crate::soc::ACTIVE_SOC.hal_gen == HalGeneration::Gen1Esp32,
+            "Gen1VolatileBus requires Gen1Esp32 ACTIVE_SOC",
+        )?;
+        ensure(
+            crate::soc::claim_singleton(&CLAIMED),
+            "Gen1VolatileBus already claimed",
+        )?;
+        Ok(Self { _private: () })
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
 impl Gen1MmioBus for Gen1VolatileBus {
-    fn read_u32(&self, addr: u32) -> u32 {
-        if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
-            return 0;
-        }
+    fn read_u32(&self, addr: u32) -> Result<u32, &'static str> {
+        ensure(
+            addr != GPIO_OUT_W1TS_REG && addr != GPIO_ENABLE_W1TS_REG,
+            "write-only gen1 gpio register",
+        )?;
+        validate_gen1_mmio_addr(addr)?;
         // DEVIATION R9-1: Volatile MMIO read for bare-metal Gen1 HAL.
         // Approved by Jose Molina on 2026-12-13.
         // DEVIATION R9-2: Raw pointer cast to verified ESP32 MMIO address.
         // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: ESP32 peripherals are memory-mapped at fixed MMIO addresses.
-        // SAFETY: `addr` is non-zero and 4-byte aligned in ESP32 DPORT/APB MMIO.
-        unsafe { core::ptr::read_volatile(addr as *const u32) }
+        // SAFETY: Bare-metal `xtensa`/`riscv32` target with `ACTIVE_SOC` verified
+        // as `Gen1Esp32`, and `addr` verified non-zero, 4-byte aligned, and
+        // inside the explicit ESP32 `DPORT`/`APB` readable MMIO allowlist.
+        Ok(unsafe { core::ptr::read_volatile(addr as *const u32) })
     }
 
-    fn write_u32(&mut self, addr: u32, val: u32) {
-        if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
-            return;
-        }
+    fn write_u32(&mut self, addr: u32, val: u32) -> Result<(), &'static str> {
+        validate_gen1_mmio_addr(addr)?;
         // DEVIATION R9-1: Volatile MMIO write for bare-metal Gen1 HAL.
         // Approved by Jose Molina on 2026-12-13.
         // DEVIATION R9-2: Raw pointer cast to verified ESP32 MMIO address.
         // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: ESP32 peripherals are memory-mapped at fixed MMIO addresses.
-        // SAFETY: `addr` is non-zero and 4-byte aligned in ESP32 DPORT/APB MMIO.
-        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+        // SAFETY: Bare-metal `xtensa`/`riscv32` target with `ACTIVE_SOC` verified
+        // as `Gen1Esp32`, and `addr` verified non-zero, 4-byte aligned, and
+        // inside the explicit ESP32 `DPORT`/`APB` MMIO allowlist.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, val) };
+        Ok(())
     }
 }
 
@@ -110,8 +189,8 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
     pub fn hold_secondary_core_in_reset(&mut self) -> Result<(), &'static str> {
         ensure(self.profile.is_dual_core, "expected dual-core profile")?;
         ensure(self.profile.sys_clk_base != 0, "invalid sys_clk_base")?;
-        self.bus.write_u32(DPORT_APPCPU_CTRL_A_REG, 1);
-        self.bus.write_u32(DPORT_APPCPU_CTRL_B_REG, 0);
+        self.bus.write_u32(DPORT_APPCPU_CTRL_A_REG, 1)?;
+        self.bus.write_u32(DPORT_APPCPU_CTRL_B_REG, 0)?;
         Ok(())
     }
 
@@ -122,9 +201,10 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
     pub fn disable_watchdogs(&mut self) -> Result<(), &'static str> {
         ensure(self.profile.rtc_cntl_base != 0, "invalid rtc_cntl_base")?;
         ensure(WDT_UNLOCK_KEY != 0, "invalid wdt key")?;
-        self.bus.write_u32(RTC_CNTL_WDTWPROTECT_REG, WDT_UNLOCK_KEY);
-        self.bus.write_u32(RTC_CNTL_WDTCONFIG0_REG, 0);
-        self.bus.write_u32(RTC_CNTL_WDTWPROTECT_REG, 0);
+        self.bus
+            .write_u32(RTC_CNTL_WDTWPROTECT_REG, WDT_UNLOCK_KEY)?;
+        self.bus.write_u32(RTC_CNTL_WDTCONFIG0_REG, 0)?;
+        self.bus.write_u32(RTC_CNTL_WDTWPROTECT_REG, 0)?;
         Ok(())
     }
 
@@ -135,8 +215,8 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
     pub fn isolate_psram_cs(&mut self) -> Result<(), &'static str> {
         ensure(self.profile.gpio_base != 0, "invalid gpio_base")?;
         ensure(self.profile.io_mux_base != 0, "invalid io_mux_base")?;
-        self.bus.write_u32(GPIO_OUT_W1TS_REG, 1 << 16);
-        self.bus.write_u32(GPIO_ENABLE_W1TS_REG, 1 << 16);
+        self.bus.write_u32(GPIO_OUT_W1TS_REG, 1 << 16)?;
+        self.bus.write_u32(GPIO_ENABLE_W1TS_REG, 1 << 16)?;
         Ok(())
     }
 
@@ -147,23 +227,24 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
     pub fn unmask_flash_cache(&mut self) -> Result<(), &'static str> {
         ensure(self.profile.cache_mmu_base != 0, "invalid cache_mmu_base")?;
         ensure(DPORT_CACHE_MASK_FLASH_BITS == 0x1F, "invalid mask bits")?;
-        let pro_val = self.bus.read_u32(DPORT_PRO_CACHE_CTRL1_REG);
+        let pro_val = self.bus.read_u32(DPORT_PRO_CACHE_CTRL1_REG)?;
         self.bus.write_u32(
             DPORT_PRO_CACHE_CTRL1_REG,
             pro_val & !DPORT_CACHE_MASK_FLASH_BITS,
-        );
-        let app_val = self.bus.read_u32(DPORT_APP_CACHE_CTRL1_REG);
+        )?;
+        let app_val = self.bus.read_u32(DPORT_APP_CACHE_CTRL1_REG)?;
         self.bus.write_u32(
             DPORT_APP_CACHE_CTRL1_REG,
             app_val & !DPORT_CACHE_MASK_FLASH_BITS,
-        );
+        )?;
         Ok(())
     }
 
     /// Maps `pages` MMU entries symmetrically on `PRO_CPU` and `APP_CPU`.
     ///
     /// # Errors
-    /// Returns an error if `pages` is zero or exceeds `256`.
+    /// Returns an error if `pages` is zero or exceeds `256`, or if the mapped
+    /// range exceeds the 256-slot MMU table.
     pub fn map_cache_window(
         &mut self,
         vaddr: u32,
@@ -175,12 +256,17 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
             pages > 0 && pages <= MAX_MMU_PAGES,
             "invalid mmu page count",
         )?;
+        ensure(self.profile.mmu_page_size != 0, "invalid mmu_page_size")?;
         ensure(
             vaddr.is_multiple_of(self.profile.mmu_page_size)
                 && paddr.is_multiple_of(self.profile.mmu_page_size),
             "unaligned mmu address",
         )?;
         let base_slot = (vaddr / self.profile.mmu_page_size) & 0xFF;
+        ensure(
+            base_slot.saturating_add(pages) <= MAX_MMU_PAGES,
+            "mmu window exceeds 256-slot table",
+        )?;
         let phys_page = paddr / self.profile.mmu_page_size;
         for idx in 0..MAX_MMU_PAGES {
             if idx >= pages {
@@ -189,9 +275,9 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
             let slot_off = (base_slot + idx) * 4;
             let entry = phys_page + idx;
             self.bus
-                .write_u32(DPORT_PRO_MMU_TABLE_BASE + slot_off, entry);
+                .write_u32(DPORT_PRO_MMU_TABLE_BASE + slot_off, entry)?;
             self.bus
-                .write_u32(DPORT_APP_MMU_TABLE_BASE + slot_off, entry);
+                .write_u32(DPORT_APP_MMU_TABLE_BASE + slot_off, entry)?;
         }
         Ok(())
     }
@@ -203,7 +289,7 @@ impl<B: Gen1MmioBus> Gen1Esp32Hal<B> {
     pub fn write_breadcrumb(&mut self, code: u32) -> Result<(), &'static str> {
         ensure(self.profile.rtc_cntl_base != 0, "invalid rtc_cntl_base")?;
         ensure(code != 0, "breadcrumb code must be non-zero")?;
-        self.bus.write_u32(RTC_CNTL_STORE0_REG, code);
+        self.bus.write_u32(RTC_CNTL_STORE0_REG, code)?;
         Ok(())
     }
 }
@@ -265,20 +351,86 @@ mod tests {
     }
 
     impl Gen1MmioBus for MockGen1Bus {
-        fn read_u32(&self, addr: u32) -> u32 {
+        fn read_u32(&self, addr: u32) -> Result<u32, &'static str> {
+            validate_gen1_mmio_addr(addr)?;
             if addr == DPORT_PRO_CACHE_CTRL1_REG || addr == DPORT_APP_CACHE_CTRL1_REG {
-                0x3F
+                Ok(0x3F)
             } else {
-                0
+                Ok(0)
             }
         }
 
-        fn write_u32(&mut self, addr: u32, val: u32) {
+        fn write_u32(&mut self, addr: u32, val: u32) -> Result<(), &'static str> {
+            validate_gen1_mmio_addr(addr)?;
             if self.count < self.writes.len() {
                 self.writes[self.count] = (addr, val);
                 self.count += 1;
             }
+            Ok(())
         }
+    }
+
+    #[test]
+    fn gen1_mmio_allowlist_accepts_expected_and_rejects_arbitrary_addresses() {
+        let valid_addrs = [
+            DPORT_APPCPU_CTRL_A_REG,
+            DPORT_APPCPU_CTRL_B_REG,
+            DPORT_PRO_CACHE_CTRL_REG,
+            DPORT_PRO_CACHE_CTRL1_REG,
+            DPORT_APP_CACHE_CTRL_REG,
+            DPORT_APP_CACHE_CTRL1_REG,
+            DPORT_PRO_MMU_TABLE_BASE,
+            DPORT_PRO_MMU_TABLE_BASE + 255 * 4,
+            DPORT_APP_MMU_TABLE_BASE,
+            DPORT_APP_MMU_TABLE_BASE + 255 * 4,
+            RTC_CNTL_WDTCONFIG0_REG,
+            RTC_CNTL_WDTWPROTECT_REG,
+            RTC_CNTL_STORE0_REG,
+            GPIO_OUT_W1TS_REG,
+            GPIO_ENABLE_W1TS_REG,
+        ];
+        if crate::soc::ACTIVE_SOC.hal_gen == HalGeneration::Gen1Esp32 {
+            for addr in valid_addrs {
+                assert!(
+                    validate_gen1_mmio_addr(addr).is_ok(),
+                    "expected allowlisted addr {addr:#010X} to pass"
+                );
+            }
+        } else {
+            for addr in valid_addrs {
+                assert!(validate_gen1_mmio_addr(addr).is_err());
+            }
+        }
+
+        let invalid_addrs = [
+            0,
+            DPORT_APPCPU_CTRL_A_REG + 1,
+            DPORT_APPCPU_CTRL_A_REG + 2,
+            0x3FF0_0000,
+            0x3FFB_0000,
+            0x4000_0000,
+            DPORT_PRO_MMU_TABLE_BASE - 4,
+            DPORT_PRO_MMU_TABLE_BASE + 256 * 4,
+            DPORT_PRO_MMU_TABLE_BASE + 1,
+            DPORT_APP_MMU_TABLE_BASE - 4,
+            DPORT_APP_MMU_TABLE_BASE + 256 * 4,
+            DPORT_APP_MMU_TABLE_BASE + 2,
+            RTC_CNTL_WDTCONFIG0_REG + 4,
+        ];
+        for addr in invalid_addrs {
+            assert!(
+                validate_gen1_mmio_addr(addr).is_err(),
+                "expected non-allowlisted addr {addr:#010X} to fail"
+            );
+        }
+    }
+
+    #[test]
+    fn gen1_hal_map_cache_window_rejects_mmu_table_overflow() {
+        let mut hal = Gen1Esp32Hal::new(MockGen1Bus::new(), ESP32_PROFILE).expect("gen1 init");
+        assert!(hal.map_cache_window(0x3F40_0000, 0x0001_0000, 0).is_err());
+        assert!(hal.map_cache_window(0x3F40_0000, 0x0001_0000, 257).is_err());
+        assert!(hal.map_cache_window(0x3FFF_0000, 0x0001_0000, 2).is_err());
     }
 
     #[test]

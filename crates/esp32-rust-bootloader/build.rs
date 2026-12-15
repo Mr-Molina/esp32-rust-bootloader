@@ -545,6 +545,69 @@ impl SocTarget {
             Self::Esp32P4 => ROM_PROVIDES_ESP32P4,
         }
     }
+
+    const fn max_gpio_pin(self) -> u8 {
+        match self {
+            Self::Esp32 => 39,
+            Self::Esp32S2 => 46,
+            Self::Esp32S3 => 48,
+            Self::Esp32C2 => 20,
+            Self::Esp32C3 => 21,
+            Self::Esp32C5 => 28,
+            Self::Esp32C6 => 30,
+            Self::Esp32H2 => 27,
+            Self::Esp32P4 => 54,
+        }
+    }
+
+    const fn spi_flash_gpio_mask(self) -> u64 {
+        match self {
+            Self::Esp32 => 0x3F << 6,
+            Self::Esp32S2 | Self::Esp32S3 => 0x7F << 26,
+            Self::Esp32C2 | Self::Esp32C3 => 0x3F << 12,
+            Self::Esp32C5 => 0x7F << 16,
+            Self::Esp32C6 => 0x7F << 24,
+            Self::Esp32H2 => 0x7F << 15,
+            Self::Esp32P4 => 0,
+        }
+    }
+
+    const fn unbonded_gpio_mask(self) -> u64 {
+        match self {
+            Self::Esp32 => (1u64 << 20) | (1u64 << 24) | (0xFu64 << 28),
+            Self::Esp32S2 | Self::Esp32S3 => 0xFu64 << 22,
+            Self::Esp32C2
+            | Self::Esp32C3
+            | Self::Esp32C5
+            | Self::Esp32C6
+            | Self::Esp32H2
+            | Self::Esp32P4 => 0,
+        }
+    }
+
+    const fn input_only_gpio_mask(self) -> u64 {
+        match self {
+            Self::Esp32 => 0x3Fu64 << 34,
+            Self::Esp32S2 => 1u64 << 46,
+            Self::Esp32S3
+            | Self::Esp32C2
+            | Self::Esp32C3
+            | Self::Esp32C5
+            | Self::Esp32C6
+            | Self::Esp32H2
+            | Self::Esp32P4 => 0,
+        }
+    }
+
+    const fn valid_gpio_mask(self) -> u64 {
+        let count = (self.max_gpio_pin() as u32) + 1;
+        let all_pins = (1u64 << count) - 1;
+        all_pins & !self.spi_flash_gpio_mask() & !self.unbonded_gpio_mask()
+    }
+
+    const fn valid_output_gpio_mask(self) -> u64 {
+        self.valid_gpio_mask() & !self.input_only_gpio_mask()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -952,11 +1015,63 @@ fn parse_u32_hex_or_dec(raw: &str, name: &str) -> Result<u32, BuildError> {
     val.map_err(|_| BuildError::InvalidBootEnv(format!("invalid {name}: '{trimmed}'")))
 }
 
+const MAX_ANY_SOC_GPIO_PIN: u8 = 54;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinCapability {
+    InputOrStrap,
+    OutputCapable,
+}
+
+fn validate_soc_gpio(
+    soc: Option<SocTarget>,
+    pin: u32,
+    name: &str,
+    capability: PinCapability,
+) -> Result<u8, BuildError> {
+    let max_pin = match soc {
+        Some(target) => target.max_gpio_pin(),
+        None => MAX_ANY_SOC_GPIO_PIN,
+    };
+    ensure(
+        pin <= u32::from(max_pin),
+        BuildError::InvalidBootEnv(format!("{name} pin {pin} > {max_pin}")),
+    )?;
+    let pin_u8 = u8::try_from(pin)
+        .map_err(|_| BuildError::InvalidBootEnv(format!("{name} pin {pin} > {max_pin}")))?;
+    let Some(target) = soc else {
+        return Ok(pin_u8);
+    };
+    let bit = 1u64 << pin_u8;
+    ensure(
+        (target.spi_flash_gpio_mask() & bit) == 0,
+        BuildError::InvalidBootEnv(format!(
+            "{name} pin {pin_u8} is reserved for SPI0/SPI1 flash"
+        )),
+    )?;
+    ensure(
+        (target.valid_gpio_mask() & bit) != 0,
+        BuildError::InvalidBootEnv(format!("{name} pin {pin_u8} does not exist on target SoC")),
+    )?;
+    if capability == PinCapability::OutputCapable {
+        ensure(
+            (target.valid_output_gpio_mask() & bit) != 0,
+            BuildError::InvalidBootEnv(format!("{name} pin {pin_u8} is input-only on target SoC")),
+        )?;
+    }
+    Ok(pin_u8)
+}
+
 fn parse_opt_gpio(
     get: &dyn Fn(&str) -> Option<String>,
     name: &str,
+    soc: Option<SocTarget>,
     factory_reset_enabled: bool,
 ) -> Result<Option<u8>, BuildError> {
+    ensure(
+        !name.is_empty(),
+        BuildError::InvalidBootEnv("empty GPIO variable name".to_owned()),
+    )?;
     let Some(raw) = get(name) else {
         return Ok(None);
     };
@@ -965,39 +1080,47 @@ fn parse_opt_gpio(
         BuildError::InvalidBootEnv(format!("{name} requires feature profile-factory-reset")),
     )?;
     let pin = parse_u32_hex_or_dec(&raw, name)?;
-    ensure(
-        pin <= 48,
-        BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")),
-    )?;
-    let pin_u8 = u8::try_from(pin)
-        .map_err(|_| BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")))?;
-    Ok(Some(pin_u8))
+    Ok(Some(validate_soc_gpio(
+        soc,
+        pin,
+        name,
+        PinCapability::InputOrStrap,
+    )?))
 }
 
 fn parse_opt_uart_gpio(
     get: &dyn Fn(&str) -> Option<String>,
     name: &str,
+    soc: Option<SocTarget>,
+    capability: PinCapability,
 ) -> Result<Option<u8>, BuildError> {
+    ensure(
+        !name.is_empty(),
+        BuildError::InvalidBootEnv("empty UART GPIO variable name".to_owned()),
+    )?;
     let Some(raw) = get(name) else {
         return Ok(None);
     };
     let pin = parse_u32_hex_or_dec(&raw, name)?;
-    ensure(
-        pin <= 48,
-        BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")),
-    )?;
-    let pin_u8 = u8::try_from(pin)
-        .map_err(|_| BuildError::InvalidBootEnv(format!("{name} pin {pin} > 48")))?;
-    Ok(Some(pin_u8))
+    Ok(Some(validate_soc_gpio(soc, pin, name, capability)?))
 }
 
 fn parse_trigger_level(
     get: &dyn Fn(&str) -> Option<String>,
     name: &str,
+    factory_reset_enabled: bool,
 ) -> Result<&'static str, BuildError> {
+    ensure(
+        !name.is_empty(),
+        BuildError::InvalidBootEnv("empty trigger level variable name".to_owned()),
+    )?;
     let Some(raw) = get(name) else {
         return Ok("PinTriggerLevel::ActiveLow");
     };
+    ensure(
+        factory_reset_enabled,
+        BuildError::InvalidBootEnv(format!("{name} requires feature profile-factory-reset")),
+    )?;
     match raw.trim().to_ascii_lowercase().as_str() {
         "activelow" | "active_low" | "low" | "0" => Ok("PinTriggerLevel::ActiveLow"),
         "activehigh" | "active_high" | "high" | "1" => Ok("PinTriggerLevel::ActiveHigh"),
@@ -1051,22 +1174,62 @@ fn parse_erase_labels(
     Ok((labels, count_u8))
 }
 
-fn parse_boot_env(
+fn parse_part_offset(
     boot_offset: u32,
-    feats: BootFeatures,
     get: &dyn Fn(&str) -> Option<String>,
-) -> Result<ParsedBootEnv, BuildError> {
+) -> Result<u32, BuildError> {
     let part_offset = match get("ESP_BOOT_PART_OFFSET") {
         Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_PART_OFFSET")?,
         None => 0x8000,
     };
     let min_offset = boot_offset.saturating_add(0x2000);
     ensure(
-        part_offset % 0x1000 == 0 && part_offset >= min_offset && part_offset <= 0x20000,
+        part_offset.is_multiple_of(0x1000),
         BuildError::InvalidBootEnv(format!(
             "ESP_BOOT_PART_OFFSET=0x{part_offset:X} out of range"
         )),
     )?;
+    ensure(
+        part_offset >= min_offset && part_offset <= 0x20000,
+        BuildError::InvalidBootEnv(format!(
+            "ESP_BOOT_PART_OFFSET=0x{part_offset:X} out of range"
+        )),
+    )?;
+    Ok(part_offset)
+}
+
+fn validate_distinct_gpio_assignments(
+    assignments: [(&str, Option<u8>); 4],
+) -> Result<(), BuildError> {
+    for i in 0..4 {
+        let Some((name_a, Some(pin_a))) = assignments.get(i).copied() else {
+            continue;
+        };
+        for j in 0..4 {
+            if j <= i {
+                continue;
+            }
+            let Some((name_b, Some(pin_b))) = assignments.get(j).copied() else {
+                continue;
+            };
+            ensure(
+                pin_a != pin_b,
+                BuildError::InvalidBootEnv(format!(
+                    "{name_a} and {name_b} cannot use the same GPIO {pin_a}"
+                )),
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn parse_boot_env(
+    boot_offset: u32,
+    soc: Option<SocTarget>,
+    feats: BootFeatures,
+    get: &dyn Fn(&str) -> Option<String>,
+) -> Result<ParsedBootEnv, BuildError> {
+    let part_offset = parse_part_offset(boot_offset, get)?;
     let md5_policy = match get("ESP_BOOT_MD5_POLICY").as_deref().map(str::trim) {
         None => "Md5Policy::Mandatory",
         Some(s) if s.eq_ignore_ascii_case("mandatory") => "Md5Policy::Mandatory",
@@ -1077,17 +1240,23 @@ fn parse_boot_env(
             )));
         }
     };
-    let factory_gpio = parse_opt_gpio(get, "ESP_BOOT_FACTORY_GPIO", feats.factory_reset())?;
-    let test_gpio = parse_opt_gpio(get, "ESP_BOOT_TEST_GPIO", feats.factory_reset())?;
-    let factory_level = parse_trigger_level(get, "ESP_BOOT_FACTORY_LEVEL")?;
-    let test_level = parse_trigger_level(get, "ESP_BOOT_TEST_LEVEL")?;
+    let factory_gpio = parse_opt_gpio(get, "ESP_BOOT_FACTORY_GPIO", soc, feats.factory_reset())?;
+    let test_gpio = parse_opt_gpio(get, "ESP_BOOT_TEST_GPIO", soc, feats.factory_reset())?;
+    let factory_level = parse_trigger_level(get, "ESP_BOOT_FACTORY_LEVEL", feats.factory_reset())?;
+    let test_level = parse_trigger_level(get, "ESP_BOOT_TEST_LEVEL", feats.factory_reset())?;
     let hold_time_sec = parse_hold_time_sec(get)?;
     let erase_ota = parse_erase_ota(get, feats.factory_reset())?;
     let (erase_labels, erase_label_count) =
         parse_erase_labels(get("ESP_BOOT_ERASE_LABELS"), feats.factory_reset())?;
     let skip_validate = parse_skip_validate(get, feats.fast_deepsleep())?;
     let enc_release_mode = parse_enc_release_mode(get, feats.flash_enc())?;
-    let (uart_num, uart_transmit_pin, uart_receive_pin, uart_baud) = parse_uart_env(get)?;
+    let (uart_num, uart_transmit_pin, uart_receive_pin, uart_baud) = parse_uart_env(soc, get)?;
+    validate_distinct_gpio_assignments([
+        ("ESP_BOOT_FACTORY_GPIO", factory_gpio),
+        ("ESP_BOOT_TEST_GPIO", test_gpio),
+        ("ESP_BOOT_UART_TX_GPIO", uart_transmit_pin),
+        ("ESP_BOOT_UART_RX_GPIO", uart_receive_pin),
+    ])?;
     let sbv1_pubkey = parse_sbv1_pubkey_env(get, feats.secboot_v1())?;
     Ok(ParsedBootEnv {
         part_offset,
@@ -1201,6 +1370,7 @@ fn parse_enc_release_mode(
 }
 
 fn parse_uart_env(
+    soc: Option<SocTarget>,
     get: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(u8, Option<u8>, Option<u8>, u32), BuildError> {
     let uart_num = match get("ESP_BOOT_UART_NUM") {
@@ -1211,8 +1381,25 @@ fn parse_uart_env(
         uart_num <= 1,
         BuildError::InvalidBootEnv(format!("UART num {uart_num} > 1")),
     )?;
-    let tx = parse_opt_uart_gpio(get, "ESP_BOOT_UART_TX_GPIO")?;
-    let rx = parse_opt_uart_gpio(get, "ESP_BOOT_UART_RX_GPIO")?;
+    let tx = parse_opt_uart_gpio(
+        get,
+        "ESP_BOOT_UART_TX_GPIO",
+        soc,
+        PinCapability::OutputCapable,
+    )?;
+    let rx = parse_opt_uart_gpio(
+        get,
+        "ESP_BOOT_UART_RX_GPIO",
+        soc,
+        PinCapability::InputOrStrap,
+    )?;
+    let tx_rx_distinct = !matches!((tx, rx), (Some(tx_pin), Some(rx_pin)) if tx_pin == rx_pin);
+    ensure(
+        tx_rx_distinct,
+        BuildError::InvalidBootEnv(
+            "ESP_BOOT_UART_TX_GPIO and ESP_BOOT_UART_RX_GPIO cannot use the same pin".to_owned(),
+        ),
+    )?;
     let baud = match get("ESP_BOOT_UART_BAUD") {
         Some(raw) => parse_u32_hex_or_dec(&raw, "ESP_BOOT_UART_BAUD")?,
         None => 115_200,
@@ -1411,11 +1598,17 @@ fn run() -> Result<(), BuildError> {
         resolve_target_action_with_features(&target_arch, target_triple.as_deref(), &|k| {
             env::var_os(k).is_some()
         })?;
-    let boot_offset = match action {
-        TargetAction::EmitLinkerScript(soc) => soc.bootloader_flash_offset(),
-        TargetAction::SkipHost => 0x1000,
+    let soc_target = match action {
+        TargetAction::EmitLinkerScript(soc) => Some(soc),
+        TargetAction::SkipHost => None,
     };
-    let parsed_cfg = parse_boot_env(boot_offset, active_boot_features(), &|k| env::var(k).ok())?;
+    let boot_offset = match soc_target {
+        Some(soc) => soc.bootloader_flash_offset(),
+        None => 0x1000,
+    };
+    let parsed_cfg = parse_boot_env(boot_offset, soc_target, active_boot_features(), &|k| {
+        env::var(k).ok()
+    })?;
     write_boot_cfg_rs(&out_dir, &parsed_cfg)?;
     write_active_hal_rs(&out_dir, &action)?;
     if let TargetAction::EmitLinkerScript(soc) = action {
@@ -1766,8 +1959,13 @@ mod tests {
     #[test]
     fn config_parse_boot_env_defaults_and_rejects_invalid() {
         let empty = |_k: &str| -> Option<String> { None };
-        let cfg = parse_boot_env(0x1000, BootFeatures::default(), &empty)
-            .expect("default boot env should parse");
+        let cfg = parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &empty,
+        )
+        .expect("default boot env should parse");
         assert_eq!(cfg.part_offset, 0x8000);
         assert_eq!(cfg.hold_time_sec, 5);
         assert_eq!(cfg.erase_label_count, 0);
@@ -1775,27 +1973,224 @@ mod tests {
         let unaligned = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_PART_OFFSET").then(|| "0x8500".to_owned())
         };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &unaligned).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &unaligned
+        )
+        .is_err());
 
         let too_low = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_PART_OFFSET").then(|| "0x2000".to_owned())
         };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &too_low).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &too_low
+        )
+        .is_err());
 
         let too_high = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_PART_OFFSET").then(|| "0x21000".to_owned())
         };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &too_high).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &too_high
+        )
+        .is_err());
 
         let too_many_labels = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_ERASE_LABELS").then(|| "a,b,c,d,e,f,g,h,i".to_owned())
         };
         let reset_feats = BootFeatures(BootFeatures::FACTORY_RESET);
-        assert!(parse_boot_env(0x1000, reset_feats, &too_many_labels).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            reset_feats,
+            &too_many_labels
+        )
+        .is_err());
 
         let inactive_factory =
             |k: &str| -> Option<String> { (k == "ESP_BOOT_FACTORY_GPIO").then(|| "0".to_owned()) };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_factory).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &inactive_factory
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn gpio_validation_enforces_per_soc_bounds_flash_pins_input_only_and_collisions() {
+        let reset_feats = BootFeatures(BootFeatures::FACTORY_RESET);
+
+        // Per-SoC upper bounds: rejected pin > max_gpio_pin, accepted valid pin.
+        let invalid_bounds = [
+            (SocTarget::Esp32C2, "21"),
+            (SocTarget::Esp32C3, "22"),
+            (SocTarget::Esp32H2, "28"),
+            (SocTarget::Esp32C5, "29"),
+            (SocTarget::Esp32C6, "31"),
+            (SocTarget::Esp32, "40"),
+            (SocTarget::Esp32S2, "47"),
+            (SocTarget::Esp32S3, "49"),
+            (SocTarget::Esp32P4, "55"),
+        ];
+        for (soc, pin) in invalid_bounds {
+            let env = |k: &str| -> Option<String> {
+                (k == "ESP_BOOT_UART_RX_GPIO").then(|| pin.to_owned())
+            };
+            assert!(
+                parse_boot_env(soc.bootloader_flash_offset(), Some(soc), reset_feats, &env)
+                    .is_err(),
+                "expected {soc:?} to reject out-of-range pin {pin}"
+            );
+        }
+
+        // ESP32-P4 permits pins 49..=54 for both UART TX/RX and strap GPIOs.
+        for pin in ["49", "54"] {
+            let env = |k: &str| -> Option<String> {
+                match k {
+                    "ESP_BOOT_UART_TX_GPIO" => Some(pin.to_owned()),
+                    "ESP_BOOT_FACTORY_GPIO" => Some("0".to_owned()),
+                    _ => None,
+                }
+            };
+            let cfg = parse_boot_env(
+                SocTarget::Esp32P4.bootloader_flash_offset(),
+                Some(SocTarget::Esp32P4),
+                reset_feats,
+                &env,
+            )
+            .expect("ESP32-P4 should accept pins 49..=54");
+            assert_eq!(cfg.uart_tx_gpio, Some(pin.parse::<u8>().unwrap()));
+        }
+
+        // Input-only pins: allowed for RX/strap, rejected for UART TX.
+        for (soc, input_pin) in [
+            (SocTarget::Esp32, "34"),
+            (SocTarget::Esp32, "39"),
+            (SocTarget::Esp32S2, "46"),
+        ] {
+            let rx_env = |k: &str| -> Option<String> {
+                (k == "ESP_BOOT_UART_RX_GPIO").then(|| input_pin.to_owned())
+            };
+            assert!(parse_boot_env(
+                soc.bootloader_flash_offset(),
+                Some(soc),
+                reset_feats,
+                &rx_env
+            )
+            .is_ok());
+
+            let tx_env = |k: &str| -> Option<String> {
+                (k == "ESP_BOOT_UART_TX_GPIO").then(|| input_pin.to_owned())
+            };
+            assert!(
+                parse_boot_env(
+                    soc.bootloader_flash_offset(),
+                    Some(soc),
+                    reset_feats,
+                    &tx_env
+                )
+                .is_err(),
+                "expected {soc:?} to reject input-only TX pin {input_pin}"
+            );
+        }
+
+        // Non-existent / unbonded pins and reserved SPI0/SPI1 flash pins.
+        let forbidden_pins = [
+            (SocTarget::Esp32, "6"),
+            (SocTarget::Esp32, "11"),
+            (SocTarget::Esp32, "20"),
+            (SocTarget::Esp32, "24"),
+            (SocTarget::Esp32, "28"),
+            (SocTarget::Esp32S2, "22"),
+            (SocTarget::Esp32S2, "26"),
+            (SocTarget::Esp32S2, "32"),
+            (SocTarget::Esp32S3, "22"),
+            (SocTarget::Esp32S3, "25"),
+            (SocTarget::Esp32S3, "26"),
+            (SocTarget::Esp32S3, "32"),
+            (SocTarget::Esp32C2, "12"),
+            (SocTarget::Esp32C2, "17"),
+            (SocTarget::Esp32C3, "12"),
+            (SocTarget::Esp32C3, "17"),
+            (SocTarget::Esp32C5, "16"),
+            (SocTarget::Esp32C5, "22"),
+            (SocTarget::Esp32C6, "24"),
+            (SocTarget::Esp32C6, "30"),
+            (SocTarget::Esp32H2, "15"),
+            (SocTarget::Esp32H2, "21"),
+        ];
+        for (soc, pin) in forbidden_pins {
+            let env = |k: &str| -> Option<String> {
+                (k == "ESP_BOOT_FACTORY_GPIO").then(|| pin.to_owned())
+            };
+            assert!(
+                parse_boot_env(soc.bootloader_flash_offset(), Some(soc), reset_feats, &env)
+                    .is_err(),
+                "expected {soc:?} to reject non-existent/flash pin {pin}"
+            );
+        }
+
+        // Colliding pin assignments must be rejected.
+        let tx_rx_collide = |k: &str| -> Option<String> {
+            match k {
+                "ESP_BOOT_UART_TX_GPIO" | "ESP_BOOT_UART_RX_GPIO" => Some("4".to_owned()),
+                _ => None,
+            }
+        };
+        assert!(
+            parse_boot_env(0x1000, Some(SocTarget::Esp32), reset_feats, &tx_rx_collide).is_err()
+        );
+
+        let factory_test_collide = |k: &str| -> Option<String> {
+            match k {
+                "ESP_BOOT_FACTORY_GPIO" | "ESP_BOOT_TEST_GPIO" => Some("5".to_owned()),
+                _ => None,
+            }
+        };
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            reset_feats,
+            &factory_test_collide
+        )
+        .is_err());
+
+        let factory_tx_collide = |k: &str| -> Option<String> {
+            match k {
+                "ESP_BOOT_FACTORY_GPIO" | "ESP_BOOT_UART_TX_GPIO" => Some("13".to_owned()),
+                _ => None,
+            }
+        };
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            reset_feats,
+            &factory_tx_collide
+        )
+        .is_err());
+
+        // Trigger levels gated on profile-factory-reset.
+        for var in ["ESP_BOOT_FACTORY_LEVEL", "ESP_BOOT_TEST_LEVEL"] {
+            let env = |k: &str| -> Option<String> { (k == var).then(|| "high".to_owned()) };
+            assert!(parse_boot_env(
+                0x1000,
+                Some(SocTarget::Esp32),
+                BootFeatures::default(),
+                &env
+            )
+            .is_err());
+            assert!(parse_boot_env(0x1000, Some(SocTarget::Esp32), reset_feats, &env).is_ok());
+        }
     }
 
     #[test]
@@ -1820,7 +2215,13 @@ mod tests {
         let inactive_sbv1 = |k: &str| -> Option<String> {
             (k == "ESP_BOOT_SBV1_PUBKEY_PATH").then(|| "k.der".to_owned())
         };
-        assert!(parse_boot_env(0x1000, BootFeatures::default(), &inactive_sbv1).is_err());
+        assert!(parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &inactive_sbv1
+        )
+        .is_err());
     }
 
     #[test]
@@ -1834,7 +2235,13 @@ mod tests {
         assert_eq!(format_u32_underscored(u32::MAX), "4_294_967_295");
 
         let empty = |_k: &str| -> Option<String> { None };
-        let cfg = parse_boot_env(0x1000, BootFeatures::default(), &empty).expect("default cfg");
+        let cfg = parse_boot_env(
+            0x1000,
+            Some(SocTarget::Esp32),
+            BootFeatures::default(),
+            &empty,
+        )
+        .expect("default cfg");
         let rendered = render_boot_cfg_rs(&cfg);
         assert!(rendered.contains("uart_baud: 115_200,"));
         assert!(!rendered.contains("uart_baud: 115200,"));

@@ -16,11 +16,12 @@
 /// Reset entry called by the 1st-stage Mask ROM.
 ///
 /// The ROM enters on its own stack (around `0x3FFE_0000..0x3FFE_4000`),
-/// which lies inside the application DRAM load window. Before any Rust code
-/// runs, this masks Xtensa CPU interrupts (`rsil` + `wsr.intenable = 0`),
-/// switches `a1` (SP) to `_stack_top` in bootloader-reserved DRAM, discards
-/// the ROM's register-window frames so a later window overflow can never spill
-/// into memory that application segments are copied over, and zeroes
+/// which lies inside the application DRAM load window. Because `_start` is
+/// naked, no compiler prologue writes to the ROM stack before switching `a1`
+/// (SP). This masks Xtensa CPU interrupts (`rsil` + `wsr.intenable = 0`),
+/// discards the ROM's register-window frames so a later window overflow can
+/// never spill into memory that application segments are copied over, switches
+/// `a1` (SP) to `_stack_top` in bootloader-reserved DRAM, and zeroes
 /// `[_bss_start, _bss_end)` in assembly outside Rust's provenance model.
 ///
 /// # Safety
@@ -36,6 +37,7 @@
 // JUSTIFICATION: Reset vector ABI requires a naked/assembly-initialized
 // entry point before any Rust stack or `.bss` invariants exist.
 #[cfg(target_arch = "xtensa")]
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
     // JUSTIFICATION: Linker script `linkall.x` exports the 16-byte aligned
@@ -46,49 +48,48 @@ pub unsafe extern "C" fn _start() -> ! {
         static _bss_end: u8;
     }
 
-    // DEVIATION R9-1: Inline asm required for Xtensa stack/window/bss init.
-    // Approved by Jose Molina on 2026-12-12.
-    // JUSTIFICATION: Mask interrupts, move SP to `_stack_top`, clear prior
-    // register windows, and zero `.bss` in asm before Rust code runs.
+    // JUSTIFICATION: Mask interrupts, clear prior register windows, move SP to
+    // `_stack_top`, and zero `.bss` in naked asm before any Rust prologue runs.
     // SAFETY: Runs first at reset; `_stack_top` (0x3FFF_7FF0) is 16-byte
     // aligned with >= 0x2000 free below; `[_bss_start, _bss_end)` is 8-byte
     // aligned inside `dram_seg` below `_stack_bottom`. `a8`..`a11` are not
-    // clobbered by `callx4`. `nomem` is omitted as a memory barrier; `noreturn`
-    // prevents observing modified registers.
-    unsafe {
-        core::arch::asm!(
-            "rsil a0, 15",
-            "movi a0, 0",
-            "wsr.intenable a0",
-            "rsync",
-            "rsr.windowbase a0",
-            "ssl a0",
-            "movi a0, 1",
-            "sll a0, a0",
-            "wsr.windowstart a0",
-            "rsync",
-            "movi a0, 0",
-            "mov a1, a8",
-            "2:",
-            "bgeu a10, a11, 3f",
-            "s32i a0, a10, 0",
-            "addi a10, a10, 4",
-            "j 2b",
-            "3:",
-            "callx4 a9",
-            in("a8") core::ptr::addr_of!(_stack_top) as usize,
-            in("a9") start_rust as extern "C" fn() -> !,
-            in("a10") core::ptr::addr_of!(_bss_start) as usize,
-            in("a11") core::ptr::addr_of!(_bss_end) as usize,
-            options(noreturn),
-        );
-    }
+    // clobbered by `callx4`.
+    core::arch::naked_asm!(
+        "rsil a0, 15",
+        "movi a0, 0",
+        "wsr.intenable a0",
+        "rsync",
+        "rsr.windowbase a0",
+        "ssl a0",
+        "movi a0, 1",
+        "sll a0, a0",
+        "wsr.windowstart a0",
+        "rsync",
+        "movi a0, 0",
+        "movi a8, {stack_top}",
+        "movi a9, {start_rust}",
+        "movi a10, {bss_start}",
+        "movi a11, {bss_end}",
+        "mov a1, a8",
+        "2:",
+        "bgeu a10, a11, 3f",
+        "s32i a0, a10, 0",
+        "addi a10, a10, 4",
+        "j 2b",
+        "3:",
+        "callx4 a9",
+        stack_top = sym _stack_top,
+        start_rust = sym start_rust,
+        bss_start = sym _bss_start,
+        bss_end = sym _bss_end,
+    )
 }
 
 /// RISC-V reset entry called by the 1st-stage Mask ROM.
 ///
-/// Masks machine interrupts, switches `sp` to `_stack_top` in bootloader DRAM,
-/// zeroes `[_bss_start, _bss_end)`, and jumps to `start_rust`.
+/// Naked entrypoint: masks machine interrupts, switches `sp` to `_stack_top`
+/// in bootloader DRAM, zeroes `[_bss_start, _bss_end)`, and jumps to
+/// `start_rust` with zero compiler-emitted prologue on the ROM stack.
 ///
 /// # Safety
 ///
@@ -101,6 +102,7 @@ pub unsafe extern "C" fn _start() -> ! {
 // JUSTIFICATION: Reset vector ABI requires a naked/assembly-initialized
 // entry point before any Rust stack or `.bss` invariants exist.
 #[cfg(target_arch = "riscv32")]
+#[unsafe(naked)]
 #[no_mangle]
 pub unsafe extern "C" fn _start() -> ! {
     // JUSTIFICATION: Linker script `linkall.x` exports the 16-byte aligned
@@ -111,32 +113,30 @@ pub unsafe extern "C" fn _start() -> ! {
         static _bss_end: u8;
     }
 
-    // DEVIATION R9-1: Inline asm required for RISC-V stack/bss init.
-    // Approved by Jose Molina on 2026-12-12.
     // JUSTIFICATION: Interrupts must be masked, `sp` moved to `_stack_top`,
-    // and `.bss` zeroed in assembly before any Rust code accesses static
-    // storage.
+    // and `.bss` zeroed in naked assembly before any Rust prologue or static
+    // storage access runs.
     // SAFETY: Runs first at reset with `_stack_top` 16-byte aligned and
     // `[_bss_start, _bss_end)` 8-byte aligned inside `dram_seg`.
-    unsafe {
-        core::arch::asm!(
-            "csrw mie, zero",
-            "csrci mstatus, 8",
-            "mv sp, a0",
-            "2:",
-            "bgeu a1, a2, 3f",
-            "sw zero, 0(a1)",
-            "addi a1, a1, 4",
-            "j 2b",
-            "3:",
-            "jr a3",
-            in("a0") core::ptr::addr_of!(_stack_top) as usize,
-            in("a1") core::ptr::addr_of!(_bss_start) as usize,
-            in("a2") core::ptr::addr_of!(_bss_end) as usize,
-            in("a3") start_rust as extern "C" fn() -> !,
-            options(noreturn),
-        );
-    }
+    core::arch::naked_asm!(
+        "csrw mie, zero",
+        "csrci mstatus, 8",
+        "la sp, {stack_top}",
+        "la a1, {bss_start}",
+        "la a2, {bss_end}",
+        "2:",
+        "bgeu a1, a2, 3f",
+        "sw zero, 0(a1)",
+        "addi a1, a1, 4",
+        "j 2b",
+        "3:",
+        "la a3, {start_rust}",
+        "jr a3",
+        stack_top = sym _stack_top,
+        bss_start = sym _bss_start,
+        bss_end = sym _bss_end,
+        start_rust = sym start_rust,
+    )
 }
 
 /// Rust-side reset continuation running on the bootloader stack.
@@ -239,13 +239,27 @@ mod tests {
             .next()
             .expect("main.rs must contain production source before #[cfg(test)]");
 
+        assert_eq!(
+            prod_src.matches("#[unsafe(naked)]").count(),
+            2,
+            "both Xtensa and RISC-V _start entrypoints must be #[unsafe(naked)]"
+        );
+        assert!(
+            !prod_src.contains("core::arch::asm!("),
+            "production _start must not use non-naked core::arch::asm!"
+        );
+        assert!(
+            !prod_src.contains("in(\"a8\")") && !prod_src.contains("in(\"a0\")"),
+            "_start must load symbols directly in naked_asm! without Rust input operands"
+        );
+
         let asm_start = prod_src
-            .find("core::arch::asm!(")
-            .expect("_start must contain inline assembly block");
+            .find("core::arch::naked_asm!(")
+            .expect("_start must contain naked assembly block");
         let asm_block = &prod_src[asm_start..];
         let asm_end = asm_block
-            .find(");")
-            .expect("inline assembly block must terminate with `);`");
+            .find(')')
+            .expect("naked assembly block must terminate with `)`");
         let asm_block = &asm_block[..asm_end];
 
         let bgeu_pos = asm_block
@@ -276,12 +290,6 @@ mod tests {
         assert!(
             !prod_src.contains("static mut _bss_"),
             "linker .bss symbols must not be declared as Rust static mut objects"
-        );
-        assert!(
-            asm_block.contains("options(noreturn)")
-                && !asm_block.contains("nomem")
-                && !asm_block.contains("readonly"),
-            "_start asm block must use options(noreturn) without nomem/readonly"
         );
     }
 

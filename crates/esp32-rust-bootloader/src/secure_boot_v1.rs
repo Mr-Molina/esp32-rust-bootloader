@@ -673,8 +673,9 @@ fn compute_sbv1_digest<F: FlashIo, W: WdtMmio>(
 ///
 /// # Errors
 ///
-/// Returns [`SecureBootError`] if `bootloader_len` is invalid, RNG/flash/eFuse
-/// operations fail, or sector-0 write fails.
+/// Returns [`SecureBootError::UnsupportedVersion`] if Secure Boot v2 is already
+/// active in eFuse, or another [`SecureBootError`] variant if `bootloader_len`
+/// is invalid, RNG/flash/eFuse operations fail, or sector-0 write fails.
 pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio, W: WdtMmio>(
     flash: &mut F,
     efuse: &mut E,
@@ -690,8 +691,10 @@ pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio
         BOOTLOADER_FLASH_OFFSET + bootloader_len <= flash.capacity_bytes(),
         SecureBootError::OutOfBounds,
     )?;
-    if efuse.read_secure_boot_mode() == SecureBootMode::V1 {
-        return Ok(());
+    match efuse.read_secure_boot_mode() {
+        SecureBootMode::V1 => return Ok(()),
+        SecureBootMode::V2 => return Err(SecureBootError::UnsupportedVersion),
+        SecureBootMode::Disabled => {}
     }
     let mut key = [0u8; 32];
     if efuse.is_secure_boot_v1_key_burned() {
@@ -717,8 +720,9 @@ pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio
     let sector0 = record.to_bytes()?;
     flash.write_secboot_v1_digest_sector0(&sector0)?;
     efuse.protect_and_enable_secure_boot_v1()?;
+    let final_mode = efuse.read_secure_boot_mode();
     ensure(
-        efuse.read_secure_boot_mode() == SecureBootMode::V1,
+        final_mode == SecureBootMode::V1,
         SecureBootError::SignatureInvalid,
     )?;
     Ok(())
@@ -869,6 +873,57 @@ mod tests {
         assert_eq!(efuse.blk2_burn_count, 1);
         assert_eq!(efuse.blk2_key, saved_key);
         assert!(efuse.abs_done_0_burned);
+    }
+
+    #[test]
+    fn sbv1_rejects_active_sbv2_without_mutating_flash_or_efuse() {
+        let mut flash = MockFlash::<16>::new();
+        let sentinel_sector0 = [0x5Au8; 192];
+        flash.write_raw(0, &sentinel_sector0).unwrap();
+        flash.write_raw(0x1000, &[0xA5; 256]).unwrap();
+
+        let v2_digest = [0xEEu8; 32];
+        let mut efuse = MockSbv1Efuse {
+            mode: SecureBootMode::V2,
+            blk2_key: v2_digest,
+            blk2_burned: true,
+            blk2_burn_count: 0,
+            abs_done_0_burned: false,
+        };
+        let mut rng_mmio = MockRngMmio::new();
+        let mut rng = BootloaderRng::enable(&mut rng_mmio);
+        let mut wdt = MockWdt;
+
+        let err =
+            ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256)
+                .unwrap_err();
+        assert_eq!(err, SecureBootError::UnsupportedVersion);
+        assert_eq!(efuse.mode, SecureBootMode::V2);
+        assert_eq!(efuse.blk2_key, v2_digest);
+        assert_eq!(efuse.blk2_burn_count, 0);
+        assert!(!efuse.abs_done_0_burned);
+
+        let mut sector0_after = [0u8; 192];
+        flash.read(0, &mut sector0_after).unwrap();
+        assert_eq!(sector0_after, sentinel_sector0);
+
+        // Also reject V2 when BLK2 is not marked burned so no key burn occurs.
+        efuse.blk2_burned = false;
+        let err_unburned =
+            ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256)
+                .unwrap_err();
+        assert_eq!(err_unburned, SecureBootError::UnsupportedVersion);
+        assert!(!efuse.blk2_burned);
+        assert_eq!(efuse.blk2_burn_count, 0);
+        assert!(!efuse.abs_done_0_burned);
+
+        // Existing V1 mode returns Ok without mutating flash or eFuse.
+        efuse.mode = SecureBootMode::V1;
+        ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256).unwrap();
+        assert_eq!(efuse.blk2_burn_count, 0);
+        assert!(!efuse.abs_done_0_burned);
+        flash.read(0, &mut sector0_after).unwrap();
+        assert_eq!(sector0_after, sentinel_sector0);
     }
 
     #[test]

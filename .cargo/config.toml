@@ -1,9 +1,35 @@
-# Xtensa bootloader build settings. No absolute paths: the linker is
-# `xtensa-esp32-elf-gcc` from PATH (the target spec's default), which
-# `espup`'s `export-esp.sh` provides. Do not set `[build] target` here; host
-# tests (`cargo test --workspace`) must keep building for the host.
-# Linker arguments (-nostartfiles, -Tlinkall.x, -Wl,--orphan-handling=error)
-# are emitted by `crates/esp32-rust-bootloader/build.rs` for xtensa-esp32-none-elf.
+# Bare-metal bootloader build settings across the 9-SoC target matrix.
+# No absolute paths: Xtensa GCC linkers (`xtensa-esp32*-elf-gcc` from `espup`'s
+# `export-esp.sh`) and `rust-lld` are resolved from PATH. Do not set
+# `[build] target` here; host tests (`cargo test --workspace`) must keep
+# building natively for the host.
+# Linker arguments (-nostartfiles / -Tlinkall.x / orphan handling / -n) are
+# emitted per-target by `crates/esp32-rust-bootloader/build.rs`.
+
+[target.xtensa-esp32-none-elf]
+# Covers ESP32.
+linker = "xtensa-esp32-elf-gcc"
+rustflags = ["-D", "warnings"]
+
+[target.xtensa-esp32s2-none-elf]
+# Covers ESP32-S2.
+linker = "xtensa-esp32s2-elf-gcc"
+rustflags = ["-D", "warnings"]
+
+[target.xtensa-esp32s3-none-elf]
+# Covers ESP32-S3.
+linker = "xtensa-esp32s3-elf-gcc"
+rustflags = ["-D", "warnings"]
+
+[target.riscv32imc-unknown-none-elf]
+# Covers ESP32-C2 and ESP32-C3 (RV32IMC without atomics).
+linker = "rust-lld"
+rustflags = ["-D", "warnings"]
+
+[target.riscv32imac-unknown-none-elf]
+# Covers ESP32-C5, ESP32-C6, ESP32-H2, and ESP32-P4 (RV32IMAC with atomics).
+linker = "rust-lld"
+rustflags = ["-D", "warnings"]
 
 [alias]
 # `cargo xtask <subcommand>` builds the host tooling crate for the current

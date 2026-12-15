@@ -107,20 +107,14 @@ use crate::partitions::PartitionParseOpts;
 use crate::partitions::PartitionSpan;
 use crate::partitions::PARTITION_TABLE_OFFSET;
 use crate::rom_boundary::is_flash_encryption_enabled;
-use crate::rom_boundary::next_flash_crypt_cnt_bit;
 use crate::rom_boundary::rom_ets_delay_us;
-use crate::rom_boundary::AlignedSectorBuf;
 use crate::rom_boundary::CacheControl;
 use crate::rom_boundary::EfuseControl;
 use crate::rom_boundary::FlashDecryptState;
-use crate::rom_boundary::FlashError;
 use crate::rom_boundary::FlashIo;
 use crate::rom_boundary::NoopEfuse;
 use crate::rom_boundary::SecureBootMode;
 use crate::rom_boundary::BOOTLOADER_FLASH_OFFSET;
-use crate::rom_boundary::BOOTLOADER_REGION_SIZE;
-use crate::rom_boundary::EFUSE_FLASH_CRYPT_CONFIG_MAX;
-use crate::rom_boundary::FLASH_SECTOR_SIZE_U32;
 // DEVIATION R8-8: Bare-metal Mask ROM wrappers are target-arch gated. Approved
 // by Jose Molina on 2026-12-12.
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
@@ -641,131 +635,16 @@ fn sample_strap_override<G: GpioMmio>(
     crate::strap::sample_strap_override_with_levels(gpio, layout, override_cfg)
 }
 
-fn encrypt_span_in_place<F: FlashIo>(
-    flash: &mut F,
-    offset: u32,
-    size: u32,
-    boot_region: bool,
-    skip_if_erased: bool,
-    require_magic: Option<&[u8]>,
-    sector_buf: &mut AlignedSectorBuf,
-) -> Result<(), FlashError> {
-    let sector_size = 4096u32;
-    crate::soc::ensure(size > 0, FlashError::UnalignedLength)?;
-    crate::soc::ensure(
-        (offset & (sector_size - 1)) == 0,
-        FlashError::UnalignedLength,
-    )?;
-    crate::soc::ensure((size & (sector_size - 1)) == 0, FlashError::UnalignedLength)?;
-    let end = offset.checked_add(size).ok_or(FlashError::OutOfBounds)?;
-    let mut cur = offset;
-    let mut is_first = true;
-    while cur < end {
-        flash.read(cur, &mut sector_buf.bytes)?;
-        if is_first {
-            is_first = false;
-            if let Some(magic) = require_magic {
-                if sector_buf.bytes.get(..magic.len()) != Some(magic) {
-                    return Ok(());
-                }
-            }
-        }
-        if skip_if_erased && sector_buf.bytes.iter().all(|&b| b == 0xFF) {
-            cur = cur
-                .checked_add(sector_size)
-                .ok_or(FlashError::OutOfBounds)?;
-            continue;
-        }
-        let sec_idx = cur / sector_size;
-        if boot_region {
-            flash.erase_sector_for_encryption(sec_idx)?;
-            flash.write_encrypted_boot_region(cur, &sector_buf.bytes)?;
-        } else {
-            flash.erase_sector(sec_idx)?;
-            flash.write_encrypted(cur, &sector_buf.bytes)?;
-        }
-        cur = cur
-            .checked_add(sector_size)
-            .ok_or(FlashError::OutOfBounds)?;
-    }
-    Ok(())
-}
-
-/// Checks `FLASH_CRYPT_CNT` and performs power-loss-safe first-boot in-place
-/// flash encryption when `policy` is
-/// [`BootEncryptionPolicy::EnforceFirstBoot`].
-///
-/// # Errors
-///
-/// Returns [`BootError::FlashEncryptionFailed`] if `FLASH_CRYPT_CNT` is
-/// saturated (`0x7F`), eFuse burning fails, or sector encryption fails.
-fn encrypt_app_and_data_spans<F: FlashIo, W: WdtMmio>(
-    flash: &mut F,
-    wdt: &mut W,
-    layout: &PartitionLayout,
-    sector_buf: &mut AlignedSectorBuf,
-) -> Result<(), BootError> {
-    let app_magic = [0xE9u8];
-    for span in [layout.factory, layout.test].into_iter().flatten() {
-        rtc_wdt_feed(wdt);
-        encrypt_span_in_place(
-            flash,
-            span.offset,
-            span.size,
-            false,
-            true,
-            Some(&app_magic),
-            sector_buf,
-        )
-        .map_err(|_| BootError::FlashEncryptionFailed)?;
-    }
-    for span in layout.ota_slots.iter().flatten() {
-        rtc_wdt_feed(wdt);
-        encrypt_span_in_place(
-            flash,
-            span.offset,
-            span.size,
-            false,
-            true,
-            Some(&app_magic),
-            sector_buf,
-        )
-        .map_err(|_| BootError::FlashEncryptionFailed)?;
-    }
-    for span in layout
-        .encrypted_data
-        .iter()
-        .take(usize::from(layout.encrypted_data_count))
-        .flatten()
-    {
-        rtc_wdt_feed(wdt);
-        encrypt_span_in_place(flash, span.offset, span.size, false, true, None, sector_buf)
-            .map_err(|_| BootError::FlashEncryptionFailed)?;
-    }
-    if let Some(otadata) = layout.otadata {
-        rtc_wdt_feed(wdt);
-        encrypt_span_in_place(
-            flash,
-            otadata.offset,
-            otadata.size,
-            false,
-            true,
-            None,
-            sector_buf,
-        )
-        .map_err(|_| BootError::FlashEncryptionFailed)?;
-    }
-    Ok(())
-}
-
-/// Bootloader and partition-table flash offsets for fallback in-place flash
-/// encryption when the brownout journal does not fit below `part_offset`.
+/// Bootloader and partition-table flash offsets for first-boot flash
+/// encryption checks and journaled migration.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FlashEncRegionOffsets {
     /// Second-stage bootloader SPI flash byte offset (`0x0000`, `0x1000`, or
     /// `0x2000`).
     pub boot_offset: u32,
-    /// Partition table SPI flash byte offset (`0x8000` default).
+    /// Partition table SPI flash byte offset (`0x8000` default; first-boot
+    /// migration requires at least `boot_offset + BOOTLOADER_REGION_SIZE + 0x2000`
+    /// so two `4 KiB` journal sectors fit below `part_offset`).
     pub part_offset: u32,
 }
 
@@ -777,64 +656,20 @@ impl FlashEncRegionOffsets {
     };
 }
 
-fn encrypt_system_regions<F: FlashIo, W: WdtMmio>(
-    flash: &mut F,
-    wdt: &mut W,
-    offsets: FlashEncRegionOffsets,
-    sector_buf: &mut AlignedSectorBuf,
-) -> Result<(), BootError> {
-    let app_magic = [0xE9u8];
-    let part_magic = [0xAAu8, 0x50u8];
-    let sector_size = 4096u32;
-    crate::soc::ensure(
-        offsets.boot_offset < offsets.part_offset
-            && offsets.boot_offset.is_multiple_of(sector_size),
-        BootError::FlashEncryptionFailed,
-    )?;
-    crate::soc::ensure(
-        offsets.part_offset.is_multiple_of(sector_size),
-        BootError::FlashEncryptionFailed,
-    )?;
-    let boot_region_size = offsets
-        .part_offset
-        .saturating_sub(offsets.boot_offset)
-        .min(BOOTLOADER_REGION_SIZE);
-    crate::soc::ensure(
-        boot_region_size >= sector_size && boot_region_size.is_multiple_of(sector_size),
-        BootError::FlashEncryptionFailed,
-    )?;
-    rtc_wdt_feed(wdt);
-    encrypt_span_in_place(
-        flash,
-        offsets.part_offset,
-        sector_size,
-        true,
-        false,
-        Some(&part_magic),
-        sector_buf,
-    )
-    .map_err(|_| BootError::FlashEncryptionFailed)?;
-    rtc_wdt_feed(wdt);
-    encrypt_span_in_place(
-        flash,
-        offsets.boot_offset,
-        boot_region_size,
-        true,
-        false,
-        Some(&app_magic),
-        sector_buf,
-    )
-    .map_err(|_| BootError::FlashEncryptionFailed)?;
-    Ok(())
-}
-
 /// Ensures flash encryption is active according to `policy` at custom
-/// bootloader and partition-table `offsets`, migrating plaintext partitions
-/// (including `layout.test`) in place when unencrypted.
+/// bootloader and partition-table `offsets`.
+///
+/// First-boot migration requires two reserved `4 KiB` journal sectors directly
+/// below `offsets.part_offset` and delegates to
+/// [`crate::flash_enc::migrate_flash_encryption_idempotent_for_soc`] so every
+/// sector feeds the watchdog and stages plaintext through the crash-resumable
+/// backup and journal sectors. Non-journaled in-place first-boot migration is
+/// disallowed and fails closed.
 ///
 /// # Errors
-/// Returns [`BootError::FlashEncryptionFailed`] if eFuse or flash encryption
-/// operations fail.
+/// Returns [`BootError::FlashEncryptionFailed`] if `offsets.part_offset` does
+/// not leave two reserved journal sectors below the partition table, or if
+/// eFuse or flash encryption operations fail.
 pub fn ensure_flash_encryption_at<F: FlashIo, E: EfuseControl, W: WdtMmio, L: BootLogSink>(
     flash: &mut F,
     efuse: &mut E,
@@ -852,29 +687,41 @@ pub fn ensure_flash_encryption_at<F: FlashIo, E: EfuseControl, W: WdtMmio, L: Bo
     if matches!(policy, BootEncryptionPolicy::Disabled) {
         return Ok(FlashEncryptionStatus::Disabled);
     }
-    let next_bit = next_flash_crypt_cnt_bit(cnt).ok_or(BootError::FlashEncryptionFailed)?;
-    if efuse.read_flash_crypt_config() != EFUSE_FLASH_CRYPT_CONFIG_MAX {
-        efuse
-            .burn_flash_crypt_config(EFUSE_FLASH_CRYPT_CONFIG_MAX)
-            .map_err(|_| BootError::FlashEncryptionFailed)?;
-    }
-    let mut sector_buf = AlignedSectorBuf::new();
-    encrypt_app_and_data_spans(flash, wdt, layout, &mut sector_buf)?;
-    encrypt_system_regions(flash, wdt, offsets, &mut sector_buf)?;
-    efuse
-        .burn_flash_crypt_cnt_bit(next_bit)
-        .map_err(|_| BootError::FlashEncryptionFailed)?;
-    flash.set_hardware_decryption_active(FlashDecryptState::HardwareMmapDecrypt);
-    emit_boot_log_cstr(log, BootLogLevel::Info, b"I: boot: flash enc done\0");
-    Ok(FlashEncryptionStatus::MigratedAndRebootRequired)
+    let min_part_offset = crate::flash_enc::min_journal_part_offset(offsets.boot_offset);
+    crate::soc::ensure(
+        offsets.part_offset >= min_part_offset,
+        BootError::FlashEncryptionFailed,
+    )?;
+    let mode = match crate::config::ACTIVE_BOOT_CONFIG.enc_release_mode {
+        crate::config::FlashEncReleaseMode::Disabled => {
+            crate::config::FlashEncReleaseMode::Development
+        }
+        configured => configured,
+    };
+    let params = crate::flash_enc::FlashEncMigrationParams {
+        boot_offset: offsets.boot_offset,
+        part_offset: offsets.part_offset,
+        mode,
+    };
+    crate::flash_enc::migrate_flash_encryption_idempotent_for_soc(
+        flash, efuse, wdt, log, layout, params,
+    )
 }
 
-/// Ensures flash encryption is active according to `policy`, migrating
-/// plaintext partitions in place when unencrypted.
+/// Ensures flash encryption is active according to `policy` at the default
+/// ESP32 offsets (`boot = 0x1000`, `part = 0x8000`).
+///
+/// Because `0x8000` leaves no room for two reserved `4 KiB` journal sectors
+/// below the partition table, first-boot migration while `FLASH_CRYPT_CNT` is
+/// even fails closed with [`BootError::FlashEncryptionFailed`]. Callers
+/// performing first-boot migration must place the partition table at or above
+/// `boot_offset + BOOTLOADER_REGION_SIZE + 0x2000` and use
+/// [`ensure_flash_encryption_at`] or
+/// [`crate::flash_enc::migrate_flash_encryption_idempotent_for_soc`].
 ///
 /// # Errors
-/// Returns [`BootError::FlashEncryptionFailed`] if eFuse or flash encryption
-/// operations fail.
+/// Returns [`BootError::FlashEncryptionFailed`] if non-journaled first-boot
+/// migration is requested, or if eFuse or flash encryption operations fail.
 pub fn ensure_flash_encryption<F: FlashIo, E: EfuseControl, W: WdtMmio, L: BootLogSink>(
     flash: &mut F,
     efuse: &mut E,
@@ -1677,38 +1524,11 @@ where
         part_offset
     };
     let effective_policy = effective_enc_policy(enc_policy);
-    if matches!(effective_policy, BootEncryptionPolicy::Disabled) {
-        if is_flash_encryption_enabled(efuse.read_flash_crypt_cnt()) {
-            emit_boot_log_cstr(log, BootLogLevel::Info, b"I: boot: flash enc on\0");
-            return Ok(FlashEncryptionStatus::AlreadyEncrypted);
-        }
-        return Ok(FlashEncryptionStatus::Disabled);
-    }
-    let min_journal_part_offset = boot_offset
-        .saturating_add(BOOTLOADER_REGION_SIZE)
-        .saturating_add(2 * FLASH_SECTOR_SIZE_U32);
-    if effective_part_offset >= min_journal_part_offset {
-        let mode = match crate::config::ACTIVE_BOOT_CONFIG.enc_release_mode {
-            crate::config::FlashEncReleaseMode::Disabled => {
-                crate::config::FlashEncReleaseMode::Development
-            }
-            configured => configured,
-        };
-        let params = crate::flash_enc::FlashEncMigrationParams {
-            boot_offset,
-            part_offset: effective_part_offset,
-            mode,
-        };
-        crate::flash_enc::migrate_flash_encryption_idempotent_for_soc(
-            flash, efuse, wdt, log, layout, params,
-        )
-    } else {
-        let offsets = FlashEncRegionOffsets {
-            boot_offset,
-            part_offset: effective_part_offset,
-        };
-        ensure_flash_encryption_at(flash, efuse, wdt, log, layout, offsets, effective_policy)
-    }
+    let offsets = FlashEncRegionOffsets {
+        boot_offset,
+        part_offset: effective_part_offset,
+    };
+    ensure_flash_encryption_at(flash, efuse, wdt, log, layout, offsets, effective_policy)
 }
 
 #[inline]
@@ -2265,7 +2085,7 @@ fn provision_sbv1_if_enabled(
         let boot_len = cfg
             .part_offset
             .saturating_sub(BOOTLOADER_FLASH_OFFSET)
-            .min(BOOTLOADER_REGION_SIZE);
+            .min(crate::rom_boundary::BOOTLOADER_REGION_SIZE);
         if crate::secure_boot_v1::ensure_secure_boot_v1_provisioned(
             flash, efuse, rng, wdt, boot_len,
         )
@@ -3145,6 +2965,31 @@ mod tests {
 
         fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
             validate_rom_write_bounds(offset, data.len(), self.chip_size)?;
+            if self.fail_writes {
+                return Err(FlashError::WriteFailed);
+            }
+            self.writes += 1;
+            self.last_write_offset = offset;
+            for (i, &b) in data.iter().enumerate() {
+                let curr = (offset as usize)
+                    .checked_add(i)
+                    .ok_or(FlashError::OutOfBounds)?;
+                let sec = (curr / FLASH_SECTOR_SIZE) as u32;
+                let sec_off = curr % FLASH_SECTOR_SIZE;
+                let buf = self.get_or_create_sector(sec);
+                buf[sec_off] &= b;
+            }
+            Ok(())
+        }
+
+        fn write_journal_sector(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+            crate::rom_boundary::validate_rom_write_bounds_with_floor(
+                offset,
+                data.len(),
+                self.chip_size,
+                BOOTLOADER_FLASH_OFFSET,
+                3,
+            )?;
             if self.fail_writes {
                 return Err(FlashError::WriteFailed);
             }
@@ -4928,15 +4773,17 @@ mod tests {
     #[test]
     fn first_boot_flash_encryption_migrates_in_power_loss_safe_order() {
         use crate::rom_boundary::{MockEfuse, EFUSE_FLASH_CRYPT_CONFIG_MAX};
-        let mut flash = SparseFlash::<32>::new();
-        // Write plaintext bootloader header at 0x1000.
-        flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9, 0x01, 0x02, 0x10]);
-        // Write partition table (with encrypted data partition) + factory app.
+
+        // Legacy 0x8000 partition table has no room for the two reserved
+        // journal sectors below part_offset and must fail closed without
+        // mutating flash or burning eFuses.
+        let mut legacy_flash = SparseFlash::<32>::new();
+        legacy_flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9, 0x01, 0x02, 0x10]);
         let mut enc_data_entry = [0u8; 32];
         enc_data_entry[0..2].copy_from_slice(&0x50AAu16.to_le_bytes());
         enc_data_entry[2] = crate::partitions::PART_TYPE_DATA;
         enc_data_entry[3] = 0x02; // nvs
-        enc_data_entry[4..8].copy_from_slice(&0x9000u32.to_le_bytes());
+        enc_data_entry[4..8].copy_from_slice(&0xB000u32.to_le_bytes());
         enc_data_entry[8..12].copy_from_slice(&0x1000u32.to_le_bytes());
         enc_data_entry[28..32]
             .copy_from_slice(&crate::partitions::PART_FLAG_ENCRYPTED.to_le_bytes());
@@ -4953,9 +4800,9 @@ mod tests {
         table[32..64].copy_from_slice(&app_entry);
         let md5_entry = crate::partitions::encode_md5_entry(&table[..64]);
         table[64..96].copy_from_slice(&md5_entry);
-        flash.write_raw(PARTITION_TABLE_OFFSET, &table);
-        flash.write_raw(0x9000, &[0x11, 0x22, 0x33, 0x44]);
-        flash.write_raw(0x1_0000, &[0xE9, 0x01, 0x02, 0x10]);
+        legacy_flash.write_raw(PARTITION_TABLE_OFFSET, &table);
+        legacy_flash.write_raw(0xB000, &[0x11, 0x22, 0x33, 0x44]);
+        legacy_flash.write_raw(0x1_0000, &[0xE9, 0x01, 0x02, 0x10]);
 
         let mut gpio = MockGpio::new();
         let mut wdt = MockWdt::new();
@@ -4970,13 +4817,12 @@ mod tests {
             gpio: &mut gpio,
             wdt: &mut wdt,
             clk: &mut clk,
-            flash: &mut flash,
+            flash: &mut legacy_flash,
             cache: &mut cache,
             ram: &mut ram,
             dport: &mut dport,
         };
-
-        let res = prepare_boot_image_with_encryption(
+        let legacy_res = prepare_boot_image_with_encryption(
             &mut hw,
             &mut efuse,
             &mut log,
@@ -4984,19 +4830,81 @@ mod tests {
             BootEncryptionPolicy::EnforceFirstBoot,
             &mut hooks,
         );
+        assert_eq!(legacy_res, Err(BootError::FlashEncryptionFailed));
+        assert_eq!(wdt.last_stage, BOOT_FAIL_FLASH_ENCRYPTION);
+        assert_eq!(efuse.burn_count, 0);
+        assert_eq!(efuse.flash_crypt_cnt, 0);
+        let mut legacy_hdr = [0u8; 4];
+        legacy_flash.read(0x1_0000, &mut legacy_hdr).unwrap();
+        assert_eq!(legacy_hdr, [0xE9, 0x01, 0x02, 0x10]);
+
+        // With part_offset = 0xA000 (reserving 0x8000 backup and 0x9000
+        // journal), first-boot migration succeeds via journaled staging and
+        // feeds the watchdog on every sector iteration.
+        const JOURNALED_PART_OFFSET: u32 = 0xA000;
+        let mut flash = SparseFlash::<32>::new();
+        flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9, 0x01, 0x02, 0x10]);
+        flash.write_raw(JOURNALED_PART_OFFSET, &table);
+        flash.write_raw(0xB000, &[0x11, 0x22, 0x33, 0x44]);
+        flash.write_raw(0x1_0000, &[0xE9, 0x01, 0x02, 0x10]);
+
+        let mut wdt2 = MockWdt::new();
+        let mut efuse2 = MockEfuse::new();
+        let mut rsa = crate::secure_boot::SoftwareRsa;
+        let mut ecdsa = RejectEcdsaP256;
+        let mut rtc = NoopRtcRetain;
+        let mut wake = BootWakeCtx {
+            rtc: &mut rtc,
+            reset_reason: RESET_REASON_POWERON,
+            skip_policy: crate::config::SkipValidatePolicy::Never,
+        };
+        let mut hw2 = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt2,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let mut sec = BootSecurityCtx {
+            efuse: &mut efuse2,
+            rsa: &mut rsa,
+            ecdsa: &mut ecdsa,
+            config: BootSecureConfig::DISABLED,
+        };
+        let opts = BootPlanOpts {
+            strap: BootStrapConfig::NONE,
+            enc_policy: BootEncryptionPolicy::EnforceFirstBoot,
+            part_opts: PartitionParseOpts {
+                table_offset: JOURNALED_PART_OFFSET,
+                ..PartitionParseOpts::default()
+            },
+            clocks: EarlyHwClocks::DEFAULT_ESP32,
+        };
+        let res =
+            prepare_boot_image_inner::<_, _, _, _, _, _, _, _, _, _, _, _, ALL_PROFILES_COMPILED>(
+                &mut hw2, &mut sec, &mut log, &mut wake, &opts,
+            );
         assert_eq!(res, Err(BootError::FlashEncryptionRebootRequired));
-        assert_eq!(efuse.flash_crypt_config, EFUSE_FLASH_CRYPT_CONFIG_MAX);
-        assert_eq!(efuse.flash_crypt_cnt, 0x01);
-        assert_eq!(efuse.burn_count, 2);
+        assert_eq!(efuse2.flash_crypt_config, EFUSE_FLASH_CRYPT_CONFIG_MAX);
+        assert_eq!(efuse2.flash_crypt_cnt, 0x01);
+        assert!(efuse2.burn_count >= 2);
+        // 16 factory + 1 NVS + 1 part table + 7 boot = 25 sectors (fed per sector).
+        assert!(
+            wdt2.feeds >= 50,
+            "expected per-sector WDT feeds >= 50, got {}",
+            wdt2.feeds
+        );
 
         // Verify bootloader, partition table, data, and app are no longer
         // plaintext on flash.
         let mut hdr = [0u8; 4];
         flash.read(BOOTLOADER_FLASH_OFFSET, &mut hdr).unwrap();
         assert_ne!(hdr[0], 0xE9);
-        flash.read(PARTITION_TABLE_OFFSET, &mut hdr).unwrap();
+        flash.read(JOURNALED_PART_OFFSET, &mut hdr).unwrap();
         assert_ne!(&hdr[0..2], &[0xAA, 0x50]);
-        flash.read(0x9000, &mut hdr).unwrap();
+        flash.read(0xB000, &mut hdr).unwrap();
         assert_ne!(hdr, [0x11, 0x22, 0x33, 0x44]);
         flash.read(0x1_0000, &mut hdr).unwrap();
         assert_ne!(hdr[0], 0xE9);
@@ -5005,6 +4913,7 @@ mod tests {
     #[test]
     fn interrupted_flash_encryption_resume_does_not_double_encrypt() {
         use crate::rom_boundary::MockEfuse;
+        const JOURNALED_PART_OFFSET: u32 = 0xA000;
         let mut flash = SparseFlash::<32>::new();
         flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9, 0x01, 0x02, 0x10]);
         // Simulate a partition table + factory app where the app was already
@@ -5016,16 +4925,22 @@ mod tests {
         app_entry[4..8].copy_from_slice(&0x1_0000u32.to_le_bytes());
         app_entry[8..12].copy_from_slice(&0x1_0000u32.to_le_bytes());
         let md5_entry = crate::partitions::encode_md5_entry(&app_entry);
-        flash.write_raw(PARTITION_TABLE_OFFSET, &app_entry);
-        flash.write_raw(PARTITION_TABLE_OFFSET + 32, &md5_entry);
+        flash.write_raw(JOURNALED_PART_OFFSET, &app_entry);
+        flash.write_raw(JOURNALED_PART_OFFSET + 32, &md5_entry);
         let pre_encrypted_app = [0x4C, 0x99, 0x3A, 0x7F];
         flash.write_raw(0x1_0000, &pre_encrypted_app);
 
-        let layout = crate::partitions::parse_partition_table(&mut flash).unwrap();
+        let opts = PartitionParseOpts {
+            table_offset: JOURNALED_PART_OFFSET,
+            ..PartitionParseOpts::default()
+        };
+        let layout = parse_partition_table_with_opts(&mut flash, opts).unwrap();
         let mut efuse = MockEfuse::new();
         let mut wdt = MockWdt::new();
         let mut log = CaptureBootLog::new();
-        let status = ensure_flash_encryption(
+
+        // Legacy 0x8000 default offset fails closed when unencrypted.
+        let legacy_err = ensure_flash_encryption(
             &mut flash,
             &mut efuse,
             &mut wdt,
@@ -5033,7 +4948,25 @@ mod tests {
             &layout,
             BootEncryptionPolicy::EnforceFirstBoot,
         )
-        .expect("resume migration");
+        .unwrap_err();
+        assert_eq!(legacy_err, BootError::FlashEncryptionFailed);
+        assert_eq!(efuse.flash_crypt_cnt, 0);
+
+        // Journaled offset succeeds without double-encrypting the app.
+        let offsets = FlashEncRegionOffsets {
+            boot_offset: BOOTLOADER_FLASH_OFFSET,
+            part_offset: JOURNALED_PART_OFFSET,
+        };
+        let status = ensure_flash_encryption_at(
+            &mut flash,
+            &mut efuse,
+            &mut wdt,
+            &mut log,
+            &layout,
+            offsets,
+            BootEncryptionPolicy::EnforceFirstBoot,
+        )
+        .expect("journaled resume migration");
         assert_eq!(status, FlashEncryptionStatus::MigratedAndRebootRequired);
         assert_eq!(efuse.flash_crypt_cnt, 0x01);
 
@@ -5591,7 +5524,8 @@ mod tests {
         use crate::rom_boundary::MockEfuse;
         let mut flash = SparseFlash::<16>::new();
         let boot_offset = 0x2000u32;
-        let part_offset = 0x9000u32;
+        let unreserved_part_offset = 0x9000u32;
+        let part_offset = 0xB000u32;
         let test_offset = 0x2_0000u32;
 
         let boot_plain = [0xE9u8, 0x01, 0x02, 0x20];
@@ -5628,6 +5562,25 @@ mod tests {
         let mut efuse = MockEfuse::new();
         let mut wdt = MockWdt::new();
         let mut log = CaptureBootLog::new();
+
+        // Offsets without two reserved journal sectors must fail closed.
+        let unreserved = FlashEncRegionOffsets {
+            boot_offset,
+            part_offset: unreserved_part_offset,
+        };
+        let err = ensure_flash_encryption_at(
+            &mut flash,
+            &mut efuse,
+            &mut wdt,
+            &mut log,
+            &layout,
+            unreserved,
+            BootEncryptionPolicy::EnforceFirstBoot,
+        )
+        .unwrap_err();
+        assert_eq!(err, BootError::FlashEncryptionFailed);
+        assert_eq!(efuse.flash_crypt_cnt, 0);
+
         let offsets = FlashEncRegionOffsets {
             boot_offset,
             part_offset,
@@ -5641,9 +5594,15 @@ mod tests {
             offsets,
             BootEncryptionPolicy::EnforceFirstBoot,
         )
-        .expect("custom offset fallback encryption succeeds");
+        .expect("journaled custom offset encryption succeeds");
         assert_eq!(status, FlashEncryptionStatus::MigratedAndRebootRequired);
         assert_eq!(efuse.flash_crypt_cnt, 0x01);
+        // 1 factory + 1 test + 1 part table + 7 boot = 10 sectors.
+        assert!(
+            wdt.feeds >= 20,
+            "expected >= 20 WDT feeds, got {}",
+            wdt.feeds
+        );
 
         let mut boot_after = [0u8; 4];
         flash.read(boot_offset, &mut boot_after).unwrap();

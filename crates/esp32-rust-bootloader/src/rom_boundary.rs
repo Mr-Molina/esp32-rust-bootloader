@@ -1675,6 +1675,40 @@ pub const fn encode_lockout_words_for_soc(
     [w0, w1, w2, w3, w4, w5]
 }
 
+/// Packs a Gen2+ eFuse block into the 11 little-endian programming words
+/// (`EFUSE_PGM_DATA0..7` followed by `EFUSE_PGM_CHECK_VALUE0..2`), matching
+/// ESP-IDF `efuse_hal_rs_calculate` and `espefuse.py`
+/// (`struct.unpack("<11I", rs.encode(data))`).
+///
+/// Block 0 uses repeat coding rather than `RS(44, 32)`, so its check-value
+/// words (`words[8..11]`) remain zero.
+///
+/// # Errors
+/// Returns [`FlashError::WriteFailed`] if `blk_num_mask` is zero or `blk_num`
+/// exceeds `blk_num_mask`.
+pub fn pack_gen2_efuse_program_words(
+    blk_num: u32,
+    blk_num_mask: u32,
+    data_32b: &[u8; 32],
+) -> Result<[u32; 11], FlashError> {
+    crate::soc::ensure(blk_num_mask != 0, FlashError::WriteFailed)?;
+    crate::soc::ensure(blk_num <= blk_num_mask, FlashError::WriteFailed)?;
+    let mut codeword = [0u8; 44];
+    codeword[..32].copy_from_slice(data_32b);
+    if blk_num != 0 {
+        let mut parity = [0u8; 12];
+        crate::efuse_ecc::encode_efuse_rs_44_32(data_32b, &mut parity);
+        codeword[32..44].copy_from_slice(&parity);
+    }
+    let mut words = [0u32; 11];
+    for (idx, chunk) in codeword.as_chunks::<4>().0.iter().enumerate() {
+        if let Some(slot) = words.get_mut(idx) {
+            *slot = u32::from_le_bytes(*chunk);
+        }
+    }
+    Ok(words)
+}
+
 const fn soc_mmu_aperture_end(vaddr: u32, soc: &crate::soc::SocProfile) -> Result<u64, FlashError> {
     let (d_start, d_end, i_start, i_end) = if matches!(soc.family, crate::soc::SocFamily::Esp32) {
         (
@@ -4816,20 +4850,11 @@ impl RomEfuse {
 
     fn program_gen2_block(blk_num: u32, data_32b: &[u8; 32]) -> Result<(), FlashError> {
         let layout = efuse_layout_for_soc(crate::soc::ACTIVE_SOC.family);
-        crate::soc::ensure(layout.blk_num_mask != 0, FlashError::WriteFailed)?;
-        crate::soc::ensure(blk_num <= layout.blk_num_mask, FlashError::WriteFailed)?;
-        let mut parity = [0u8; 12];
-        crate::efuse_ecc::encode_efuse_rs_44_32(data_32b, &mut parity);
-        for (idx, chunk) in data_32b.as_chunks::<4>().0.iter().enumerate() {
-            Self::write_reg((idx as u32) * 4, u32::from_le_bytes(*chunk));
-        }
-        for (idx, chunk) in parity.as_chunks::<4>().0.iter().enumerate() {
-            let val = if blk_num == 0 {
-                0
-            } else {
-                u32::from_le_bytes(*chunk)
-            };
-            Self::write_reg(0x20 + (idx as u32) * 4, val);
+        let words = pack_gen2_efuse_program_words(blk_num, layout.blk_num_mask, data_32b)?;
+        crate::soc::ensure(layout.cmd_off > 0, FlashError::WriteFailed)?;
+        crate::soc::ensure(layout.conf_off > 0, FlashError::WriteFailed)?;
+        for (idx, &val) in words.iter().enumerate() {
+            Self::write_reg((idx as u32) * 4, val);
         }
         Self::trigger_program_and_refresh(blk_num)
     }
@@ -6389,6 +6414,85 @@ mod tests {
         assert_eq!(
             validate_rom_write_bounds_with_floor(0, 192, 4 * 1024 * 1024, 0, 3),
             Ok(())
+        );
+    }
+
+    #[test]
+    fn gen2_efuse_program_words_match_espefuse_rs_register_order() {
+        use crate::soc::SocFamily;
+
+        let s3 = efuse_layout_for_soc(SocFamily::Esp32S3);
+        let esp32 = efuse_layout_for_soc(SocFamily::Esp32);
+
+        let mut iota = [0u8; 32];
+        for (idx, slot) in iota.iter_mut().enumerate() {
+            *slot = idx as u8;
+        }
+
+        // Non-zero block (e.g. KEY0 = BLK4) packs data in PGM_DATA0..7 and
+        // RS(44, 32) parity in PGM_CHECK_VALUE0..2 in little-endian u32 order.
+        let words = pack_gen2_efuse_program_words(4, s3.blk_num_mask, &iota).unwrap();
+        assert_eq!(
+            words,
+            [
+                0x0302_0100,
+                0x0706_0504,
+                0x0B0A_0908,
+                0x0F0E_0D0C,
+                0x1312_1110,
+                0x1716_1514,
+                0x1B1A_1918,
+                0x1F1E_1D1C,
+                0x0D47_4CA0,
+                0x03B2_FC3F,
+                0x13F4_E9DA,
+            ]
+        );
+
+        // Re-serializing the 11 programmed register words back to 44 LE bytes
+        // must evaluate to zero at all 12 RS roots (2^0..2^11) in GF(2^8, 0x11D).
+        let mut codeword = [0u8; 44];
+        for (idx, word) in words.iter().enumerate() {
+            codeword[idx * 4..idx * 4 + 4].copy_from_slice(&word.to_le_bytes());
+        }
+        let gf_mul = |mut a: u8, mut b: u8| -> u8 {
+            let mut prod = 0u8;
+            for _ in 0..8 {
+                if (b & 1) != 0 {
+                    prod ^= a;
+                }
+                let hi = a & 0x80;
+                a <<= 1;
+                if hi != 0 {
+                    a ^= 0x1D;
+                }
+                b >>= 1;
+            }
+            prod
+        };
+        let mut root = 1u8;
+        for _ in 0..12 {
+            let mut acc = 0u8;
+            for &byte in &codeword {
+                acc = gf_mul(acc, root) ^ byte;
+            }
+            assert_eq!(acc, 0);
+            root = gf_mul(root, 2);
+        }
+
+        // Block 0 uses repeat coding and must zero PGM_CHECK_VALUE0..2.
+        let blk0 = pack_gen2_efuse_program_words(0, s3.blk_num_mask, &iota).unwrap();
+        assert_eq!(&blk0[..8], &words[..8]);
+        assert_eq!(&blk0[8..11], &[0u32; 3]);
+
+        // Reject Gen1 (blk_num_mask == 0) and out-of-range block numbers.
+        assert_eq!(
+            pack_gen2_efuse_program_words(1, esp32.blk_num_mask, &iota),
+            Err(FlashError::WriteFailed)
+        );
+        assert_eq!(
+            pack_gen2_efuse_program_words(s3.blk_num_mask + 1, s3.blk_num_mask, &iota),
+            Err(FlashError::WriteFailed)
         );
     }
 }
