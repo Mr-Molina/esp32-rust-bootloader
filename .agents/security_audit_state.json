@@ -16,16 +16,16 @@
       "status": "completed",
       "findings_count": 0,
       "exit_code": 0,
-      "stdout_preview": "{\"database\":{\"advisory-count\":1650,\"last-commit\":\"e38d1f9528843c0beafa140dfd9f646e74728dec\",\"last-updated\":\"2026-12-14T17:45:40-07:00\"},\"lockfile\":{\"dependency-count\":2},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{}}\n",
+      "stdout_preview": "{\"database\":{\"advisory-count\":1651,\"last-commit\":\"e6a4960f44887d97ef7978baf51dbfcb12c89ef2\",\"last-updated\":\"2026-12-15T20:07:30+01:00\"},\"lockfile\":{\"dependency-count\":2},\"settings\":{\"target_arch\":[],\"target_os\":[],\"severity\":null,\"ignore\":[],\"informational_warnings\":[\"unmaintained\",\"unsound\",\"notice\"]},\"vulnerabilities\":{\"found\":false,\"count\":0,\"list\":[]},\"warnings\":{}}\n",
       "stderr_preview": ""
     }
   },
   "total_findings": 0,
   "scanner_errors": {},
-  "timestamp": 1797347672.2146971,
-  "scanned_at": "2026-12-15T15:14:32.214699+00:00",
+  "timestamp": 1797372875.9307606,
+  "scanned_at": "2026-12-15T22:14:35.930763+00:00",
   "status": "success",
-  "manifest_hash": "e6aa83512d79bef5480d8d004d0129749b9a0747d203f46b9512f330a5427557",
+  "manifest_hash": "436c4a18180b4f1523cfb92cc9b355e10b1d00cd15e044b340957ddeed56ad95",
   "manifest_hash_persisted": "S:\\Github\\esp32-rust-bootloader\\.agents\\.manifest_hash",
   "workspace_marked_scanned": true
 }
