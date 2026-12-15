@@ -1009,7 +1009,7 @@ pub fn uart0_clkdiv_for_115200(apb_hz: u32) -> u32 {
 
 /// Polls `UART0_STATUS_REG` until the TX FIFO and transmitter FSM report idle.
 ///
-/// Bounded to [`UART0_TX_DRAIN_MAX_POLLS`] iterations to avoid infinite hangs.
+/// Bounded to `UART0_TX_DRAIN_MAX_POLLS` iterations to avoid infinite hangs.
 #[must_use]
 pub fn drain_uart0_tx_mmio<M: ClockMmio>(mmio: &M) -> bool {
     let mut i = 0;
