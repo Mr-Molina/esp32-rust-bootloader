@@ -4934,12 +4934,9 @@ impl RomEfuse {
         )?;
         crate::soc::ensure(!words.is_empty(), FlashError::WriteFailed)?;
         validate_esp32_wdata_bank(wdata_off, words.len())?;
-        burn_esp32_efuse_block_words_with(
-            wdata_off,
-            words,
-            |off, val| Self::write_reg(off, val),
-            || Self::trigger_program_and_refresh(0),
-        )
+        burn_esp32_efuse_block_words_with(wdata_off, words, Self::write_reg, || {
+            Self::trigger_program_and_refresh(0)
+        })
     }
 
     fn burn_esp32_single_word(

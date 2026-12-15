@@ -1650,6 +1650,7 @@ fn measure_xtal_cycles_100<K: ClockMmio>(clk: &mut K) -> Result<u32, ClockError>
     const RTC_CALI_RDY: u32 = 1 << 15;
     const MAX_POLLS: u32 = 100_000;
 
+    clk.write_u32(ClockWriteReg::Timg0RtcCaliCfg, CAL_CYCLES << 16);
     clk.write_u32(
         ClockWriteReg::Timg0RtcCaliCfg,
         (CAL_CYCLES << 16) | RTC_CALI_START,

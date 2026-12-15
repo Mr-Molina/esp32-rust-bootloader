@@ -2456,7 +2456,7 @@ pub fn run_bootloader_with_hooks<H: BoardInitHooks>(hooks: &mut H) -> ! {
             emit_boot_log_cstr(&mut log, BootLogLevel::Warn, b"W: boot: clk fallback\0");
             EarlyHwClocks {
                 xtal_mhz: 40,
-                apb_mhz: APB_MHZ,
+                apb_mhz: 40,
                 slow_clk_hz: RTC_SLOW_CLK_RC_HZ,
             }
         }
