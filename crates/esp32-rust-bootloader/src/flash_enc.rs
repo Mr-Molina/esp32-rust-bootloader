@@ -856,6 +856,16 @@ fn encrypt_span_with_cursor<F: FlashIo, W: WdtMmio>(
     let Some(start_sector) = resolve_span_start_sector(flash, req, cursor)? else {
         return Ok(());
     };
+    ensure(
+        start_sector <= total_sectors,
+        BootError::FlashEncryptionFailed,
+    )?;
+    if cursor.resume.is_some_and(|rp| rp.pending_intent) {
+        ensure(
+            start_sector < total_sectors,
+            BootError::FlashEncryptionFailed,
+        )?;
+    }
     for sec_idx in 0..MAX_SECTORS_PER_SPAN {
         if sec_idx >= total_sectors {
             break;
@@ -1056,6 +1066,11 @@ pub fn migrate_flash_encryption_idempotent_for_soc<
     validate_cursor_sectors(&cursor)?;
     encrypt_layout_partitions(flash, wdt, layout, &mut cursor, &mut sector_buf)?;
     encrypt_boot_and_part_table(flash, wdt, params.part_offset, &mut cursor, &mut sector_buf)?;
+    ensure(cursor.past_resume, BootError::FlashEncryptionFailed)?;
+    ensure(
+        cursor.resume.is_none_or(|rp| !rp.pending_intent),
+        BootError::FlashEncryptionFailed,
+    )?;
 
     rtc_wdt_feed(wdt);
     flash
@@ -2162,5 +2177,157 @@ mod tests {
         flash.verify_decrypted_pattern(factory.offset, 132, 0xE9, false, Some(142));
         flash.verify_decrypted_pattern(data.offset, 6, 0x55, false, None);
         flash.verify_decrypted_pattern(otadata.offset, 2, 0x77, false, None);
+    }
+
+    fn seed_single_journal_entry(
+        flash: &mut FaultInjectFlash<64>,
+        journal_offset: u32,
+        entry: EncJournalEntry,
+    ) {
+        let hdr = encode_journal_gen_header(1).unwrap();
+        flash.write_raw(journal_offset, &hdr);
+        flash.write_raw(journal_offset + 16, &entry.to_bytes());
+    }
+
+    #[test]
+    fn unmatched_journal_resume_point_fails_closed_without_burning_efuse() {
+        const PART_OFFSET: u32 = 0xD000;
+        const JOURNAL_OFFSET: u32 = PART_OFFSET - 0x1000;
+        const FACTORY_OFFSET: u32 = 0x1_0000;
+
+        let mut flash = FaultInjectFlash::<64>::new(None);
+        flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9u8; 64]);
+        flash.write_raw(PART_OFFSET, &[0xAAu8, 0x50]);
+        flash.write_raw(FACTORY_OFFSET, &[0xE9u8; 64]);
+        seed_single_journal_entry(
+            &mut flash,
+            JOURNAL_OFFSET,
+            EncJournalEntry::new(0x3_0000, 1),
+        );
+
+        let mut layout = PartitionLayout::empty();
+        layout.factory = Some(PartitionSpan {
+            offset: FACTORY_OFFSET,
+            size: 0x2000,
+        });
+
+        let mut efuse = MockEfuse::new();
+        let mut wdt = NoopWdt;
+        let mut log = NoopLog;
+        let params = FlashEncMigrationParams {
+            boot_offset: BOOTLOADER_FLASH_OFFSET,
+            part_offset: PART_OFFSET,
+            mode: FlashEncReleaseMode::Release,
+        };
+
+        let err = migrate_flash_encryption_idempotent_for_soc(
+            &mut flash, &mut efuse, &mut wdt, &mut log, &layout, params,
+        )
+        .unwrap_err();
+        assert_eq!(err, BootError::FlashEncryptionFailed);
+        assert_eq!(efuse.read_flash_crypt_cnt(), 0);
+        assert_eq!(efuse.recorded_lockouts.bits, 0);
+        assert_eq!(flash.encrypted_write_count, 0);
+        assert!(flash.boot_sector_encrypt_counts.iter().all(|&c| c == 0));
+        let mut hdr = [0u8; 4];
+        flash.read_raw_ciphertext(JOURNAL_OFFSET, &mut hdr).unwrap();
+        assert_eq!(hdr, ENC_JOURNAL_GEN_MAGIC.to_le_bytes());
+    }
+
+    #[test]
+    fn out_of_bounds_journal_resume_point_fails_closed_without_burning_efuse() {
+        const PART_OFFSET: u32 = 0xD000;
+        const JOURNAL_OFFSET: u32 = PART_OFFSET - 0x1000;
+        const FACTORY_OFFSET: u32 = 0x1_0000;
+        const FACTORY_SECTORS: u32 = 2;
+
+        let oob_entries = [
+            EncJournalEntry::new(FACTORY_OFFSET, FACTORY_SECTORS + 1),
+            EncJournalEntry::new_intent(FACTORY_OFFSET, FACTORY_SECTORS),
+            EncJournalEntry::new_intent(FACTORY_OFFSET, FACTORY_SECTORS + 2),
+        ];
+
+        for entry in oob_entries {
+            let mut flash = FaultInjectFlash::<64>::new(None);
+            flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9u8; 64]);
+            flash.write_raw(PART_OFFSET, &[0xAAu8, 0x50]);
+            flash.write_raw(FACTORY_OFFSET, &[0xE9u8; 64]);
+            seed_single_journal_entry(&mut flash, JOURNAL_OFFSET, entry);
+
+            let mut layout = PartitionLayout::empty();
+            layout.factory = Some(PartitionSpan {
+                offset: FACTORY_OFFSET,
+                size: FACTORY_SECTORS * FLASH_SECTOR_SIZE_U32,
+            });
+
+            let mut efuse = MockEfuse::new();
+            let mut wdt = NoopWdt;
+            let mut log = NoopLog;
+            let params = FlashEncMigrationParams {
+                boot_offset: BOOTLOADER_FLASH_OFFSET,
+                part_offset: PART_OFFSET,
+                mode: FlashEncReleaseMode::Release,
+            };
+
+            let err = migrate_flash_encryption_idempotent_for_soc(
+                &mut flash, &mut efuse, &mut wdt, &mut log, &layout, params,
+            )
+            .unwrap_err();
+            assert_eq!(err, BootError::FlashEncryptionFailed);
+            assert_eq!(efuse.read_flash_crypt_cnt(), 0);
+            assert_eq!(efuse.recorded_lockouts.bits, 0);
+            assert_eq!(flash.encrypted_write_count, 0);
+            assert!(flash.boot_sector_encrypt_counts.iter().all(|&c| c == 0));
+            let mut hdr = [0u8; 4];
+            flash.read_raw_ciphertext(JOURNAL_OFFSET, &mut hdr).unwrap();
+            assert_eq!(hdr, ENC_JOURNAL_GEN_MAGIC.to_le_bytes());
+        }
+    }
+
+    #[test]
+    fn commit_at_exact_span_end_resumes_next_span_and_completes() {
+        const PART_OFFSET: u32 = 0xD000;
+        const JOURNAL_OFFSET: u32 = PART_OFFSET - 0x1000;
+        const FACTORY_OFFSET: u32 = 0x1_0000;
+        const FACTORY_SECTORS: u32 = 2;
+
+        let mut flash = FaultInjectFlash::<64>::new(None);
+        flash.write_raw(BOOTLOADER_FLASH_OFFSET, &[0xE9u8; 64]);
+        flash.write_raw(PART_OFFSET, &[0xAAu8, 0x50]);
+        flash.write_raw(FACTORY_OFFSET, &[0xE9u8; 64]);
+        seed_single_journal_entry(
+            &mut flash,
+            JOURNAL_OFFSET,
+            EncJournalEntry::new(FACTORY_OFFSET, FACTORY_SECTORS),
+        );
+
+        let mut layout = PartitionLayout::empty();
+        layout.factory = Some(PartitionSpan {
+            offset: FACTORY_OFFSET,
+            size: FACTORY_SECTORS * FLASH_SECTOR_SIZE_U32,
+        });
+
+        let mut efuse = MockEfuse::new();
+        let mut wdt = NoopWdt;
+        let mut log = NoopLog;
+        let params = FlashEncMigrationParams {
+            boot_offset: BOOTLOADER_FLASH_OFFSET,
+            part_offset: PART_OFFSET,
+            mode: FlashEncReleaseMode::Release,
+        };
+
+        let status = migrate_flash_encryption_idempotent_for_soc(
+            &mut flash, &mut efuse, &mut wdt, &mut log, &layout, params,
+        )
+        .unwrap();
+        assert_eq!(status, FlashEncryptionStatus::MigratedAndRebootRequired);
+        assert_eq!(flash.encrypted_write_count, 0);
+        assert_eq!(
+            flash.boot_sector_encrypt_counts[(PART_OFFSET / 0x1000) as usize],
+            1
+        );
+        assert!(crate::rom_boundary::is_flash_encryption_enabled(
+            efuse.read_flash_crypt_cnt()
+        ));
     }
 }

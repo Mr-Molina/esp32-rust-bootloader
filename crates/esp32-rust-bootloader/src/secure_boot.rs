@@ -492,7 +492,7 @@ pub trait RsaModExp {
     /// # Errors
     ///
     /// Returns [`SecureBootError::SignatureInvalid`] if `e == 0`, `n` is even,
-    /// or hardware RSA execution times out.
+    /// `sig >= n`, `out >= n`, or hardware RSA execution times out.
     fn modexp_3072(
         &mut self,
         sig: &[u32; RSA3072_WORDS],
@@ -642,6 +642,7 @@ impl RsaModExp for SoftwareRsa {
         out: &mut [u32; RSA3072_WORDS],
     ) -> Result<(), SecureBootError> {
         crate::soc::ensure(e != 0 && (n[0] & 1) != 0, SecureBootError::SignatureInvalid)?;
+        crate::soc::ensure(!Self::gte(sig, n), SecureBootError::SignatureInvalid)?;
         let mut one = [0u32; RSA3072_WORDS];
         one[0] = 1;
 
@@ -663,7 +664,7 @@ impl RsaModExp for SoftwareRsa {
         }
 
         Self::mont_mul(&acc, &one, n, m_dash, out);
-        crate::soc::ensure(Self::gte(n, out), SecureBootError::SignatureInvalid)?;
+        crate::soc::ensure(!Self::gte(out, n), SecureBootError::SignatureInvalid)?;
         Ok(())
     }
 }
@@ -940,6 +941,7 @@ impl RsaModExp for RomRsa {
         out: &mut [u32; RSA3072_WORDS],
     ) -> Result<(), SecureBootError> {
         crate::soc::ensure(e != 0 && (n[0] & 1) != 0, SecureBootError::SignatureInvalid)?;
+        crate::soc::ensure(!SoftwareRsa::gte(sig, n), SecureBootError::SignatureInvalid)?;
         let layout = rsa_hw_layout_for_soc(&crate::soc::ACTIVE_SOC)
             .ok_or(SecureBootError::SignatureInvalid)?;
         crate::soc::ensure(
@@ -953,12 +955,15 @@ impl RsaModExp for RomRsa {
         // modular exponentiation requires volatile MMIO to clock and RSA RAM.
         // SAFETY: `layout` is derived from `rsa_hw_layout_for_soc(&ACTIVE_SOC)`
         // with verified non-zero 4-byte-aligned addresses.
-        unsafe {
+        let run_res = unsafe {
             Self::power_on_and_wait_clean(&layout)?;
-            let run_res = Self::load_operands_and_run(&layout, sig, n, r_inv, m_dash, e, out);
+            let res = Self::load_operands_and_run(&layout, sig, n, r_inv, m_dash, e, out);
             Self::power_down_if_supported(&layout);
-            run_res
-        }
+            res
+        };
+        run_res?;
+        crate::soc::ensure(!SoftwareRsa::gte(out, n), SecureBootError::SignatureInvalid)?;
+        Ok(())
     }
 }
 
@@ -996,6 +1001,10 @@ pub fn verify_rsa3072_pss_sha256<R: RsaModExp>(
     signature: &[u32; RSA3072_WORDS],
     digest: &[u8; 32],
 ) -> Result<(), SecureBootError> {
+    crate::soc::ensure(
+        !SoftwareRsa::gte(signature, &pubkey.n),
+        SecureBootError::SignatureInvalid,
+    )?;
     let mut em_words = [0u32; RSA3072_WORDS];
     rsa.modexp_3072(
         signature,
@@ -3040,5 +3049,97 @@ mod tests {
             read_app_secure_version(&mut fail_flash, part_offset, 0x1000),
             Err(SecureBootError::Flash(FlashError::ReadFailed))
         );
+    }
+
+    fn add_3072_words(
+        a: &[u32; RSA3072_WORDS],
+        b: &[u32; RSA3072_WORDS],
+    ) -> ([u32; RSA3072_WORDS], u64) {
+        let mut sum = [0u32; RSA3072_WORDS];
+        let mut carry = 0u64;
+        for (idx, dst) in sum.iter_mut().enumerate() {
+            let total = u64::from(a[idx]) + u64::from(b[idx]) + carry;
+            *dst = (total & 0xFFFF_FFFF) as u32;
+            carry = total >> 32;
+        }
+        (sum, carry)
+    }
+
+    #[test]
+    fn rsa3072_rsavp1_rejects_non_canonical_signature_ge_n_and_checks_strict_lt_n() {
+        let block = parse_v2_sig_block(&RSA3072_KAT_BLOCK).expect("valid KAT block");
+        let digest = block.image_digest;
+        let mut rsa = SoftwareRsa;
+        assert_eq!(
+            verify_rsa3072_pss_sha256(&mut rsa, &block.pubkey, &block.signature, &digest),
+            Ok(())
+        );
+
+        // Malleable signature s' = s + n (same residue mod n) must be rejected.
+        let (malleable_sig, carry) = add_3072_words(&block.signature, &block.pubkey.n);
+        assert_eq!(carry, 0);
+        assert!(SoftwareRsa::gte(&malleable_sig, &block.pubkey.n));
+        let mut out = [0u32; RSA3072_WORDS];
+        assert_eq!(
+            rsa.modexp_3072(
+                &malleable_sig,
+                &block.pubkey.n,
+                &block.pubkey.r_inv,
+                block.pubkey.m_dash,
+                block.pubkey.e,
+                &mut out,
+            ),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        assert_eq!(
+            verify_rsa3072_pss_sha256(&mut rsa, &block.pubkey, &malleable_sig, &digest),
+            Err(SecureBootError::SignatureInvalid)
+        );
+
+        // Boundary sig == n must be rejected.
+        assert_eq!(
+            rsa.modexp_3072(
+                &block.pubkey.n,
+                &block.pubkey.n,
+                &block.pubkey.r_inv,
+                block.pubkey.m_dash,
+                block.pubkey.e,
+                &mut out,
+            ),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        assert_eq!(
+            verify_rsa3072_pss_sha256(&mut rsa, &block.pubkey, &block.pubkey.n, &digest),
+            Err(SecureBootError::SignatureInvalid)
+        );
+
+        // verify_rsa3072_pss_sha256 must reject sig >= n before calling RsaModExp.
+        struct RejectIfCalledRsa {
+            called: bool,
+        }
+        impl RsaModExp for RejectIfCalledRsa {
+            fn modexp_3072(
+                &mut self,
+                _sig: &[u32; RSA3072_WORDS],
+                _n: &[u32; RSA3072_WORDS],
+                _r_inv: &[u32; RSA3072_WORDS],
+                _m_dash: u32,
+                _e: u32,
+                _out: &mut [u32; RSA3072_WORDS],
+            ) -> Result<(), SecureBootError> {
+                self.called = true;
+                Ok(())
+            }
+        }
+        let mut spy_rsa = RejectIfCalledRsa { called: false };
+        assert_eq!(
+            verify_rsa3072_pss_sha256(&mut spy_rsa, &block.pubkey, &malleable_sig, &digest),
+            Err(SecureBootError::SignatureInvalid)
+        );
+        assert!(!spy_rsa.called);
+
+        // Strict out < n predicate (!SoftwareRsa::gte(out, n)) rejects out == n.
+        assert!(SoftwareRsa::gte(&block.pubkey.n, &block.pubkey.n));
+        assert!(!SoftwareRsa::gte(&out, &block.pubkey.n) || out == [0u32; RSA3072_WORDS]);
     }
 }

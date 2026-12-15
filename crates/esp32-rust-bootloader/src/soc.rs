@@ -794,6 +794,20 @@ pub const ACTIVE_SOC: SocProfile = select_active_soc();
 
 include!(concat!(env!("OUT_DIR"), "/active_hal.rs"));
 
+const fn active_soc_matches_build_target(active: SocFamily, expected: Option<SocFamily>) -> bool {
+    match expected {
+        Some(target_family) => (active as u8) == (target_family as u8),
+        None => true,
+    }
+}
+
+const _: usize = 1 / if active_soc_matches_build_target(ACTIVE_SOC.family, BUILD_TARGET_SOC_FAMILY)
+{
+    1
+} else {
+    0
+};
+
 impl SocProfile {
     /// Returns the ESP-IDF `chip_id` header value for this `SoC`.
     #[must_use]
@@ -1044,12 +1058,35 @@ fn validate_soc_ram_windows(profile: &SocProfile) -> Result<(), &'static str> {
     Ok(())
 }
 
+fn validate_soc_identity(profile: &SocProfile) -> Result<(), &'static str> {
+    let canonical = profile_for(profile.family);
+    ensure(profile.arch == canonical.arch, "SoC arch mismatches family")?;
+    ensure(
+        profile.target_triple == canonical.target_triple,
+        "SoC target_triple mismatches family",
+    )?;
+    ensure(
+        profile.hal_gen == canonical.hal_gen,
+        "SoC hal_gen mismatches family",
+    )?;
+    ensure(
+        profile.bootloader_flash_offset == canonical.bootloader_flash_offset,
+        "SoC bootloader_flash_offset mismatches family",
+    )?;
+    ensure(
+        profile.chip_id == canonical.chip_id,
+        "SoC chip_id mismatches family",
+    )?;
+    Ok(())
+}
+
 /// Validates runtime invariants of a [`SocProfile`].
 ///
 /// # Errors
 /// Returns a static diagnostic string if SRAM alignment, window bounds, or
 /// peripheral base addresses violate invariants.
 pub fn validate_soc_profile(profile: &SocProfile) -> Result<(), &'static str> {
+    validate_soc_identity(profile)?;
     validate_soc_ram_windows(profile)?;
     ensure(
         profile.drom0_start < profile.drom0_end,
@@ -1346,6 +1383,61 @@ mod tests {
         assert_eq!(
             super::validate_soc_profile(&s3_boot_self_alias),
             Err("split-bus iram_seg aliases bootloader data or ROM RAM")
+        );
+    }
+
+    #[test]
+    fn active_soc_matches_build_target_and_identity_validation() {
+        assert!(super::active_soc_matches_build_target(
+            SocFamily::Esp32,
+            None
+        ));
+        assert!(super::active_soc_matches_build_target(
+            SocFamily::Esp32S3,
+            Some(SocFamily::Esp32S3)
+        ));
+        assert!(!super::active_soc_matches_build_target(
+            SocFamily::Esp32,
+            Some(SocFamily::Esp32S3)
+        ));
+        assert!(!super::active_soc_matches_build_target(
+            SocFamily::Esp32C3,
+            Some(SocFamily::Esp32C6)
+        ));
+
+        let mut bad_arch = ESP32S3_PROFILE;
+        bad_arch.arch = ArchKind::RiscV;
+        assert_eq!(
+            super::validate_soc_profile(&bad_arch),
+            Err("SoC arch mismatches family")
+        );
+
+        let mut bad_triple = ESP32C3_PROFILE;
+        bad_triple.target_triple = "riscv32imac-unknown-none-elf";
+        assert_eq!(
+            super::validate_soc_profile(&bad_triple),
+            Err("SoC target_triple mismatches family")
+        );
+
+        let mut bad_hal = ESP32S3_PROFILE;
+        bad_hal.hal_gen = super::HalGeneration::Gen1Esp32;
+        assert_eq!(
+            super::validate_soc_profile(&bad_hal),
+            Err("SoC hal_gen mismatches family")
+        );
+
+        let mut bad_offset = ESP32S3_PROFILE;
+        bad_offset.bootloader_flash_offset = 0x1000;
+        assert_eq!(
+            super::validate_soc_profile(&bad_offset),
+            Err("SoC bootloader_flash_offset mismatches family")
+        );
+
+        let mut bad_chip = ESP32S3_PROFILE;
+        bad_chip.chip_id = 0x0000;
+        assert_eq!(
+            super::validate_soc_profile(&bad_chip),
+            Err("SoC chip_id mismatches family")
         );
     }
 }

@@ -706,7 +706,22 @@ struct ParsedBootEnv {
 #[derive(Debug, PartialEq, Eq)]
 enum BuildError {
     MissingTarget,
-    UnsupportedXtensaTarget(String),
+    UnsupportedTarget {
+        arch: String,
+        triple: String,
+    },
+    MultipleSocFeatures(usize),
+    SocFeatureTargetMismatch {
+        feature: &'static str,
+        expected_arch: &'static str,
+        expected_triple: &'static str,
+        actual_arch: String,
+        actual_triple: String,
+    },
+    MissingSocFeatureForTarget {
+        triple: String,
+        required_feature: &'static str,
+    },
     MissingOutDir,
     InvalidOutDir,
     WritableIramSeg,
@@ -717,18 +732,54 @@ enum BuildError {
     MissingCommentSection,
     InvalidRomSymbols,
     InvalidBootEnv(String),
-    WriteLinkerScript { path: PathBuf, detail: String },
+    WriteLinkerScript {
+        path: PathBuf,
+        detail: String,
+    },
+}
+
+fn fmt_target_error(err: &BuildError, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match err {
+        BuildError::MissingTarget => write!(f, "TARGET environment variable is not set"),
+        BuildError::UnsupportedTarget { arch, triple } => {
+            write!(f, "unsupported target '{triple}' for arch '{arch}'")
+        }
+        BuildError::MultipleSocFeatures(count) => write!(
+            f,
+            "selected {count} SoC features; select at most one of esp32, esp32s2, esp32s3, \
+             esp32c2, esp32c3, esp32c5, esp32c6, esp32h2, esp32p4"
+        ),
+        BuildError::SocFeatureTargetMismatch {
+            feature,
+            expected_arch,
+            expected_triple,
+            actual_arch,
+            actual_triple,
+        } => write!(
+            f,
+            "SoC feature '{feature}' requires arch '{expected_arch}' and triple \
+             '{expected_triple}', got arch '{actual_arch}' and triple '{actual_triple}'"
+        ),
+        BuildError::MissingSocFeatureForTarget {
+            triple,
+            required_feature,
+        } => write!(
+            f,
+            "target '{triple}' requires explicit SoC feature '{required_feature}' so linker, \
+             HAL, and ACTIVE_SOC profiles match"
+        ),
+        _ => Ok(()),
+    }
 }
 
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::MissingTarget => write!(f, "TARGET environment variable is not set"),
-            Self::UnsupportedXtensaTarget(triple) => write!(
-                f,
-                "unsupported Xtensa target '{triple}'; ESP32 Mask ROM linker script only \
-                 supports '{SUPPORTED_XTENSA_TARGET}'"
-            ),
+            Self::MissingTarget
+            | Self::UnsupportedTarget { .. }
+            | Self::MultipleSocFeatures(_)
+            | Self::SocFeatureTargetMismatch { .. }
+            | Self::MissingSocFeatureForTarget { .. } => fmt_target_error(self, f),
             Self::MissingOutDir => write!(f, "OUT_DIR environment variable is not set"),
             Self::InvalidOutDir => write!(
                 f,
@@ -737,7 +788,8 @@ impl fmt::Display for BuildError {
             Self::WritableIramSeg => write!(f, "iram_seg must be read/execute-only (RX), not RWX"),
             Self::UnboundedDramSeg => write!(
                 f,
-                "dram_seg must sit above _stack_top with checked non-overlapping bounds inside bootloader DRAM"
+                "dram_seg must sit above _stack_top with checked non-overlapping bounds inside \
+                 bootloader DRAM"
             ),
             Self::InvalidDramSectionOrder => write!(
                 f,
@@ -745,7 +797,8 @@ impl fmt::Display for BuildError {
             ),
             Self::MissingDramFloorAssert => write!(
                 f,
-                "linker script is missing reserved DRAM floor, stack floor, or section order asserts"
+                "linker script is missing reserved DRAM floor, stack floor, or section order \
+                 asserts"
             ),
             Self::MissingStackBoundAssert => {
                 write!(f, "linker script is missing bootloader stack bound asserts")
@@ -777,19 +830,115 @@ fn ensure(condition: bool, error: BuildError) -> Result<(), BuildError> {
     }
 }
 
+struct SocFeatureSpec {
+    env_var: &'static str,
+    feature_name: &'static str,
+    soc: SocTarget,
+    expected_arch: &'static str,
+    expected_triple: &'static str,
+}
+
+const SOC_FEATURE_SPECS: [SocFeatureSpec; 9] = [
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32",
+        feature_name: "esp32",
+        soc: SocTarget::Esp32,
+        expected_arch: "xtensa",
+        expected_triple: SUPPORTED_XTENSA_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32S2",
+        feature_name: "esp32s2",
+        soc: SocTarget::Esp32S2,
+        expected_arch: "xtensa",
+        expected_triple: SUPPORTED_ESP32S2_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32S3",
+        feature_name: "esp32s3",
+        soc: SocTarget::Esp32S3,
+        expected_arch: "xtensa",
+        expected_triple: SUPPORTED_ESP32S3_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32C2",
+        feature_name: "esp32c2",
+        soc: SocTarget::Esp32C2,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C3_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32C3",
+        feature_name: "esp32c3",
+        soc: SocTarget::Esp32C3,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C3_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32C5",
+        feature_name: "esp32c5",
+        soc: SocTarget::Esp32C5,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C6_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32C6",
+        feature_name: "esp32c6",
+        soc: SocTarget::Esp32C6,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C6_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32H2",
+        feature_name: "esp32h2",
+        soc: SocTarget::Esp32H2,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C6_TARGET,
+    },
+    SocFeatureSpec {
+        env_var: "CARGO_FEATURE_ESP32P4",
+        feature_name: "esp32p4",
+        soc: SocTarget::Esp32P4,
+        expected_arch: "riscv32",
+        expected_triple: SUPPORTED_ESP32C6_TARGET,
+    },
+];
+
 #[cfg(test)]
 fn resolve_target_action(
     target_arch: &str,
     target_triple: Option<&str>,
 ) -> Result<TargetAction, BuildError> {
-    resolve_target_action_with_features(target_arch, target_triple, &|_| false)
+    resolve_target_action_with_features(target_arch, target_triple, |_: &str| false)
+}
+
+fn resolve_selected_soc_feature(
+    has_feature: impl Fn(&str) -> bool,
+) -> Result<Option<&'static SocFeatureSpec>, BuildError> {
+    let mut selected: Option<&'static SocFeatureSpec> = None;
+    let mut count = 0usize;
+    for spec in &SOC_FEATURE_SPECS {
+        if has_feature(spec.env_var) {
+            count += 1;
+            if selected.is_none() {
+                selected = Some(spec);
+            }
+        }
+    }
+    ensure(count <= 1, BuildError::MultipleSocFeatures(count))?;
+    ensure(
+        selected.is_some() == (count == 1),
+        BuildError::MultipleSocFeatures(count),
+    )?;
+    Ok(selected)
 }
 
 fn resolve_target_action_with_features(
     target_arch: &str,
     target_triple: Option<&str>,
-    has_feature: &dyn Fn(&str) -> bool,
+    has_feature: impl Fn(&str) -> bool,
 ) -> Result<TargetAction, BuildError> {
+    let selected_spec = resolve_selected_soc_feature(has_feature)?;
     if target_arch != "xtensa" && target_arch != "riscv32" {
         return Ok(TargetAction::SkipHost);
     }
@@ -797,33 +946,42 @@ fn resolve_target_action_with_features(
     let Some(triple) = target_triple else {
         return Err(BuildError::MissingTarget);
     };
+    ensure(!triple.is_empty(), BuildError::MissingTarget)?;
 
-    if has_feature("CARGO_FEATURE_ESP32C2") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C2));
-    }
-    if has_feature("CARGO_FEATURE_ESP32C3") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C3));
-    }
-    if has_feature("CARGO_FEATURE_ESP32C5") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C5));
-    }
-    if has_feature("CARGO_FEATURE_ESP32C6") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C6));
-    }
-    if has_feature("CARGO_FEATURE_ESP32H2") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32H2));
-    }
-    if has_feature("CARGO_FEATURE_ESP32P4") {
-        return Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32P4));
+    if let Some(spec) = selected_spec {
+        ensure(
+            target_arch == spec.expected_arch && triple == spec.expected_triple,
+            BuildError::SocFeatureTargetMismatch {
+                feature: spec.feature_name,
+                expected_arch: spec.expected_arch,
+                expected_triple: spec.expected_triple,
+                actual_arch: target_arch.to_owned(),
+                actual_triple: triple.to_owned(),
+            },
+        )?;
+        return Ok(TargetAction::EmitLinkerScript(spec.soc));
     }
 
-    match triple {
-        SUPPORTED_XTENSA_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32)),
-        SUPPORTED_ESP32S2_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32S2)),
-        SUPPORTED_ESP32S3_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32S3)),
-        SUPPORTED_ESP32C3_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C3)),
-        SUPPORTED_ESP32C6_TARGET => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C6)),
-        _ => Err(BuildError::UnsupportedXtensaTarget(triple.to_owned())),
+    match (target_arch, triple) {
+        ("xtensa", SUPPORTED_XTENSA_TARGET) => Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32)),
+        ("xtensa", SUPPORTED_ESP32S2_TARGET) => Err(BuildError::MissingSocFeatureForTarget {
+            triple: triple.to_owned(),
+            required_feature: "esp32s2",
+        }),
+        ("xtensa", SUPPORTED_ESP32S3_TARGET) => Err(BuildError::MissingSocFeatureForTarget {
+            triple: triple.to_owned(),
+            required_feature: "esp32s3",
+        }),
+        ("riscv32", SUPPORTED_ESP32C3_TARGET) => {
+            Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C3))
+        }
+        ("riscv32", SUPPORTED_ESP32C6_TARGET) => {
+            Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32C6))
+        }
+        _ => Err(BuildError::UnsupportedTarget {
+            arch: target_arch.to_owned(),
+            triple: triple.to_owned(),
+        }),
     }
 }
 
@@ -1819,7 +1977,7 @@ fn run() -> Result<(), BuildError> {
     let target_arch = env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let target_triple = env::var("TARGET").ok();
     let action =
-        resolve_target_action_with_features(&target_arch, target_triple.as_deref(), &|k| {
+        resolve_target_action_with_features(&target_arch, target_triple.as_deref(), |k: &str| {
             env::var_os(k).is_some()
         })?;
     let soc_target = match action {
@@ -1846,21 +2004,30 @@ fn run() -> Result<(), BuildError> {
     Ok(())
 }
 
+fn active_hal_spec(action: &TargetAction) -> (&'static str, &'static str, &'static str) {
+    match action {
+        TargetAction::SkipHost => ("hal_gen1_esp32", "Gen1", "None"),
+        TargetAction::EmitLinkerScript(soc) => match soc {
+            SocTarget::Esp32 => ("hal_gen1_esp32", "Gen1", "Some(SocFamily::Esp32)"),
+            SocTarget::Esp32S2 => ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32S2)"),
+            SocTarget::Esp32S3 => ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32S3)"),
+            SocTarget::Esp32C2 => ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32C2)"),
+            SocTarget::Esp32C3 => ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32C3)"),
+            SocTarget::Esp32C5 => ("hal_gen3_pmu_lp", "Gen3", "Some(SocFamily::Esp32C5)"),
+            SocTarget::Esp32C6 => ("hal_gen3_pmu_lp", "Gen3", "Some(SocFamily::Esp32C6)"),
+            SocTarget::Esp32H2 => ("hal_gen3_pmu_lp", "Gen3", "Some(SocFamily::Esp32H2)"),
+            SocTarget::Esp32P4 => ("hal_gen4_p4", "Gen4", "Some(SocFamily::Esp32P4)"),
+        },
+    }
+}
+
 fn write_active_hal_rs(out_dir: &Path, action: &TargetAction) -> Result<(), BuildError> {
-    let (mod_name, prefix) = match action {
-        TargetAction::EmitLinkerScript(
-            SocTarget::Esp32S2 | SocTarget::Esp32S3 | SocTarget::Esp32C2 | SocTarget::Esp32C3,
-        ) => ("hal_gen2_extmem", "Gen2"),
-        TargetAction::EmitLinkerScript(
-            SocTarget::Esp32C5 | SocTarget::Esp32C6 | SocTarget::Esp32H2,
-        ) => ("hal_gen3_pmu_lp", "Gen3"),
-        TargetAction::EmitLinkerScript(SocTarget::Esp32P4) => ("hal_gen4_p4", "Gen4"),
-        TargetAction::EmitLinkerScript(SocTarget::Esp32) | TargetAction::SkipHost => {
-            ("hal_gen1_esp32", "Gen1")
-        }
-    };
+    let out_dir_str = out_dir.to_str().ok_or(BuildError::InvalidOutDir)?;
+    let _ = validate_out_dir(out_dir_str)?;
+    let (mod_name, prefix, soc_family_expr) = active_hal_spec(action);
     let body = format!(
         "// Generated by build.rs; do not edit.\n\
+         const BUILD_TARGET_SOC_FAMILY: Option<SocFamily> = {soc_family_expr};\n\
          // DEVIATION R8-8: Bare-metal HAL aliases require target_arch cfg gating. \
          Approved by Jose Molina on 2026-12-13.\n\
          #[cfg(any(target_arch = \"xtensa\", target_arch = \"riscv32\"))]\n\
@@ -2072,11 +2239,17 @@ mod tests {
         );
         assert_eq!(
             resolve_target_action("xtensa", Some("xtensa-esp32s2-none-elf")),
-            Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32S2))
+            Err(BuildError::MissingSocFeatureForTarget {
+                triple: "xtensa-esp32s2-none-elf".to_owned(),
+                required_feature: "esp32s2",
+            })
         );
         assert_eq!(
             resolve_target_action("xtensa", Some("xtensa-esp32s3-none-elf")),
-            Ok(TargetAction::EmitLinkerScript(SocTarget::Esp32S3))
+            Err(BuildError::MissingSocFeatureForTarget {
+                triple: "xtensa-esp32s3-none-elf".to_owned(),
+                required_feature: "esp32s3",
+            })
         );
         assert_eq!(
             resolve_target_action("riscv32", Some("riscv32imc-unknown-none-elf")),
@@ -2088,17 +2261,238 @@ mod tests {
         );
         assert_eq!(
             resolve_target_action("xtensa", Some("xtensa-esp8266-none-elf")),
-            Err(BuildError::UnsupportedXtensaTarget(
-                "xtensa-esp8266-none-elf".to_owned()
-            ))
+            Err(BuildError::UnsupportedTarget {
+                arch: "xtensa".to_owned(),
+                triple: "xtensa-esp8266-none-elf".to_owned(),
+            })
+        );
+        assert_eq!(
+            resolve_target_action("xtensa", Some("riscv32imc-unknown-none-elf")),
+            Err(BuildError::UnsupportedTarget {
+                arch: "xtensa".to_owned(),
+                triple: "riscv32imc-unknown-none-elf".to_owned(),
+            })
+        );
+        assert_eq!(
+            resolve_target_action("riscv32", Some("xtensa-esp32-none-elf")),
+            Err(BuildError::UnsupportedTarget {
+                arch: "riscv32".to_owned(),
+                triple: "xtensa-esp32-none-elf".to_owned(),
+            })
         );
         assert_eq!(
             resolve_target_action("xtensa", None),
             Err(BuildError::MissingTarget)
         );
         assert_eq!(
+            resolve_target_action("xtensa", Some("")),
+            Err(BuildError::MissingTarget)
+        );
+        assert_eq!(
             resolve_target_action("x86_64", Some("x86_64-unknown-linux-gnu")),
             Ok(TargetAction::SkipHost)
+        );
+    }
+
+    #[test]
+    fn resolve_target_action_with_features_enforces_exclusivity_and_isa_parity() {
+        let valid_cases = [
+            (
+                "CARGO_FEATURE_ESP32",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+                SocTarget::Esp32,
+            ),
+            (
+                "CARGO_FEATURE_ESP32S2",
+                "xtensa",
+                "xtensa-esp32s2-none-elf",
+                SocTarget::Esp32S2,
+            ),
+            (
+                "CARGO_FEATURE_ESP32S3",
+                "xtensa",
+                "xtensa-esp32s3-none-elf",
+                SocTarget::Esp32S3,
+            ),
+            (
+                "CARGO_FEATURE_ESP32C2",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                SocTarget::Esp32C2,
+            ),
+            (
+                "CARGO_FEATURE_ESP32C3",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                SocTarget::Esp32C3,
+            ),
+            (
+                "CARGO_FEATURE_ESP32C5",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                SocTarget::Esp32C5,
+            ),
+            (
+                "CARGO_FEATURE_ESP32C6",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                SocTarget::Esp32C6,
+            ),
+            (
+                "CARGO_FEATURE_ESP32H2",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                SocTarget::Esp32H2,
+            ),
+            (
+                "CARGO_FEATURE_ESP32P4",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                SocTarget::Esp32P4,
+            ),
+        ];
+        for (feat, arch, triple, expected_soc) in valid_cases {
+            assert_eq!(
+                resolve_target_action_with_features(arch, Some(triple), |k| k == feat),
+                Ok(TargetAction::EmitLinkerScript(expected_soc)),
+                "expected {feat} on ({arch}, {triple}) to resolve to {expected_soc:?}"
+            );
+            assert_eq!(
+                resolve_target_action_with_features(
+                    "x86_64",
+                    Some("x86_64-unknown-linux-gnu"),
+                    |k| k == feat
+                ),
+                Ok(TargetAction::SkipHost)
+            );
+        }
+
+        // Multiple SoC features must be rejected everywhere (including host).
+        assert_eq!(
+            resolve_target_action_with_features("xtensa", Some("xtensa-esp32-none-elf"), |k| {
+                k == "CARGO_FEATURE_ESP32" || k == "CARGO_FEATURE_ESP32S3"
+            }),
+            Err(BuildError::MultipleSocFeatures(2))
+        );
+        assert_eq!(
+            resolve_target_action_with_features(
+                "riscv32",
+                Some("riscv32imc-unknown-none-elf"),
+                |k| k == "CARGO_FEATURE_ESP32C2" || k == "CARGO_FEATURE_ESP32C3"
+            ),
+            Err(BuildError::MultipleSocFeatures(2))
+        );
+        assert_eq!(
+            resolve_target_action_with_features("x86_64", Some("x86_64-unknown-linux-gnu"), |k| {
+                k == "CARGO_FEATURE_ESP32S2" || k == "CARGO_FEATURE_ESP32C6"
+            }),
+            Err(BuildError::MultipleSocFeatures(2))
+        );
+
+        // Feature-to-triple, cross-arch, and RISC-V ISA (+a vs no +a) mismatches.
+        let mismatches = [
+            (
+                "CARGO_FEATURE_ESP32S3",
+                "esp32s3",
+                "xtensa",
+                "xtensa-esp32s3-none-elf",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32",
+                "esp32",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+                "xtensa",
+                "xtensa-esp32s2-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C2",
+                "esp32c2",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C3",
+                "esp32c3",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C5",
+                "esp32c5",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C6",
+                "esp32c6",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32H2",
+                "esp32h2",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32P4",
+                "esp32p4",
+                "riscv32",
+                "riscv32imac-unknown-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32C3",
+                "esp32c3",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+            ),
+            (
+                "CARGO_FEATURE_ESP32",
+                "esp32",
+                "xtensa",
+                "xtensa-esp32-none-elf",
+                "riscv32",
+                "riscv32imc-unknown-none-elf",
+            ),
+        ];
+        for (env_var, feature, exp_arch, exp_triple, act_arch, act_triple) in mismatches {
+            assert_eq!(
+                resolve_target_action_with_features(act_arch, Some(act_triple), |k| k == env_var),
+                Err(BuildError::SocFeatureTargetMismatch {
+                    feature,
+                    expected_arch: exp_arch,
+                    expected_triple: exp_triple,
+                    actual_arch: act_arch.to_owned(),
+                    actual_triple: act_triple.to_owned(),
+                })
+            );
+        }
+
+        assert_eq!(
+            active_hal_spec(&TargetAction::SkipHost),
+            ("hal_gen1_esp32", "Gen1", "None")
+        );
+        assert_eq!(
+            active_hal_spec(&TargetAction::EmitLinkerScript(SocTarget::Esp32S3)),
+            ("hal_gen2_extmem", "Gen2", "Some(SocFamily::Esp32S3)")
         );
     }
 

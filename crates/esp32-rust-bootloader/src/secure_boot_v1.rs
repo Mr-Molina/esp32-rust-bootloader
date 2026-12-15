@@ -7,8 +7,8 @@
 //! protection + `ABS_DONE_0` burn.
 
 use crate::rng::{BootloaderRng, RngMmio};
-use crate::rom_boundary::{EfuseControl, FlashIo, SecureBootMode};
-use crate::secure_boot::SecureBootError;
+use crate::rom_boundary::{EfuseControl, FlashError, FlashIo, SecureBootMode};
+use crate::secure_boot::{ct_eq_32, SecureBootError};
 use crate::soc::ensure;
 use crate::wdt::{rtc_wdt_feed, WdtMmio};
 
@@ -709,6 +709,59 @@ fn compute_sbv1_digest<F: FlashIo, W: WdtMmio>(
     swap_digest_words(&raw_digest)
 }
 
+fn provision_or_read_sbv1_key<E: EfuseControl, R: RngMmio, W: WdtMmio>(
+    efuse: &mut E,
+    rng: &mut BootloaderRng<'_, R>,
+    wdt: &mut W,
+    key: &mut ZeroizingArray<u8, 32>,
+) -> Result<(), SecureBootError> {
+    let key_len = key.0.len();
+    ensure(key_len == 32, SecureBootError::OutOfBounds)?;
+    if efuse.is_secure_boot_v1_key_burned() {
+        rtc_wdt_feed(wdt);
+        efuse.read_secure_boot_v1_key(&mut key.0)?;
+        rtc_wdt_feed(wdt);
+    } else {
+        rng.fill_random(&mut key.0, |_| {
+            rtc_wdt_feed(wdt);
+        })
+        .map_err(|_| SecureBootError::SignatureInvalid)?;
+        rtc_wdt_feed(wdt);
+        efuse.burn_secure_boot_v1_key(&key.0)?;
+        rtc_wdt_feed(wdt);
+        let mut readback = ZeroizingArray([0u8; 32]);
+        efuse.read_secure_boot_v1_key(&mut readback.0)?;
+        rtc_wdt_feed(wdt);
+        let key_matches = ct_eq_32(&key.0, &readback.0);
+        readback.scrub();
+        drop(readback);
+        ensure(key_matches, SecureBootError::SignatureInvalid)?;
+    }
+    let burned = efuse.is_secure_boot_v1_key_burned();
+    ensure(burned, SecureBootError::SignatureInvalid)?;
+    Ok(())
+}
+
+fn write_and_verify_sbv1_sector0<F: FlashIo, W: WdtMmio>(
+    flash: &mut F,
+    wdt: &mut W,
+    sector0: &[u8; 192],
+) -> Result<(), SecureBootError> {
+    let flash_cap = flash.capacity_bytes();
+    ensure(flash_cap >= 4096, SecureBootError::OutOfBounds)?;
+    rtc_wdt_feed(wdt);
+    flash.write_secboot_v1_digest_sector0(sector0)?;
+    rtc_wdt_feed(wdt);
+    let mut readback = [0u8; 192];
+    flash.read_raw_ciphertext(0, &mut readback)?;
+    rtc_wdt_feed(wdt);
+    ensure(
+        readback == *sector0,
+        SecureBootError::Flash(FlashError::WriteFailed),
+    )?;
+    Ok(())
+}
+
 /// Ensures ESP32 Secure Boot v1 is provisioned in flash sector `0x0` and eFuse.
 ///
 /// If power dropped after burning `EFUSE_BLK2` and writing sector `0x0`
@@ -719,7 +772,8 @@ fn compute_sbv1_digest<F: FlashIo, W: WdtMmio>(
 ///
 /// Returns [`SecureBootError::UnsupportedVersion`] if Secure Boot v2 is already
 /// active in eFuse, or another [`SecureBootError`] variant if `bootloader_len`
-/// is invalid, RNG/flash/eFuse operations fail, or sector-0 write fails.
+/// is invalid, RNG/flash/eFuse operations fail, read-back verification fails,
+/// or sector-0 write fails.
 pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio, W: WdtMmio>(
     flash: &mut F,
     efuse: &mut E,
@@ -731,8 +785,9 @@ pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio
         (32..=MAX_SBV1_BOOTLOADER_BYTES).contains(&bootloader_len),
         SecureBootError::OutOfBounds,
     )?;
+    let flash_cap = flash.capacity_bytes();
     ensure(
-        BOOTLOADER_FLASH_OFFSET + bootloader_len <= flash.capacity_bytes(),
+        BOOTLOADER_FLASH_OFFSET + bootloader_len <= flash_cap,
         SecureBootError::OutOfBounds,
     )?;
     match efuse.read_secure_boot_mode() {
@@ -741,19 +796,7 @@ pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio
         SecureBootMode::Disabled => {}
     }
     let mut key = ZeroizingArray([0u8; 32]);
-    if efuse.is_secure_boot_v1_key_burned() {
-        efuse.read_secure_boot_v1_key(&mut key.0)?;
-    } else {
-        rng.fill_random(&mut key.0, |_| {
-            rtc_wdt_feed(wdt);
-        })
-        .map_err(|_| SecureBootError::SignatureInvalid)?;
-        efuse.burn_secure_boot_v1_key(&key.0)?;
-    }
-    ensure(
-        efuse.is_secure_boot_v1_key_burned(),
-        SecureBootError::SignatureInvalid,
-    )?;
+    provision_or_read_sbv1_key(efuse, rng, wdt, &mut key)?;
     let mut iv = [0u8; 128];
     rng.fill_random(&mut iv, |_| {
         rtc_wdt_feed(wdt);
@@ -763,8 +806,10 @@ pub fn ensure_secure_boot_v1_provisioned<F: FlashIo, E: EfuseControl, R: RngMmio
     drop(key);
     let record = SecureBootV1IvDigest { iv, digest };
     let sector0 = record.to_bytes()?;
-    flash.write_secboot_v1_digest_sector0(&sector0)?;
+    write_and_verify_sbv1_sector0(flash, wdt, &sector0)?;
+    rtc_wdt_feed(wdt);
     efuse.protect_and_enable_secure_boot_v1()?;
+    rtc_wdt_feed(wdt);
     let final_mode = efuse.read_secure_boot_mode();
     ensure(
         final_mode == SecureBootMode::V1,
@@ -1148,5 +1193,140 @@ mod tests {
         let stripped = compute_sbv1_digest(&mut flash, &mut wdt, &key, &iv, 160).unwrap();
         let exact = compute_sbv1_digest(&mut flash, &mut wdt, &key, &iv, 128).unwrap();
         assert_eq!(stripped, exact);
+    }
+
+    #[test]
+    fn sbv1_rejects_partial_blk2_burn_before_sector0_or_abs_done_0() {
+        struct PartialBlk2Efuse {
+            inner: MockSbv1Efuse,
+        }
+
+        impl EfuseControl for PartialBlk2Efuse {
+            fn read_flash_crypt_cnt(&mut self) -> u8 {
+                self.inner.read_flash_crypt_cnt()
+            }
+            fn read_flash_crypt_config(&mut self) -> u8 {
+                self.inner.read_flash_crypt_config()
+            }
+            fn burn_flash_crypt_config(&mut self, config: u8) -> Result<(), FlashError> {
+                self.inner.burn_flash_crypt_config(config)
+            }
+            fn burn_flash_crypt_cnt_bit(&mut self, bit_mask: u8) -> Result<(), FlashError> {
+                self.inner.burn_flash_crypt_cnt_bit(bit_mask)
+            }
+            fn read_secure_boot_mode(&mut self) -> SecureBootMode {
+                self.inner.read_secure_boot_mode()
+            }
+            fn is_secure_boot_v1_key_burned(&self) -> bool {
+                self.inner.is_secure_boot_v1_key_burned()
+            }
+            fn read_secure_boot_v1_key(&mut self, out: &mut [u8; 32]) -> Result<(), FlashError> {
+                self.inner.read_secure_boot_v1_key(out)
+            }
+            fn burn_secure_boot_v1_key(&mut self, key: &[u8; 32]) -> Result<(), FlashError> {
+                // Simulate partial BLK2 burn: only first word burned, rest remain 0.
+                self.inner.blk2_key[..4].copy_from_slice(&key[..4]);
+                self.inner.blk2_key[31] ^= 0x01;
+                self.inner.blk2_burned = true;
+                self.inner.blk2_burn_count += 1;
+                Ok(())
+            }
+            fn protect_and_enable_secure_boot_v1(&mut self) -> Result<(), FlashError> {
+                self.inner.protect_and_enable_secure_boot_v1()
+            }
+        }
+
+        let mut flash = MockFlash::<16>::new();
+        let sentinel_sector0 = [0xAAu8; 192];
+        flash.write_raw(0, &sentinel_sector0).unwrap();
+        flash.write_raw(0x1000, &[0xA5; 256]).unwrap();
+
+        let mut efuse = PartialBlk2Efuse {
+            inner: MockSbv1Efuse::new(),
+        };
+        let mut rng_mmio = MockRngMmio::new();
+        let mut rng = BootloaderRng::enable(&mut rng_mmio);
+        let mut wdt = MockWdt;
+
+        let err =
+            ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256)
+                .unwrap_err();
+        assert_eq!(err, SecureBootError::SignatureInvalid);
+        assert!(!efuse.inner.abs_done_0_burned);
+        assert_eq!(efuse.inner.mode, SecureBootMode::Disabled);
+
+        let mut sector0_after = [0u8; 192];
+        flash.read(0, &mut sector0_after).unwrap();
+        assert_eq!(sector0_after, sentinel_sector0);
+    }
+
+    #[test]
+    fn sbv1_rejects_corrupted_sector0_readback_without_burning_abs_done_0() {
+        struct CorruptingSector0Flash {
+            inner: MockFlash<16>,
+        }
+
+        impl FlashIo for CorruptingSector0Flash {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                self.inner.read(offset, buf)
+            }
+            fn read_raw_ciphertext(
+                &mut self,
+                offset: u32,
+                buf: &mut [u8],
+            ) -> Result<(), FlashError> {
+                self.inner.read_raw_ciphertext(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+            fn write_secboot_v1_digest_sector0(
+                &mut self,
+                data: &[u8; 192],
+            ) -> Result<(), FlashError> {
+                let mut corrupted = *data;
+                corrupted[191] ^= 0xFF;
+                self.inner.write_secboot_v1_digest_sector0(&corrupted)
+            }
+        }
+
+        struct CountingWdt {
+            feeds: usize,
+        }
+
+        impl WdtMmio for CountingWdt {
+            fn read_u32(&self, _reg: WdtReg) -> u32 {
+                0
+            }
+            fn write_u32(&mut self, reg: WdtReg, _val: u32) {
+                if reg == WdtReg::RtcCntlWdtFeed {
+                    self.feeds += 1;
+                }
+            }
+        }
+
+        let mut flash = CorruptingSector0Flash {
+            inner: MockFlash::<16>::new(),
+        };
+        flash.inner.write_raw(0x1000, &[0xA5; 256]).unwrap();
+
+        let mut efuse = MockSbv1Efuse::new();
+        let mut rng_mmio = MockRngMmio::new();
+        let mut rng = BootloaderRng::enable(&mut rng_mmio);
+        let mut wdt = CountingWdt { feeds: 0 };
+
+        let err =
+            ensure_secure_boot_v1_provisioned(&mut flash, &mut efuse, &mut rng, &mut wdt, 256)
+                .unwrap_err();
+        assert_eq!(err, SecureBootError::Flash(FlashError::WriteFailed));
+        assert!(!efuse.abs_done_0_burned);
+        assert_eq!(efuse.mode, SecureBootMode::Disabled);
+        assert!(wdt.feeds >= 5);
     }
 }

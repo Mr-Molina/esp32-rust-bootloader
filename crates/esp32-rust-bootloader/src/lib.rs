@@ -57,8 +57,20 @@ pub use boot::{
 pub use boot::{run_bootloader, run_bootloader_with_hooks};
 #[cfg(target_arch = "xtensa")]
 pub use boot::{run_xtensa_boot, run_xtensa_boot_with_hooks};
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
+pub use clock_spi_psram::XtensaClockMmio;
 #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-pub use clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m, XtensaClockMmio};
+pub use clock_spi_psram::{attach_flash_4mb_dio, configure_bbpll_240m_apb_80m};
 pub use clock_spi_psram::{
     bbpll_freq_for_cpu, calibrate_rtc_slow_clk_hz, clamp_target_cpu_freq, configure_system_clocks,
     configure_system_clocks_for_soc, configure_ticks, esp32_bbpll_config, estimate_xtal_mhz,

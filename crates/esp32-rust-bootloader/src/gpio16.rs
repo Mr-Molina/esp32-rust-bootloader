@@ -606,20 +606,19 @@ pub(crate) fn configure_gpio_input_pull_mmio(
 }
 
 /// Returns `true` if `pin` is a safe ESP32 user GPIO for boot strap sampling
-/// on the given chip package version (`pkg_ver`).
+/// on the given 4-bit chip package version (`pkg_ver`).
 ///
-/// Rejects out-of-range pins (`>= 40`), SPI flash pins (`6..=11`), unbonded
-/// ESP32 pin numbers (`20`, `24`, `28..=31`), and GPIO 16 when it serves as
-/// PSRAM CS# (`gpio16_is_psram_cs(pkg_ver)`).
+/// Rejects out-of-range pins (`>= 40`), out-of-range 4-bit eFuse package
+/// encodings (`pkg_ver > 15`), SPI flash pins (`6..=11`), GPIO `16` and `17`
+/// (PSRAM CS#/CLK on `0 | 1 | 7`, in-package SPI flash bus on `2 | 4 | 5 | 6`,
+/// and fail-closed on undefined package encodings), and unbonded ESP32 pin
+/// numbers (`20`, `24`, `28..=31`).
 #[must_use]
 pub const fn is_valid_strap_gpio(pin: u8, pkg_ver: u32) -> bool {
-    if pin > 39 {
+    if pin > 39 || pkg_ver > 15 {
         return false;
     }
-    if matches!(pin, 6..=11 | 20 | 24 | 28..=31) {
-        return false;
-    }
-    if pin == 16 && gpio16_is_psram_cs(pkg_ver) {
+    if matches!(pin, 6..=11 | 16 | 17 | 20 | 24 | 28..=31) {
         return false;
     }
     true
@@ -1329,12 +1328,16 @@ mod tests {
             assert!(!is_valid_strap_gpio(pin, 0));
             assert!(!is_valid_strap_gpio(pin, 5));
         }
-        // GPIO 16 is rejected on PSRAM CS# packages (0, 1, 7) and allowed on
-        // packages where it is not PSRAM CS# (e.g. 5).
-        assert!(!is_valid_strap_gpio(16, 0));
-        assert!(!is_valid_strap_gpio(16, 1));
-        assert!(!is_valid_strap_gpio(16, 7));
-        assert!(is_valid_strap_gpio(16, 5));
+        // GPIO 16 and GPIO 17 are rejected unconditionally across PSRAM-capable
+        // packages (0, 1, 7), embedded-flash packages (2, 4, 5, 6), undefined
+        // 4-bit eFuse encodings (3, 8..=15), and out-of-range pkg_ver (> 15).
+        for pkg in [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 15, 16, u32::MAX] {
+            assert!(!is_valid_strap_gpio(16, pkg), "gpio16 pkg {pkg}");
+            assert!(!is_valid_strap_gpio(17, pkg), "gpio17 pkg {pkg}");
+        }
+        // Out-of-range pkg_ver (> 15) fails closed even for valid strap pins.
+        assert!(!is_valid_strap_gpio(0, 16));
+        assert!(!is_valid_strap_gpio(5, u32::MAX));
     }
 
     #[test]

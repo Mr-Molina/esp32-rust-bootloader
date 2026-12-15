@@ -1709,6 +1709,88 @@ pub fn pack_gen2_efuse_program_words(
     Ok(words)
 }
 
+/// Validates an ESP32 (Gen 1) eFuse `WDATA` bank base offset and word count
+/// against the four hardware write banks (`BLK0`: `0x1C`, `<= 7` words;
+/// `BLK1`: `0x98`, `<= 8` words; `BLK2`: `0xB8`, `<= 8` words;
+/// `BLK3`: `0xD8`, `<= 8` words).
+///
+/// # Errors
+/// Returns [`FlashError::WriteFailed`] if `wdata_off` is not one of the four
+/// valid ESP32 `WDATA` bank base offsets or `word_count` is `0` or exceeds the
+/// bank width.
+pub fn validate_esp32_wdata_bank(wdata_off: u32, word_count: usize) -> Result<(), FlashError> {
+    let max_words = match wdata_off {
+        0x1C => 7,
+        0x98 | 0xB8 | 0xD8 => 8,
+        _ => 0,
+    };
+    crate::soc::ensure(max_words != 0, FlashError::WriteFailed)?;
+    crate::soc::ensure(word_count > 0, FlashError::WriteFailed)?;
+    crate::soc::ensure(word_count <= max_words, FlashError::WriteFailed)?;
+    Ok(())
+}
+
+/// Zeroes all 31 ESP32 (Gen 1) eFuse `WDATA` registers across all four write
+/// banks (`BLK0_WDATA0..6` at `0x1C..=0x34`, `BLK1_WDATA0..7` at
+/// `0x98..=0xB4`, `BLK2_WDATA0..7` at `0xB8..=0xD4`, and `BLK3_WDATA0..7` at
+/// `0xD8..=0xF4`).
+pub fn zero_esp32_efuse_wdata_banks<FWrite>(mut write_reg: FWrite)
+where
+    FWrite: FnMut(u32, u32),
+{
+    const ESP32_EFUSE_WDATA_OFFSETS: [u32; 31] = [
+        0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x98, 0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0, 0xB4,
+        0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8, 0xDC, 0xE0, 0xE4, 0xE8, 0xEC, 0xF0,
+        0xF4,
+    ];
+    for offset in ESP32_EFUSE_WDATA_OFFSETS {
+        write_reg(offset, 0);
+    }
+}
+
+/// Programs an ESP32 (Gen 1) eFuse `WDATA` bank with pre- and post-burn
+/// clearing of all 31 `WDATA` registers across `BLK0..BLK3`.
+///
+/// Validates `(wdata_off, words.len())` before any register write, zeroes all
+/// four `WDATA` banks prior to loading `words` so `EFUSE_PGM_CMD` cannot
+/// re-burn stale bits in other blocks, invokes `trigger_program`, and zeroes
+/// all four `WDATA` banks again on both `Ok` and `Err` paths so secret key
+/// words never remain in MMIO registers.
+///
+/// # Errors
+/// Returns [`FlashError::WriteFailed`] if `(wdata_off, words.len())` is
+/// invalid, or propagates any error returned by `trigger_program`.
+pub fn burn_esp32_efuse_block_words_with<FWrite, FTrigger>(
+    wdata_off: u32,
+    words: &[u32],
+    mut write_reg: FWrite,
+    mut trigger_program: FTrigger,
+) -> Result<(), FlashError>
+where
+    FWrite: FnMut(u32, u32),
+    FTrigger: FnMut() -> Result<(), FlashError>,
+{
+    crate::soc::ensure(!words.is_empty(), FlashError::WriteFailed)?;
+    crate::soc::ensure(words.len() <= 8, FlashError::WriteFailed)?;
+    crate::soc::ensure(wdata_off.trailing_zeros() >= 2, FlashError::WriteFailed)?;
+    validate_esp32_wdata_bank(wdata_off, words.len())?;
+    zero_esp32_efuse_wdata_banks(&mut write_reg);
+    for (idx, &val) in words.iter().enumerate() {
+        let reg_off = u32::try_from(idx)
+            .ok()
+            .and_then(|word_idx| word_idx.checked_mul(4))
+            .and_then(|delta| wdata_off.checked_add(delta));
+        let Some(addr_off) = reg_off else {
+            zero_esp32_efuse_wdata_banks(&mut write_reg);
+            return Err(FlashError::WriteFailed);
+        };
+        write_reg(addr_off, val);
+    }
+    let prog_res = trigger_program();
+    zero_esp32_efuse_wdata_banks(&mut write_reg);
+    prog_res
+}
+
 const fn soc_mmu_aperture_end(vaddr: u32, soc: &crate::soc::SocProfile) -> Result<u64, FlashError> {
     let (d_start, d_end, i_start, i_end) = if matches!(soc.family, crate::soc::SocFamily::Esp32) {
         (
@@ -4847,17 +4929,17 @@ impl RomEfuse {
 
     fn burn_esp32_block_words(wdata_off: u32, words: &[u32]) -> Result<(), FlashError> {
         crate::soc::ensure(
-            !words.is_empty() && words.len() <= 8,
-            FlashError::WriteFailed,
-        )?;
-        crate::soc::ensure(
             matches!(crate::soc::ACTIVE_SOC.family, crate::soc::SocFamily::Esp32),
             FlashError::WriteFailed,
         )?;
-        for (idx, &val) in words.iter().enumerate() {
-            Self::write_reg(wdata_off + (idx as u32) * 4, val);
-        }
-        Self::trigger_program_and_refresh(0)
+        crate::soc::ensure(!words.is_empty(), FlashError::WriteFailed)?;
+        validate_esp32_wdata_bank(wdata_off, words.len())?;
+        burn_esp32_efuse_block_words_with(
+            wdata_off,
+            words,
+            |off, val| Self::write_reg(off, val),
+            || Self::trigger_program_and_refresh(0),
+        )
     }
 
     fn burn_esp32_single_word(
@@ -4867,6 +4949,7 @@ impl RomEfuse {
         value: u32,
     ) -> Result<(), FlashError> {
         crate::soc::ensure(num_words <= 8, FlashError::WriteFailed)?;
+        validate_esp32_wdata_bank(wdata_off, num_words)?;
         crate::soc::ensure(word_idx < num_words, FlashError::WriteFailed)?;
         let mut buf = [0u32; 8];
         if let Some(slot) = buf.get_mut(word_idx) {
@@ -6539,5 +6622,212 @@ mod tests {
             pack_gen2_efuse_program_words(s3.blk_num_mask + 1, s3.blk_num_mask, &iota),
             Err(FlashError::WriteFailed)
         );
+    }
+
+    #[test]
+    fn esp32_wdata_bank_validation_accepts_exact_banks_and_rejects_spills() {
+        for count in 1..=7 {
+            assert_eq!(validate_esp32_wdata_bank(0x1C, count), Ok(()));
+        }
+        for base in [0x98u32, 0xB8, 0xD8] {
+            for count in 1..=8 {
+                assert_eq!(validate_esp32_wdata_bank(base, count), Ok(()));
+            }
+        }
+
+        // Zero-length writes and bank width overflows (including BLK0 8th word
+        // spilling into BLK1_RDATA0 at 0x38) must be rejected.
+        assert_eq!(
+            validate_esp32_wdata_bank(0x1C, 0),
+            Err(FlashError::WriteFailed)
+        );
+        assert_eq!(
+            validate_esp32_wdata_bank(0x1C, 8),
+            Err(FlashError::WriteFailed)
+        );
+        for base in [0x98u32, 0xB8, 0xD8] {
+            assert_eq!(
+                validate_esp32_wdata_bank(base, 0),
+                Err(FlashError::WriteFailed)
+            );
+            assert_eq!(
+                validate_esp32_wdata_bank(base, 9),
+                Err(FlashError::WriteFailed)
+            );
+        }
+
+        // Non-bank, mid-bank, RDATA, control, and unaligned offsets must fail.
+        for bad_off in [0x00u32, 0x1D, 0x20, 0x38, 0x58, 0x94, 0xF8, 0xFC, 0x104] {
+            assert_eq!(
+                validate_esp32_wdata_bank(bad_off, 1),
+                Err(FlashError::WriteFailed)
+            );
+        }
+
+        // Invalid calls must neither write MMIO nor trigger PGM_CMD.
+        let mut writes = 0usize;
+        let mut triggers = 0usize;
+        let eight_words = [0xAA55_AA55u32; 8];
+        assert_eq!(
+            burn_esp32_efuse_block_words_with(
+                0x1C,
+                &eight_words,
+                |_, _| writes += 1,
+                || {
+                    triggers += 1;
+                    Ok(())
+                }
+            ),
+            Err(FlashError::WriteFailed)
+        );
+        assert_eq!(
+            burn_esp32_efuse_block_words_with(
+                0x38,
+                &[1u32],
+                |_, _| writes += 1,
+                || {
+                    triggers += 1;
+                    Ok(())
+                }
+            ),
+            Err(FlashError::WriteFailed)
+        );
+        assert_eq!(writes, 0);
+        assert_eq!(triggers, 0);
+    }
+
+    #[test]
+    fn esp32_wdata_burn_zeroes_all_31_regs_before_and_after_pgm_cmd() {
+        use core::cell::RefCell;
+
+        const SENTINEL: u32 = 0xDEAD_BEEF;
+        const ALL_WDATA_OFFSETS: [u32; 31] = [
+            0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x98, 0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0,
+            0xB4, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8, 0xDC, 0xE0, 0xE4, 0xE8,
+            0xEC, 0xF0, 0xF4,
+        ];
+        const ADJACENT_NON_WDATA: [u32; 4] = [0x18, 0x38, 0x94, 0xF8];
+
+        let regs = RefCell::new([SENTINEL; 64]);
+        let secret_key = [
+            0x1111_2222u32,
+            0x3333_4444,
+            0x5555_6666,
+            0x7777_8888,
+            0x9999_AAAA,
+            0xBBBB_CCCC,
+            0xDDDD_EEEE,
+            0xF00D_CAFE,
+        ];
+
+        // 1. Burn SBv1 secret key into BLK2 (0xB8) while all 31 WDATA regs
+        // start dirty.
+        let mut pgm_snapshot = [0u32; 64];
+        let res = burn_esp32_efuse_block_words_with(
+            0xB8,
+            &secret_key,
+            |off, val| {
+                regs.borrow_mut()[(off / 4) as usize] = val;
+            },
+            || {
+                pgm_snapshot = *regs.borrow();
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(()));
+
+        // At PGM_CMD time: only BLK2_WDATA0..7 holds the key; all other 23
+        // WDATA regs are 0.
+        for &off in &ALL_WDATA_OFFSETS {
+            let word = pgm_snapshot[(off / 4) as usize];
+            if (0xB8..=0xD4).contains(&off) {
+                let idx = ((off - 0xB8) / 4) as usize;
+                assert_eq!(word, secret_key[idx]);
+            } else {
+                assert_eq!(word, 0, "stale non-target WDATA at 0x{off:02X}");
+            }
+        }
+        // After completion: all 31 WDATA regs (including BLK2 key) are zeroed;
+        // adjacent RDATA/control registers remain untouched.
+        for &off in &ALL_WDATA_OFFSETS {
+            assert_eq!(
+                regs.borrow()[(off / 4) as usize],
+                0,
+                "WDATA not cleared after burn at 0x{off:02X}"
+            );
+        }
+        for &off in &ADJACENT_NON_WDATA {
+            assert_eq!(regs.borrow()[(off / 4) as usize], SENTINEL);
+        }
+
+        // 2. Follow immediately with BLK0 protection burn (0x1C, 7 words), even if
+        // external code dirtied BLK1/BLK2/BLK3 WDATA before the call.
+        regs.borrow_mut()[(0x98 / 4) as usize] = 0x1234_5678;
+        regs.borrow_mut()[(0xB8 / 4) as usize] = 0xCAFE_BABE;
+        regs.borrow_mut()[(0xD8 / 4) as usize] = 0x8765_4321;
+
+        let blk0_prot = [(1u32 << 8) | (1u32 << 17), 0, 0, 0, 0, 0, 0];
+        let res2 = burn_esp32_efuse_block_words_with(
+            0x1C,
+            &blk0_prot,
+            |off, val| {
+                regs.borrow_mut()[(off / 4) as usize] = val;
+            },
+            || {
+                pgm_snapshot = *regs.borrow();
+                Ok(())
+            },
+        );
+        assert_eq!(res2, Ok(()));
+
+        for &off in &ALL_WDATA_OFFSETS {
+            let word = pgm_snapshot[(off / 4) as usize];
+            if off == 0x1C {
+                assert_eq!(word, blk0_prot[0]);
+            } else {
+                assert_eq!(
+                    word, 0,
+                    "cross-block WDATA leaked into PGM_CMD at 0x{off:02X}"
+                );
+            }
+        }
+        for &off in &ALL_WDATA_OFFSETS {
+            assert_eq!(regs.borrow()[(off / 4) as usize], 0);
+        }
+        for &off in &ADJACENT_NON_WDATA {
+            assert_eq!(regs.borrow()[(off / 4) as usize], SENTINEL);
+        }
+    }
+
+    #[test]
+    fn esp32_wdata_burn_zeroes_all_31_regs_on_trigger_error() {
+        use core::cell::RefCell;
+
+        const ALL_WDATA_OFFSETS: [u32; 31] = [
+            0x1C, 0x20, 0x24, 0x28, 0x2C, 0x30, 0x34, 0x98, 0x9C, 0xA0, 0xA4, 0xA8, 0xAC, 0xB0,
+            0xB4, 0xB8, 0xBC, 0xC0, 0xC4, 0xC8, 0xCC, 0xD0, 0xD4, 0xD8, 0xDC, 0xE0, 0xE4, 0xE8,
+            0xEC, 0xF0, 0xF4,
+        ];
+
+        for expected_err in [FlashError::WriteFailed, FlashError::ReadFailed] {
+            let regs = RefCell::new([0xA5A5_A5A5u32; 64]);
+            let key = [0xFEED_FACEu32; 8];
+            let res = burn_esp32_efuse_block_words_with(
+                0xB8,
+                &key,
+                |off, val| {
+                    regs.borrow_mut()[(off / 4) as usize] = val;
+                },
+                || Err(expected_err),
+            );
+            assert_eq!(res, Err(expected_err));
+            for &off in &ALL_WDATA_OFFSETS {
+                assert_eq!(
+                    regs.borrow()[(off / 4) as usize],
+                    0,
+                    "WDATA leaked on error path at 0x{off:02X}"
+                );
+            }
+        }
     }
 }

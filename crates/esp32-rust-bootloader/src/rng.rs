@@ -1639,6 +1639,46 @@ impl TargetRngMmio {
             rng_data_reg_for_soc(&ACTIVE_SOC)
         }
     }
+
+    fn enable_with_mmio(
+        &mut self,
+        soc: &SocProfile,
+        mmio: &mut impl FnMut(MmioCmd) -> u32,
+    ) -> Result<(), ()> {
+        if self.entropy_enabled {
+            return Ok(());
+        }
+        let cfg = rng_entropy_config_for_soc(soc);
+        ensure(cfg.data_reg != 0, ())?;
+        ensure(cfg.data_reg.trailing_zeros() >= 2, ())?;
+        ensure(cfg.reg0_addr != 0, ())?;
+        let (data_reg, rev) = enable_entropy_for_soc(soc, mmio)?;
+        ensure(data_reg != 0, ())?;
+        self.active_data_reg = data_reg;
+        self.p4_major_rev = rev;
+        self.entropy_enabled = true;
+        Ok(())
+    }
+
+    fn disable_with_mmio(
+        &mut self,
+        soc: &SocProfile,
+        mmio: &mut impl FnMut(MmioCmd) -> u32,
+    ) -> Result<(), ()> {
+        if !self.entropy_enabled {
+            return Ok(());
+        }
+        let cfg = rng_entropy_config_for_soc(soc);
+        ensure(cfg.data_reg != 0, ())?;
+        ensure(cfg.data_reg.trailing_zeros() >= 2, ())?;
+        ensure(cfg.reg0_addr != 0, ())?;
+        // Best-effort teardown prior to application jump.
+        let _ = disable_entropy_for_soc(soc, self.p4_major_rev, mmio);
+        self.active_data_reg = 0;
+        self.p4_major_rev = 0;
+        self.entropy_enabled = false;
+        Ok(())
+    }
 }
 
 // DEVIATION R8-8: Bare-metal RNG volatile MMIO helper requires target_arch cfg.
@@ -1686,14 +1726,10 @@ fn rng_restore(addr: u32, orig: u32) {
 
 impl RngMmio for TargetRngMmio {
     fn enable_sar_entropy(&mut self) {
-        let cfg = rng_entropy_config_for_soc(&ACTIVE_SOC);
-        if ensure(cfg.data_reg != 0, ()).is_err()
-            || ensure(cfg.data_reg.trailing_zeros() >= 2, ()).is_err()
-            || ensure(cfg.reg0_addr != 0, ()).is_err()
-        {
+        if self.entropy_enabled {
             return;
         }
-        self.entropy_enabled = false;
+        let target_handled = Cell::new(false);
         // DEVIATION R8-8: Bare-metal RNG entropy enable requires target_arch
         // cfg; host builds record zeroed defaults safely. Approved by Jose
         // Molina on 2026-12-13.
@@ -1709,17 +1745,13 @@ impl RngMmio for TargetRngMmio {
                     MmioCmd::Rmw(addr, clear, set) => rng_rmw(addr, clear, set),
                 }
             };
-            if let Ok((data_reg, rev)) = enable_entropy_for_soc(&ACTIVE_SOC, &mut exec) {
-                self.active_data_reg = data_reg;
-                self.p4_major_rev = rev;
-            }
-            self.entropy_enabled = true;
+            // Target MMIO setup errors keep entropy_enabled false safely.
+            let _ = self.enable_with_mmio(&ACTIVE_SOC, &mut exec);
+            target_handled.set(true);
         }
-        if !self.entropy_enabled {
+        if !target_handled.get() {
             // Host builds exercise the enable descriptor with a no-op stub.
-            let _ = enable_entropy_for_soc(&ACTIVE_SOC, &mut noop_mmio_exec);
-            self.active_data_reg = cfg.data_reg;
-            self.entropy_enabled = true;
+            let _ = self.enable_with_mmio(&ACTIVE_SOC, &mut noop_mmio_exec);
         }
     }
 
@@ -1754,13 +1786,10 @@ impl RngMmio for TargetRngMmio {
     }
 
     fn disable_sar_entropy(&mut self) {
-        let cfg = rng_entropy_config_for_soc(&ACTIVE_SOC);
-        if ensure(cfg.data_reg != 0, ()).is_err()
-            || ensure(cfg.data_reg.trailing_zeros() >= 2, ()).is_err()
-            || ensure(cfg.reg0_addr != 0, ()).is_err()
-        {
+        if !self.entropy_enabled {
             return;
         }
+        let target_handled = Cell::new(false);
         // DEVIATION R8-8: Bare-metal RNG entropy restore requires target_arch
         // cfg; host builds clear saved state safely without MMIO. Approved by
         // Jose Molina on 2026-12-13.
@@ -1777,16 +1806,13 @@ impl RngMmio for TargetRngMmio {
                 }
             };
             // Best-effort teardown prior to application jump.
-            let _ = disable_entropy_for_soc(&ACTIVE_SOC, self.p4_major_rev, &mut exec);
-            self.entropy_enabled = false;
+            let _ = self.disable_with_mmio(&ACTIVE_SOC, &mut exec);
+            target_handled.set(true);
         }
-        if self.entropy_enabled {
+        if !target_handled.get() {
             // Host builds exercise the disable descriptor with a no-op stub.
-            let _ = disable_entropy_for_soc(&ACTIVE_SOC, self.p4_major_rev, &mut noop_mmio_exec);
+            let _ = self.disable_with_mmio(&ACTIVE_SOC, &mut noop_mmio_exec);
         }
-        self.active_data_reg = 0;
-        self.p4_major_rev = 0;
-        self.entropy_enabled = false;
     }
 }
 
@@ -2249,5 +2275,102 @@ mod tests {
         // Rev v4.0 (major=4: hi=1 at bit 23, lo=0): also selects LP_TRNG.
         assert_eq!(decode_p4_major_chip_rev(1 << 23), 4);
         assert_eq!(p4_rng_data_reg_for_rev(4), P4_LP_TRNG_DATA_REG);
+    }
+
+    #[test]
+    fn test_target_rng_mmio_guards_uninitialized_and_repeat_calls() {
+        // Trait surface: uninitialized disable and repeat enable/disable stay safe.
+        let mut host_mmio = TargetRngMmio::new();
+        assert!(!host_mmio.entropy_enabled);
+        assert_eq!(host_mmio.active_data_reg, 0);
+        host_mmio.disable_sar_entropy();
+        assert!(!host_mmio.entropy_enabled);
+        assert_eq!(host_mmio.active_data_reg, 0);
+
+        host_mmio.enable_sar_entropy();
+        assert!(host_mmio.entropy_enabled);
+        assert_eq!(host_mmio.active_data_reg, rng_data_reg_for_soc(&ACTIVE_SOC));
+        host_mmio.enable_sar_entropy();
+        assert!(host_mmio.entropy_enabled);
+
+        host_mmio.disable_sar_entropy();
+        assert!(!host_mmio.entropy_enabled);
+        assert_eq!(host_mmio.active_data_reg, 0);
+        assert_eq!(host_mmio.p4_major_rev, 0);
+        host_mmio.disable_sar_entropy();
+        assert!(!host_mmio.entropy_enabled);
+
+        // MMIO-backed path: uninitialized or repeat disable issues zero writes.
+        let mut sim = SimRegBank::new();
+        sim.set(P4_EFUSE_MAC_SYS_2_REG, 3 << 4);
+        let mut mmio = TargetRngMmio::new();
+        assert_eq!(
+            mmio.disable_with_mmio(&ESP32P4_PROFILE, &mut |c| sim.exec(c)),
+            Ok(())
+        );
+        assert_eq!(sim.writes, 0);
+        assert!(!mmio.entropy_enabled);
+
+        assert_eq!(
+            mmio.enable_with_mmio(&ESP32P4_PROFILE, &mut |c| sim.exec(c)),
+            Ok(())
+        );
+        let writes_after_enable = sim.writes;
+        assert!(writes_after_enable > 0);
+        assert!(mmio.entropy_enabled);
+        assert_eq!(mmio.p4_major_rev, 3);
+        assert_eq!(mmio.active_data_reg, P4_LP_TRNG_DATA_REG);
+
+        // Repeat enable is idempotent and does not re-program hardware registers.
+        assert_eq!(
+            mmio.enable_with_mmio(&ESP32P4_PROFILE, &mut |c| sim.exec(c)),
+            Ok(())
+        );
+        assert_eq!(sim.writes, writes_after_enable);
+        assert_eq!(mmio.p4_major_rev, 3);
+        assert_eq!(mmio.active_data_reg, P4_LP_TRNG_DATA_REG);
+
+        // First disable tears down P4 LP_TRNG and clears state; second is a no-op.
+        assert_eq!(
+            mmio.disable_with_mmio(&ESP32P4_PROFILE, &mut |c| sim.exec(c)),
+            Ok(())
+        );
+        let writes_after_disable = sim.writes;
+        assert!(writes_after_disable > writes_after_enable);
+        assert!(!mmio.entropy_enabled);
+        assert_eq!(mmio.active_data_reg, 0);
+        assert_eq!(mmio.p4_major_rev, 0);
+        assert_eq!(sim.get(P4_LP_TRNG_CFG_REG) & ((1 << 0) | (1 << 9)), 0);
+
+        assert_eq!(
+            mmio.disable_with_mmio(&ESP32P4_PROFILE, &mut |c| sim.exec(c)),
+            Ok(())
+        );
+        assert_eq!(sim.writes, writes_after_disable);
+
+        // Failed enable leaves entropy_enabled false so disable issues zero writes.
+        let mut busy_writes = 0usize;
+        let mut failing_mmio = TargetRngMmio::new();
+        let res = failing_mmio.enable_with_mmio(&ESP32C6_PROFILE, &mut |cmd| match cmd {
+            MmioCmd::Read(_) => REGI2C_BUSY_BIT,
+            MmioCmd::Write(_, _) | MmioCmd::Rmw(_, _, _) => {
+                busy_writes += 1;
+                0
+            }
+        });
+        assert_eq!(res, Err(()));
+        assert!(!failing_mmio.entropy_enabled);
+        assert_eq!(failing_mmio.active_data_reg, 0);
+        let writes_before_fail_disable = busy_writes;
+        assert_eq!(
+            failing_mmio.disable_with_mmio(&ESP32C6_PROFILE, &mut |cmd| {
+                if !matches!(cmd, MmioCmd::Read(_)) {
+                    busy_writes += 1;
+                }
+                0
+            }),
+            Ok(())
+        );
+        assert_eq!(busy_writes, writes_before_fail_disable);
     }
 }

@@ -599,10 +599,13 @@ fn verify_image_entry_for_load_for_soc(
     for seg in image.segments().iter().flatten() {
         let is_exec = match seg.kind() {
             SegmentKind::IromMap => true,
+            SegmentKind::DromMap => {
+                seg.load_addr() >= soc.irom0_start && seg.load_addr() < soc.irom0_end
+            }
             SegmentKind::RamLoad => {
                 seg.load_addr() >= soc.app_iram.0 && seg.load_addr() < soc.app_iram.1
             }
-            SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
+            SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
         if !is_exec || seg.data_len() < min_prologue {
             continue;
@@ -2556,6 +2559,67 @@ mod tests {
             verify_image_entry_for_load_for_soc(&ACTIVE_SOC, &good_irom),
             Ok(())
         );
+    }
+
+    #[test]
+    fn test_unified_xip_drom_classified_entry_accepted_in_mmu_jump_handoff() {
+        use crate::soc::{
+            ESP32C3_PROFILE, ESP32C5_PROFILE, ESP32C6_PROFILE, ESP32H2_PROFILE, ESP32P4_PROFILE,
+            ESP32S3_PROFILE, ESP32_PROFILE,
+        };
+
+        for prof in [
+            &ESP32C5_PROFILE,
+            &ESP32C6_PROFILE,
+            &ESP32H2_PROFILE,
+            &ESP32P4_PROFILE,
+        ] {
+            let xip_addr = prof.irom0_start + 0x20;
+            let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+            segments[0] = Some(VerifiedSegment::new_for_test(
+                0x20,
+                xip_addr,
+                64,
+                SegmentKind::DromMap,
+            ));
+            let image = VerifiedImage::new_for_test(xip_addr, 1, segments, 0x100)
+                .with_loadable_digest_for_test(LoadableDigest::new().finalize());
+            assert_eq!(verify_image_entry_for_load_for_soc(prof, &image), Ok(()));
+
+            let mut flash = MockFlash::<2>::new();
+            let mut cache = RecordingCache::default();
+            let mut ram = TestRamSink::new();
+            let mut dport = TestCacheMask::new();
+            assert_eq!(
+                load_ram_and_map_mmu_for_soc(
+                    &mut flash, &mut cache, &mut ram, &mut dport, &image, prof,
+                ),
+                Ok(())
+            );
+            let expected_maps = if prof.is_dual_core { 2 } else { 1 };
+            assert_eq!(cache.map_calls, expected_maps);
+            assert_eq!(cache.mapped_vaddr[0], prof.irom0_start);
+            assert_eq!(cache.mapped_paddr[0], 0);
+            assert_eq!(cache.mapped_pages[0], 1);
+            assert!(dport.unmasked);
+        }
+
+        // Split-bus SoCs must still reject DromMap entry points in mmu_jump.
+        for prof in [&ESP32_PROFILE, &ESP32S3_PROFILE, &ESP32C3_PROFILE] {
+            let drom_addr = prof.drom0_start + 0x20;
+            let mut segments: [Option<VerifiedSegment>; MAX_SEGMENTS] = [None; MAX_SEGMENTS];
+            segments[0] = Some(VerifiedSegment::new_for_test(
+                0x20,
+                drom_addr,
+                64,
+                SegmentKind::DromMap,
+            ));
+            let image = VerifiedImage::new_for_test(drom_addr, 1, segments, 0x100);
+            assert_eq!(
+                verify_image_entry_for_load_for_soc(prof, &image),
+                Err(BootJumpError::InvalidEntryAddress)
+            );
+        }
     }
 
     #[test]

@@ -807,11 +807,11 @@ impl ClockReadReg {
         Self::Timg0RtcCaliCfg1,
     ];
 
-    /// Returns the verified 4-byte-aligned physical MMIO address for this
-    /// register.
+    /// Returns the verified 4-byte-aligned Gen1 ESP32 physical MMIO address
+    /// for this register.
     #[must_use]
     #[inline]
-    pub const fn addr(self) -> u32 {
+    pub const fn esp32_addr(self) -> u32 {
         match self {
             Self::EfuseBlk0Rdata3 => EFUSE_BLK0_RDATA3_REG,
             Self::EfuseBlk0Rdata5 => EFUSE_BLK0_RDATA5_REG,
@@ -844,6 +844,43 @@ impl ClockReadReg {
             Self::Timg0RtcCaliCfg => TIMG0_RTCCALICFG_REG,
             Self::Timg0RtcCaliCfg1 => TIMG0_RTCCALICFG1_REG,
         }
+    }
+
+    /// Resolves the verified 4-byte-aligned physical MMIO address for this
+    /// register on `soc`, or `None` when the register does not exist on `soc`
+    /// or `soc` is misconfigured.
+    #[must_use]
+    pub fn addr_for_soc(self, soc: &crate::soc::SocProfile) -> Option<u32> {
+        let addr = match soc.hal_gen {
+            crate::soc::HalGeneration::Gen1Esp32 => {
+                if crate::soc::ensure(soc.family == crate::soc::SocFamily::Esp32, ()).is_err() {
+                    return None;
+                }
+                self.esp32_addr()
+            }
+            crate::soc::HalGeneration::Gen2Extmem => {
+                crate::hal_gen2_extmem::clock_read_addr_for_soc(soc, self)?
+            }
+            crate::soc::HalGeneration::Gen3PmuLp => {
+                crate::hal_gen3_pmu_lp::clock_read_addr_for_soc(soc, self)?
+            }
+            crate::soc::HalGeneration::Gen4P4 => {
+                crate::hal_gen4_p4::clock_read_addr_for_soc(soc, self)?
+            }
+        };
+        if crate::soc::ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
+            return None;
+        }
+        Some(addr)
+    }
+
+    /// Returns the verified 4-byte-aligned physical MMIO address for this
+    /// register on [`crate::soc::ACTIVE_SOC`], or `0` when the register is
+    /// absent on the active `SoC`.
+    #[must_use]
+    #[inline]
+    pub fn addr(self) -> u32 {
+        self.addr_for_soc(&crate::soc::ACTIVE_SOC).unwrap_or(0)
     }
 }
 
@@ -949,11 +986,11 @@ impl ClockWriteReg {
         Self::Timg0RtcCaliCfg,
     ];
 
-    /// Returns the verified 4-byte-aligned physical MMIO address for this
-    /// register.
+    /// Returns the verified 4-byte-aligned Gen1 ESP32 physical MMIO address
+    /// for this register.
     #[must_use]
     #[inline]
-    pub const fn addr(self) -> u32 {
+    pub const fn esp32_addr(self) -> u32 {
         match self {
             Self::RtcCntlClkConf => RTC_CNTL_CLK_CONF_REG,
             Self::RtcCntl => RTC_CNTL_REG,
@@ -984,6 +1021,43 @@ impl ClockWriteReg {
             Self::IoMuxGpio11 => IO_MUX_GPIO11_REG,
             Self::Timg0RtcCaliCfg => TIMG0_RTCCALICFG_REG,
         }
+    }
+
+    /// Resolves the verified 4-byte-aligned physical MMIO address for this
+    /// register on `soc`, or `None` when the register does not exist on `soc`
+    /// or `soc` is misconfigured.
+    #[must_use]
+    pub fn addr_for_soc(self, soc: &crate::soc::SocProfile) -> Option<u32> {
+        let addr = match soc.hal_gen {
+            crate::soc::HalGeneration::Gen1Esp32 => {
+                if crate::soc::ensure(soc.family == crate::soc::SocFamily::Esp32, ()).is_err() {
+                    return None;
+                }
+                self.esp32_addr()
+            }
+            crate::soc::HalGeneration::Gen2Extmem => {
+                crate::hal_gen2_extmem::clock_write_addr_for_soc(soc, self)?
+            }
+            crate::soc::HalGeneration::Gen3PmuLp => {
+                crate::hal_gen3_pmu_lp::clock_write_addr_for_soc(soc, self)?
+            }
+            crate::soc::HalGeneration::Gen4P4 => {
+                crate::hal_gen4_p4::clock_write_addr_for_soc(soc, self)?
+            }
+        };
+        if crate::soc::ensure(addr != 0 && addr.trailing_zeros() >= 2, ()).is_err() {
+            return None;
+        }
+        Some(addr)
+    }
+
+    /// Returns the verified 4-byte-aligned physical MMIO address for this
+    /// register on [`crate::soc::ACTIVE_SOC`], or `0` when the register is
+    /// absent on the active `SoC`.
+    #[must_use]
+    #[inline]
+    pub fn addr(self) -> u32 {
+        self.addr_for_soc(&crate::soc::ACTIVE_SOC).unwrap_or(0)
     }
 }
 
@@ -2024,18 +2098,48 @@ use crate::rom_boundary::{RomCache, RomFlash};
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal PhantomData
 // import.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 use core::marker::PhantomData;
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal AtomicBool
 // import.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 use core::sync::atomic::AtomicBool;
 
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal clock MMIO
 // singleton.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 static XTENSA_CLOCK_MMIO_TAKEN: AtomicBool = AtomicBool::new(false);
 
 // DEVIATION R8-8: Target architecture cfg gate for Mask ROM SPI/clock FFI
@@ -2296,12 +2400,42 @@ pub fn attach_flash_4mb_dio<G: crate::gpio16::GpioMmio, C: ClockMmio>(
         .unwrap_or(Err(ClockSpiError::RomSpiError))
 }
 
+/// Returns `true` when `soc` is a Generation 1 `ESP32` `SoC` permitted to
+/// claim [`XtensaClockMmio`].
+#[must_use]
+pub fn xtensa_clock_take_allowed(soc: &crate::soc::SocProfile) -> bool {
+    crate::soc::ensure(
+        soc.family == crate::soc::SocFamily::Esp32
+            && soc.hal_gen == crate::soc::HalGeneration::Gen1Esp32,
+        (),
+    )
+    .is_ok()
+        && crate::soc::ensure(
+            soc.sys_clk_base != 0
+                && soc.rtc_cntl_base != 0
+                && soc.spi0_base != 0
+                && soc.spi1_base != 0,
+            (),
+        )
+        .is_ok()
+}
+
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaClockMmio
 // struct.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
-/// Real hardware MMIO singleton accessor for Xtensa Clock and SPI registers
-/// (`!Send + !Sync`).
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
+/// Real hardware MMIO singleton accessor for Gen1 ESP32 Clock and SPI
+/// registers (`!Send + !Sync`).
 ///
 /// Register validity and read/write permissions are enforced statically by the
 /// closed [`ClockReadReg`] and [`ClockWriteReg`] enums with zero runtime
@@ -2315,11 +2449,22 @@ pub struct XtensaClockMmio {
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal XtensaClockMmio
 // impl.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 impl XtensaClockMmio {
-    /// Claims exclusive ownership of the Xtensa Clock/SPI MMIO singleton.
+    /// Claims exclusive ownership of the Gen1 ESP32 Clock/SPI MMIO singleton.
     ///
-    /// Returns `None` if the singleton has already been claimed.
+    /// Returns `None` if `ACTIVE_SOC` is not Gen1 `ESP32` or if the singleton
+    /// has already been claimed.
     ///
     /// # Safety
     ///
@@ -2337,6 +2482,9 @@ impl XtensaClockMmio {
     // unsafe contract.
     // Approved by Jose Molina on 2026-12-12.
     pub unsafe fn take() -> Option<Self> {
+        if crate::soc::ensure(xtensa_clock_take_allowed(&crate::soc::ACTIVE_SOC), ()).is_err() {
+            return None;
+        }
         if crate::soc::claim_singleton(&XTENSA_CLOCK_MMIO_TAKEN) {
             Some(Self {
                 _private: (),
@@ -2351,35 +2499,67 @@ impl XtensaClockMmio {
 // DEVIATION R8-8: Target architecture cfg gate for bare-metal ClockMmio trait
 // impl.
 // Approved by Jose Molina on 2026-12-12.
-#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[cfg(all(
+    target_arch = "xtensa",
+    not(feature = "esp32s2"),
+    not(feature = "esp32s3"),
+    not(feature = "esp32c2"),
+    not(feature = "esp32c3"),
+    not(feature = "esp32c5"),
+    not(feature = "esp32c6"),
+    not(feature = "esp32h2"),
+    not(feature = "esp32p4"),
+))]
 impl ClockMmio for XtensaClockMmio {
     #[inline]
     fn read_u32(&self, reg: ClockReadReg) -> u32 {
+        if crate::soc::ensure(
+            crate::soc::ACTIVE_SOC.family == crate::soc::SocFamily::Esp32,
+            (),
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        let Some(addr) = reg.addr_for_soc(&crate::soc::ACTIVE_SOC) else {
+            return 0;
+        };
         // DEVIATION R9-1: Volatile MMIO read of verified ESP32 Clock/SPI
         // register.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Reading compile-time-verified ESP32 Clock/SPI MMIO
         // registers on physical Xtensa SoC without runtime panic paths.
-        // SAFETY: `ClockReadReg` is a closed `#[repr(u32)]` enum verified at
-        // compile time to lie in the ESP32 DPORT/APB MMIO range with 4-byte
-        // alignment, and `XtensaClockMmio::take` enforces singleton ownership.
-        unsafe { core::ptr::read_volatile(reg.addr() as *const u32) }
+        // SAFETY: `ClockReadReg::addr_for_soc` restricts access to Gen1
+        // `ESP32` and resolves a verified 4-byte-aligned DPORT/APB MMIO
+        // address, and `XtensaClockMmio::take` enforces singleton ownership.
+        unsafe { core::ptr::read_volatile(addr as *const u32) }
     }
 
     #[inline]
     fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
+        if crate::soc::ensure(
+            crate::soc::ACTIVE_SOC.family == crate::soc::SocFamily::Esp32,
+            (),
+        )
+        .is_err()
+        {
+            return;
+        }
+        let Some(addr) = reg.addr_for_soc(&crate::soc::ACTIVE_SOC) else {
+            return;
+        };
         // DEVIATION R9-1: Volatile MMIO write of verified ESP32 Clock/SPI
         // register.
         // Approved by Jose Molina on 2026-12-12.
         // JUSTIFICATION: Writing compile-time-verified writable ESP32
         // Clock/SPI MMIO registers on physical Xtensa SoC without runtime panic
         // paths.
-        // SAFETY: `ClockWriteReg` is a closed `#[repr(u32)]` enum verified at
-        // compile time to exclude read-only and cross-domain registers;
-        // `&mut self` on the `XtensaClockMmio` singleton enforces exclusive RMW
-        // access and `XtensaClockMmio::take` discharges bus/clock safety
-        // preconditions.
-        unsafe { core::ptr::write_volatile(reg.addr() as *mut u32, val) }
+        // SAFETY: `ClockWriteReg::addr_for_soc` restricts access to Gen1
+        // `ESP32` and resolves a verified 4-byte-aligned writable DPORT/APB
+        // MMIO address; `&mut self` on the `XtensaClockMmio` singleton enforces
+        // exclusive RMW access and `XtensaClockMmio::take` discharges
+        // bus/clock safety preconditions.
+        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
     }
 }
 
@@ -3688,5 +3868,189 @@ mod tests {
         assert_eq!(c5_80.clk_sel_val, 2 << 16);
         assert_eq!(c5_160.clk_sel_val, 2 << 16);
         assert_eq!(c5_240.clk_sel_val, 3 << 16);
+    }
+
+    #[test]
+    fn test_clock_reg_addr_for_soc_dispatches_across_all_nine_socs() {
+        use crate::soc::{
+            HalGeneration, SocFamily, ALL_SOC_PROFILES, ESP32P4_PROFILE, ESP32S2_PROFILE,
+            ESP32_PROFILE,
+        };
+
+        for reg in ClockReadReg::ALL {
+            assert_eq!(reg.addr_for_soc(&ESP32_PROFILE), Some(reg.esp32_addr()));
+            assert_eq!(reg.addr(), reg.esp32_addr());
+        }
+        for reg in ClockWriteReg::ALL {
+            assert_eq!(reg.addr_for_soc(&ESP32_PROFILE), Some(reg.esp32_addr()));
+            assert_eq!(reg.addr(), reg.esp32_addr());
+        }
+
+        for prof in &ALL_SOC_PROFILES {
+            for reg in ClockReadReg::ALL {
+                let resolved = reg.addr_for_soc(prof);
+                let expected = match prof.hal_gen {
+                    HalGeneration::Gen1Esp32 => Some(reg.esp32_addr()),
+                    HalGeneration::Gen2Extmem => {
+                        crate::hal_gen2_extmem::clock_read_addr_for_soc(prof, reg)
+                    }
+                    HalGeneration::Gen3PmuLp => {
+                        crate::hal_gen3_pmu_lp::clock_read_addr_for_soc(prof, reg)
+                    }
+                    HalGeneration::Gen4P4 => crate::hal_gen4_p4::clock_read_addr_for_soc(prof, reg),
+                };
+                assert_eq!(resolved, expected, "{} read {:?}", prof.name, reg);
+                if let Some(addr) = resolved {
+                    assert_ne!(addr, 0);
+                    assert_eq!(addr & 3, 0);
+                    if prof.family != SocFamily::Esp32 {
+                        assert_ne!(
+                            addr,
+                            reg.esp32_addr(),
+                            "{} must not reuse Gen1 ESP32 address for {:?}",
+                            prof.name,
+                            reg
+                        );
+                    }
+                }
+            }
+
+            for reg in ClockWriteReg::ALL {
+                let resolved = reg.addr_for_soc(prof);
+                let expected = match prof.hal_gen {
+                    HalGeneration::Gen1Esp32 => Some(reg.esp32_addr()),
+                    HalGeneration::Gen2Extmem => {
+                        crate::hal_gen2_extmem::clock_write_addr_for_soc(prof, reg)
+                    }
+                    HalGeneration::Gen3PmuLp => {
+                        crate::hal_gen3_pmu_lp::clock_write_addr_for_soc(prof, reg)
+                    }
+                    HalGeneration::Gen4P4 => {
+                        crate::hal_gen4_p4::clock_write_addr_for_soc(prof, reg)
+                    }
+                };
+                assert_eq!(resolved, expected, "{} write {:?}", prof.name, reg);
+                if let Some(addr) = resolved {
+                    assert_ne!(addr, 0);
+                    assert_eq!(addr & 3, 0);
+                    if prof.family != SocFamily::Esp32 {
+                        assert_ne!(
+                            addr,
+                            reg.esp32_addr(),
+                            "{} must not reuse Gen1 ESP32 address for {:?}",
+                            prof.name,
+                            reg
+                        );
+                    }
+                }
+            }
+        }
+
+        // Regression: ESP32-P4 DPORT_CPU_PER_CONF_REG must not alias ESP32 0x3FF0_003C
+        // or P4 CACHE_BASE 0x3FF1_0000, and Gen1 SYSCON tick regs return None on P4.
+        let p4_cpu = ClockReadReg::DportCpuPerConf
+            .addr_for_soc(&ESP32P4_PROFILE)
+            .expect("P4 CPU clock reg");
+        assert_ne!(p4_cpu, DPORT_CPU_PER_CONF_REG);
+        assert_ne!(p4_cpu, 0x3FF1_0000);
+        assert_eq!(
+            ClockWriteReg::SysconXtalTickConf.addr_for_soc(&ESP32P4_PROFILE),
+            None
+        );
+
+        // Mismatched family/hal_gen fails closed.
+        let mut mismatched = ESP32S2_PROFILE;
+        mismatched.hal_gen = HalGeneration::Gen1Esp32;
+        assert_eq!(
+            ClockReadReg::DportCpuPerConf.addr_for_soc(&mismatched),
+            None
+        );
+        assert_eq!(
+            ClockWriteReg::DportCpuPerConf.addr_for_soc(&mismatched),
+            None
+        );
+    }
+
+    #[test]
+    fn test_xtensa_clock_mmio_is_gated_to_gen1_esp32_only() {
+        use crate::soc::{HalGeneration, SocFamily, ALL_SOC_PROFILES, ESP32_PROFILE};
+
+        assert!(xtensa_clock_take_allowed(&ESP32_PROFILE));
+        for prof in &ALL_SOC_PROFILES {
+            if prof.family != SocFamily::Esp32 {
+                assert!(
+                    !xtensa_clock_take_allowed(prof),
+                    "non-Gen1 SoC {} must not claim XtensaClockMmio",
+                    prof.name
+                );
+            }
+        }
+
+        let mut bad_gen = ESP32_PROFILE;
+        bad_gen.hal_gen = HalGeneration::Gen2Extmem;
+        assert!(!xtensa_clock_take_allowed(&bad_gen));
+
+        let mut zero_base = ESP32_PROFILE;
+        zero_base.sys_clk_base = 0;
+        assert!(!xtensa_clock_take_allowed(&zero_base));
+
+        let prod_src = include_str!("clock_spi_psram.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .expect("clock_spi_psram.rs production source");
+        let taken_idx = prod_src
+            .find("static XTENSA_CLOCK_MMIO_TAKEN")
+            .expect("XTENSA_CLOCK_MMIO_TAKEN");
+        let taken_gate_start = prod_src[..taken_idx]
+            .rfind("#[cfg(")
+            .expect("XTENSA_CLOCK_MMIO_TAKEN cfg gate");
+        let taken_gate = &prod_src[taken_gate_start..taken_idx];
+        assert!(taken_gate.contains("target_arch = \"xtensa\""));
+        assert!(!taken_gate.contains("target_arch = \"riscv32\""));
+
+        let xtensa_section = prod_src
+            .split("pub fn xtensa_clock_take_allowed")
+            .nth(1)
+            .expect("XtensaClockMmio section");
+        assert!(!xtensa_section.contains("target_arch = \"riscv32\""));
+        assert!(!xtensa_section.contains("reg.addr()"));
+        assert!(xtensa_section.contains("addr_for_soc(&crate::soc::ACTIVE_SOC)"));
+        let non_gen1_gates = [
+            "not(feature = \"esp32s2\")",
+            "not(feature = \"esp32s3\")",
+            "not(feature = \"esp32c2\")",
+            "not(feature = \"esp32c3\")",
+            "not(feature = \"esp32c5\")",
+            "not(feature = \"esp32c6\")",
+            "not(feature = \"esp32h2\")",
+            "not(feature = \"esp32p4\")",
+        ];
+        for needle in non_gen1_gates {
+            assert!(
+                taken_gate.contains(needle),
+                "XTENSA_CLOCK_MMIO_TAKEN missing {needle} gate"
+            );
+            assert!(
+                xtensa_section.contains(needle),
+                "clock_spi_psram.rs missing {needle} gate"
+            );
+        }
+
+        let lib_src = include_str!("lib.rs");
+        let reexport_idx = lib_src
+            .find("pub use clock_spi_psram::XtensaClockMmio;")
+            .expect("lib.rs XtensaClockMmio re-export");
+        let reexport_start = lib_src[..reexport_idx]
+            .rfind("#[cfg(")
+            .expect("lib.rs XtensaClockMmio cfg gate");
+        let reexport_gate = &lib_src[reexport_start..reexport_idx];
+        assert!(reexport_gate.contains("target_arch = \"xtensa\""));
+        assert!(!reexport_gate.contains("target_arch = \"riscv32\""));
+        for needle in non_gen1_gates {
+            assert!(
+                reexport_gate.contains(needle),
+                "lib.rs XtensaClockMmio re-export missing {needle} gate"
+            );
+        }
     }
 }

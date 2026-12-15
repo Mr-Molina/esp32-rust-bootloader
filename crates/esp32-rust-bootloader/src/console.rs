@@ -61,7 +61,8 @@ pub enum ConsoleError {
     InvalidUartNum,
     /// GPIO pin number exceeds the supported range (`> 48`).
     InvalidGpioPin,
-    /// Baud rate is outside `9_600..=5_000_000`.
+    /// Baud rate is outside the supported range (`9_600..=5_000_000` and
+    /// `clk_hz / baud <= 0x0FFF`).
     InvalidBaudRate,
     /// Console message exceeds [`MAX_CONSOLE_WRITE_BYTES`].
     MessageTooLong,
@@ -183,11 +184,25 @@ pub const fn uart_clock_hz_for_soc(soc: &SocProfile) -> u32 {
     }
 }
 
+/// Minimum UART baud rate supported by `soc` without exceeding the 12-bit
+/// integer divider (`0x0FFF`) at [`uart_clock_hz_for_soc`].
+#[must_use]
+pub const fn min_uart_baud_for_soc(soc: &SocProfile) -> u32 {
+    let clk_hz = uart_clock_hz_for_soc(soc);
+    let min_for_div = (clk_hz / 0x1000) + 1;
+    if min_for_div > 9_600 {
+        min_for_div
+    } else {
+        9_600
+    }
+}
+
 /// Computes the `UART_CLKDIV_REG` value (`(frag << 20) | int_div`).
 ///
 /// # Errors
 /// Returns [`ConsoleError::InvalidBaudRate`] if `baud` is outside
-/// `9_600..=5_000_000` or produces a zero integer divider.
+/// `9_600..=5_000_000`, `clk_hz < 1_000_000`, or the resulting integer divider
+/// is `0` or exceeds `0x0FFF`.
 pub fn compute_uart_clkdiv(clk_hz: u32, baud: u32) -> Result<u32, ConsoleError> {
     ensure(
         (9_600..=5_000_000).contains(&baud),
@@ -474,7 +489,17 @@ pub fn plan_uart_route(
 /// Hardware or mock backend for UART pin routing and USB-Serial-JTAG TX.
 pub trait ConsoleMmio {
     /// Routes UART `uart_num` TX/RX pins and configures `baud`.
-    fn route_uart_pins(&mut self, uart_num: u8, tx: Option<u8>, rx: Option<u8>, baud: u32);
+    ///
+    /// # Errors
+    /// Returns [`ConsoleError`] if `uart_num`, `tx`/`rx` pins, or `baud` are
+    /// unsupported on the active `SoC`.
+    fn route_uart_pins(
+        &mut self,
+        uart_num: u8,
+        tx: Option<u8>,
+        rx: Option<u8>,
+        baud: u32,
+    ) -> Result<(), ConsoleError>;
     /// Writes `bytes` to USB-Serial-JTAG without blocking when host is absent.
     fn write_usb_jtag_nonblocking(&mut self, bytes: &[u8]);
 }
@@ -562,13 +587,14 @@ impl TargetConsoleMmio {
 }
 
 impl ConsoleMmio for TargetConsoleMmio {
-    fn route_uart_pins(&mut self, uart_num: u8, tx: Option<u8>, rx: Option<u8>, baud: u32) {
-        if ensure(uart_num <= 1, ()).is_err() || ensure(baud >= 9_600, ()).is_err() {
-            return;
-        }
-        let Ok(plan) = plan_uart_route(&ACTIVE_SOC, uart_num, tx, rx, baud) else {
-            return;
-        };
+    fn route_uart_pins(
+        &mut self,
+        uart_num: u8,
+        tx: Option<u8>,
+        rx: Option<u8>,
+        baud: u32,
+    ) -> Result<(), ConsoleError> {
+        let plan = plan_uart_route(&ACTIVE_SOC, uart_num, tx, rx, baud)?;
         // DEVIATION R8-8: Bare-metal UART/GPIO MMIO writes require target_arch
         // cfg; host builds remain a safe no-op. Approved by Jose Molina on
         // 2026-12-13.
@@ -625,6 +651,7 @@ impl ConsoleMmio for TargetConsoleMmio {
             }
         }
         let _ = plan;
+        Ok(())
     }
 
     fn write_usb_jtag_nonblocking(&mut self, bytes: &[u8]) {
@@ -654,11 +681,13 @@ impl ConsoleMmio for TargetConsoleMmio {
     }
 }
 
-/// Validates UART routing parameters before calling [`ConsoleMmio::route_uart_pins`].
+/// Validates UART routing parameters against [`ACTIVE_SOC`] and [`plan_uart_route`]
+/// before calling [`ConsoleMmio::route_uart_pins`].
 ///
 /// # Errors
-/// Returns [`ConsoleError`] if `uart_num > 1`, any GPIO pin `> 48`, or `baud`
-/// is outside `9_600..=5_000_000`.
+/// Returns [`ConsoleError`] if `uart_num > 1`, any GPIO pin is `> 48` or
+/// unsupported on [`ACTIVE_SOC`], or `baud` is outside
+/// [`min_uart_baud_for_soc`]`(&ACTIVE_SOC)..=5_000_000`.
 pub fn configure_console_uart<C: ConsoleMmio>(
     console: &mut C,
     uart_num: u8,
@@ -666,17 +695,8 @@ pub fn configure_console_uart<C: ConsoleMmio>(
     rx: Option<u8>,
     baud: u32,
 ) -> Result<(), ConsoleError> {
-    ensure(uart_num <= 1, ConsoleError::InvalidUartNum)?;
-    ensure(
-        tx.is_none_or(|p| p <= 48) && rx.is_none_or(|p| p <= 48),
-        ConsoleError::InvalidGpioPin,
-    )?;
-    ensure(
-        (9_600..=5_000_000).contains(&baud),
-        ConsoleError::InvalidBaudRate,
-    )?;
-    console.route_uart_pins(uart_num, tx, rx, baud);
-    Ok(())
+    let _plan = plan_uart_route(&ACTIVE_SOC, uart_num, tx, rx, baud)?;
+    console.route_uart_pins(uart_num, tx, rx, baud)
 }
 
 /// Selects whether USB-Serial-JTAG mirroring is active during console writes.
@@ -836,14 +856,23 @@ mod tests {
 
     struct MockConsole {
         routed: Option<(u8, Option<u8>, Option<u8>, u32)>,
+        route_result: Result<(), ConsoleError>,
         fifo_polls: usize,
         fifo_ready: bool,
         usb_written: usize,
     }
 
     impl ConsoleMmio for MockConsole {
-        fn route_uart_pins(&mut self, uart_num: u8, tx: Option<u8>, rx: Option<u8>, baud: u32) {
+        fn route_uart_pins(
+            &mut self,
+            uart_num: u8,
+            tx: Option<u8>,
+            rx: Option<u8>,
+            baud: u32,
+        ) -> Result<(), ConsoleError> {
+            self.route_result?;
             self.routed = Some((uart_num, tx, rx, baud));
+            Ok(())
         }
 
         fn write_usb_jtag_nonblocking(&mut self, bytes: &[u8]) {
@@ -893,6 +922,7 @@ mod tests {
     fn uart1_custom_gpio_routing_and_usb_jtag_disconnected_timeout() {
         let mut console = MockConsole {
             routed: None,
+            route_result: Ok(()),
             fifo_polls: 0,
             fifo_ready: false,
             usb_written: 0,
@@ -989,6 +1019,7 @@ mod tests {
     fn emit_console_bytes_honors_mode_and_length_bounds() {
         let mut console = MockConsole {
             routed: None,
+            route_result: Ok(()),
             fifo_polls: 0,
             fifo_ready: true,
             usb_written: 0,
@@ -1017,7 +1048,7 @@ mod tests {
 
         // Host TargetConsoleMmio stub is safe and non-panicking.
         let mut target = TargetConsoleMmio;
-        target.route_uart_pins(0, Some(1), Some(3), 115_200);
+        assert_eq!(target.route_uart_pins(0, Some(1), Some(3), 115_200), Ok(()));
         target.write_usb_jtag_nonblocking(b"host-noop");
     }
 
@@ -1116,6 +1147,66 @@ mod tests {
         assert_eq!(
             plan_uart_route(&ESP32C2_PROFILE, 0, None, Some(25), 115_200),
             Err(ConsoleError::InvalidGpioPin)
+        );
+    }
+
+    #[test]
+    fn baud_rate_parity_and_route_uart_pins_error_propagation() {
+        for soc in &ALL_SOC_PROFILES {
+            let min_baud = min_uart_baud_for_soc(soc);
+            assert!(
+                plan_uart_route(soc, 0, Some(4), Some(5), min_baud).is_ok(),
+                "{} min_baud={min_baud}",
+                soc.name
+            );
+            assert_eq!(
+                plan_uart_route(soc, 0, Some(4), Some(5), min_baud - 1),
+                Err(ConsoleError::InvalidBaudRate),
+                "{} below min_baud={min_baud}",
+                soc.name
+            );
+        }
+
+        assert_eq!(min_uart_baud_for_soc(&ESP32_PROFILE), 19_532);
+        assert_eq!(min_uart_baud_for_soc(&ESP32C6_PROFILE), 9_766);
+        assert_eq!(min_uart_baud_for_soc(&ESP32H2_PROFILE), 9_600);
+        assert_eq!(
+            plan_uart_route(&ESP32_PROFILE, 0, Some(1), Some(3), 19_200),
+            Err(ConsoleError::InvalidBaudRate)
+        );
+        assert_eq!(
+            plan_uart_route(&ESP32C6_PROFILE, 0, Some(4), Some(5), 9_600),
+            Err(ConsoleError::InvalidBaudRate)
+        );
+
+        let min_active_baud = min_uart_baud_for_soc(&ACTIVE_SOC);
+        let mut target = TargetConsoleMmio;
+        assert_eq!(
+            target.route_uart_pins(0, Some(4), Some(5), min_active_baud - 1),
+            Err(ConsoleError::InvalidBaudRate)
+        );
+        assert_eq!(
+            configure_console_uart(&mut target, 0, Some(4), Some(5), min_active_baud - 1),
+            Err(ConsoleError::InvalidBaudRate)
+        );
+
+        let mut mock = MockConsole {
+            routed: None,
+            route_result: Ok(()),
+            fifo_polls: 0,
+            fifo_ready: false,
+            usb_written: 0,
+        };
+        assert_eq!(
+            configure_console_uart(&mut mock, 0, Some(4), Some(5), min_active_baud - 1),
+            Err(ConsoleError::InvalidBaudRate)
+        );
+        assert_eq!(mock.routed, None);
+
+        mock.route_result = Err(ConsoleError::InvalidBaudRate);
+        assert_eq!(
+            configure_console_uart(&mut mock, 0, Some(4), Some(5), 115_200),
+            Err(ConsoleError::InvalidBaudRate)
         );
     }
 }

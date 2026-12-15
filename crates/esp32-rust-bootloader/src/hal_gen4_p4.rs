@@ -630,35 +630,330 @@ pub fn validate_gen4_profile() -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Bare-metal volatile MMIO bus for `Gen4P4Hal`.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Gen4VolatileBus;
+/// Requested MMIO bus access direction for `ESP32-P4` address validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Gen4MmioAccess {
+    /// 32-bit volatile MMIO read.
+    Read,
+    /// 32-bit volatile MMIO write.
+    Write,
+}
 
-impl Gen4MmioBus for Gen4VolatileBus {
-    fn read_u32(&self, addr: u32) -> u32 {
-        if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
-            return 0;
+/// Verified 4-byte-aligned `ESP32-P4` MMIO register address on `ACTIVE_SOC`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Gen4MmioAddr(u32);
+
+fn is_gen4_sys_wdt_cache_mmio(soc: &SocProfile, addr: u32, access: Gen4MmioAccess) -> bool {
+    if soc.rtc_cntl_base != 0 {
+        if let Some(off) = addr.checked_sub(soc.rtc_cntl_base) {
+            if matches!(off, 0x0000 | 0x0004 | 0x0018 | 0x001C | 0x0020)
+                || (off == 0x0014 && access == Gen4MmioAccess::Write)
+            {
+                return true;
+            }
         }
+        if let Some(lp_ana) = soc.rtc_cntl_base.checked_sub(0x3000) {
+            if lp_ana != 0 && matches!(addr.checked_sub(lp_ana), Some(0x0000 | 0x001C)) {
+                return true;
+            }
+        }
+        if let Some(lp_sys) = soc.rtc_cntl_base.checked_sub(0x6000) {
+            if lp_sys != 0 && matches!(addr.checked_sub(lp_sys), Some(0x0008 | 0x002C)) {
+                return true;
+            }
+        }
+    }
+    if soc.timg0_base != 0 {
+        if let Some(off) = addr.checked_sub(soc.timg0_base) {
+            if matches!(off, 0x0048 | 0x0064 | 0x0068)
+                || (off == 0x006C && access == Gen4MmioAccess::Read)
+            {
+                return true;
+            }
+        }
+    }
+    if soc.timg1_base != 0 && matches!(addr.checked_sub(soc.timg1_base), Some(0x0048 | 0x0064)) {
+        return true;
+    }
+    if soc.sys_clk_base != 0
+        && matches!(
+            addr.checked_sub(soc.sys_clk_base),
+            Some(0x0004 | 0x0014 | 0x0024 | 0x00C0)
+        )
+    {
+        return true;
+    }
+    if addr == P4_LP_CLKRST_HP_CLK_CTRL_REG {
+        return true;
+    }
+    soc.cache_mmu_base != 0
+        && matches!(
+            addr.checked_sub(soc.cache_mmu_base),
+            Some(0x0000 | 0x0004 | P4_L2_CACHE_CTRL_OFF)
+        )
+}
+
+fn is_gen4_clk_spi_uart_mmio(soc: &SocProfile, addr: u32, access: Gen4MmioAccess) -> bool {
+    if soc.efuse_base != 0
+        && access == Gen4MmioAccess::Read
+        && matches!(addr.checked_sub(soc.efuse_base), Some(0x0038 | 0x0040))
+    {
+        return true;
+    }
+    if soc.uart0_base != 0
+        && matches!(
+            (addr.checked_sub(soc.uart0_base), access),
+            (Some(0x001C), Gen4MmioAccess::Read) | (Some(0x0014), Gen4MmioAccess::Write)
+        )
+    {
+        return true;
+    }
+    if soc.spi0_base != 0
+        && matches!(
+            addr.checked_sub(soc.spi0_base),
+            Some(
+                0x0008
+                    | 0x0010
+                    | 0x0014
+                    | 0x0018
+                    | 0x001C
+                    | 0x0034
+                    | P4_SPI0_MMU_CONTENT_OFF
+                    | P4_SPI0_MMU_INDEX_OFF
+                    | P4_SPI0_MMU_POWER_CTRL_OFF
+            )
+        )
+    {
+        return true;
+    }
+    if soc.spi1_base != 0 {
+        if let Some(off) = addr.checked_sub(soc.spi1_base) {
+            if matches!(
+                off,
+                0x0000
+                    | 0x0008
+                    | 0x0010
+                    | 0x0014
+                    | 0x0018
+                    | 0x001C
+                    | 0x0020
+                    | 0x0024
+                    | 0x0028
+                    | 0x0058
+            ) || (off == 0x0054 && access == Gen4MmioAccess::Read)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_gen4_gpio_iomux_mmio(soc: &SocProfile, addr: u32, access: Gen4MmioAccess) -> bool {
+    if soc.gpio_base != 0 {
+        if let Some(off) = addr.checked_sub(soc.gpio_base) {
+            if matches!(off, 0x0008 | 0x0024 | 0x0028 | 0x0034) && access == Gen4MmioAccess::Write {
+                return true;
+            }
+            if matches!(off, 0x003C | 0x0040) && access == Gen4MmioAccess::Read {
+                return true;
+            }
+            let func_end = P4_GPIO_FUNC0_OUT_OFF + u32::from(P4_MAX_GPIO) * 4;
+            if (P4_GPIO_FUNC0_OUT_OFF..=func_end).contains(&off) && off.is_multiple_of(4) {
+                return true;
+            }
+        }
+    }
+    if soc.io_mux_base != 0 {
+        if let Some(off) = addr.checked_sub(soc.io_mux_base) {
+            let iomux_end = 0x0004 + u32::from(P4_MAX_GPIO) * 4;
+            if (0x0004..=iomux_end).contains(&off) && off.is_multiple_of(4) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn validate_gen4_mmio_addr_for_soc(
+    soc: &SocProfile,
+    addr: u32,
+    access: Gen4MmioAccess,
+) -> Result<(), &'static str> {
+    ensure(
+        soc.hal_gen == HalGeneration::Gen4P4,
+        "profile is not Gen4P4",
+    )?;
+    ensure(soc.is_dual_core, "ESP32-P4 must be dual-core")?;
+    ensure(addr != 0, "null gen4 mmio address")?;
+    ensure(addr.trailing_zeros() >= 2, "unaligned gen4 mmio address")?;
+    let allowed = is_gen4_sys_wdt_cache_mmio(soc, addr, access)
+        || is_gen4_clk_spi_uart_mmio(soc, addr, access)
+        || is_gen4_gpio_iomux_mmio(soc, addr, access);
+    ensure(allowed, "disallowed gen4 mmio address")?;
+    Ok(())
+}
+
+/// Validates that `addr` is a non-zero, 4-byte-aligned, allowlisted
+/// `ESP32-P4` MMIO register address on `ACTIVE_SOC`.
+///
+/// # Errors
+/// Returns an error if `ACTIVE_SOC` is not `Gen4P4` or if `addr` is null,
+/// unaligned, disallowed for `access`, or outside the allowlist.
+pub(crate) fn validate_gen4_mmio_addr(
+    addr: u32,
+    access: Gen4MmioAccess,
+) -> Result<Gen4MmioAddr, &'static str> {
+    ensure(
+        ACTIVE_SOC.hal_gen == HalGeneration::Gen4P4,
+        "active soc is not Gen4P4",
+    )?;
+    ensure(addr != 0, "null gen4 mmio address")?;
+    ensure(addr.trailing_zeros() >= 2, "unaligned gen4 mmio address")?;
+    validate_gen4_mmio_addr_for_soc(&ACTIVE_SOC, addr, access)?;
+    Ok(Gen4MmioAddr(addr))
+}
+
+/// Bare-metal volatile MMIO bus for `Gen4P4Hal`.
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+#[derive(Debug)]
+pub(crate) struct Gen4VolatileBus {
+    _private: (),
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl Gen4VolatileBus {
+    fn new() -> Result<Self, &'static str> {
+        ensure(
+            ACTIVE_SOC.hal_gen == HalGeneration::Gen4P4,
+            "Gen4VolatileBus requires Gen4P4 ACTIVE_SOC",
+        )?;
+        ensure(
+            ACTIVE_SOC.is_dual_core,
+            "Gen4VolatileBus requires dual-core P4",
+        )?;
+        Ok(Self { _private: () })
+    }
+
+    pub(crate) fn read_verified(&self, addr: Gen4MmioAddr) -> u32 {
         // DEVIATION R9-1: Volatile MMIO read for bare-metal Gen4 HAL.
         // Approved by Jose Molina on 2026-12-13.
         // DEVIATION R9-2: Raw pointer cast to verified MMIO address.
         // Approved by Jose Molina on 2026-12-13.
         // JUSTIFICATION: Gen4 peripherals are memory-mapped at fixed addresses.
-        // SAFETY: `addr` is non-zero and 4-byte aligned from `ACTIVE_SOC`.
-        unsafe { core::ptr::read_volatile(addr as *const u32) }
+        // SAFETY: Bare-metal `xtensa`/`riscv32` target with `ACTIVE_SOC` verified
+        // as `Gen4P4`, and `Gen4MmioAddr` verified non-zero, 4-byte aligned, and
+        // inside the explicit ESP32-P4 readable MMIO allowlist.
+        unsafe { core::ptr::read_volatile(addr.0 as *const u32) }
+    }
+
+    pub(crate) fn write_verified(&mut self, addr: Gen4MmioAddr, val: u32) {
+        // DEVIATION R9-1: Volatile MMIO write for bare-metal Gen4 HAL.
+        // Approved by Jose Molina on 2026-12-13.
+        // DEVIATION R9-2: Raw pointer cast to verified MMIO address.
+        // Approved by Jose Molina on 2026-12-13.
+        // JUSTIFICATION: Gen4 peripherals are memory-mapped at fixed addresses.
+        // SAFETY: Bare-metal `xtensa`/`riscv32` target with `ACTIVE_SOC` verified
+        // as `Gen4P4`, and `Gen4MmioAddr` verified non-zero, 4-byte aligned, and
+        // inside the explicit ESP32-P4 writable MMIO allowlist.
+        unsafe { core::ptr::write_volatile(addr.0 as *mut u32, val) }
+    }
+}
+
+#[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+impl Gen4MmioBus for Gen4VolatileBus {
+    fn read_u32(&self, addr: u32) -> u32 {
+        if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
+            return 0;
+        }
+        let Ok(verified) = validate_gen4_mmio_addr(addr, Gen4MmioAccess::Read) else {
+            return 0;
+        };
+        self.read_verified(verified)
     }
 
     fn write_u32(&mut self, addr: u32, val: u32) {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return;
         }
-        // DEVIATION R9-1: Volatile MMIO write for bare-metal Gen4 HAL.
-        // Approved by Jose Molina on 2026-12-13.
-        // DEVIATION R9-2: Raw pointer cast to verified MMIO address.
-        // Approved by Jose Molina on 2026-12-13.
-        // JUSTIFICATION: Gen4 peripherals are memory-mapped at fixed addresses.
-        // SAFETY: `addr` is non-zero and 4-byte aligned from `ACTIVE_SOC`.
-        unsafe { core::ptr::write_volatile(addr as *mut u32, val) }
+        let Ok(verified) = validate_gen4_mmio_addr(addr, Gen4MmioAccess::Write) else {
+            return;
+        };
+        self.write_verified(verified, val);
+    }
+}
+
+fn gen4_bus_read(addr: u32) -> u32 {
+    if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
+        return 0;
+    }
+    let Ok(verified) = validate_gen4_mmio_addr(addr, Gen4MmioAccess::Read) else {
+        return 0;
+    };
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        let Ok(bus) = Gen4VolatileBus::new() else {
+            return 0;
+        };
+        bus.read_verified(verified)
+    }
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = verified;
+        0
+    }
+}
+
+fn gen4_bus_write(addr: u32, val: u32) {
+    if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
+        return;
+    }
+    let Ok(verified) = validate_gen4_mmio_addr(addr, Gen4MmioAccess::Write) else {
+        return;
+    };
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        let Ok(mut bus) = Gen4VolatileBus::new() else {
+            return;
+        };
+        bus.write_verified(verified, val);
+    }
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = (verified, val);
+    }
+}
+
+enum Gen4BootAction {
+    HoldSecondaryCore,
+    ConfigureBrownout,
+    TriggerSwReset,
+}
+
+fn run_gen4_boot_action(action: Gen4BootAction) {
+    if ensure(ACTIVE_SOC.hal_gen == HalGeneration::Gen4P4, ()).is_err()
+        || ensure(ACTIVE_SOC.is_dual_core, ()).is_err()
+    {
+        return;
+    }
+    #[cfg(any(target_arch = "xtensa", target_arch = "riscv32"))]
+    {
+        let Ok(bus) = Gen4VolatileBus::new() else {
+            return;
+        };
+        if let Ok(mut hal) = Gen4P4Hal::new(bus, ACTIVE_SOC) {
+            let result = match action {
+                Gen4BootAction::HoldSecondaryCore => hal.hold_secondary_core_in_reset(),
+                Gen4BootAction::ConfigureBrownout => hal.configure_brownout(),
+                Gen4BootAction::TriggerSwReset => hal.trigger_sw_reset(),
+            };
+            // Best-effort early-boot Gen4P4 hardware action.
+            let _ = result;
+        }
+    }
+    #[cfg(not(any(target_arch = "xtensa", target_arch = "riscv32")))]
+    {
+        let _ = action;
     }
 }
 
@@ -727,7 +1022,7 @@ impl WdtMmio for Gen4WdtMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return 0;
         }
-        Gen4VolatileBus.read_u32(addr)
+        gen4_bus_read(addr)
     }
 
     fn write_u32(&mut self, reg: WdtReg, val: u32) {
@@ -737,7 +1032,7 @@ impl WdtMmio for Gen4WdtMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return;
         }
-        Gen4VolatileBus.write_u32(addr, val);
+        gen4_bus_write(addr, val);
     }
 
     fn hal_generation(&self) -> HalGeneration {
@@ -750,10 +1045,7 @@ impl WdtMmio for Gen4WdtMmio {
         {
             return;
         }
-        if let Ok(mut hal) = Gen4P4Hal::new(Gen4VolatileBus, ACTIVE_SOC) {
-            // Best-effort Core 1 reset isolation on Gen4P4 early boot.
-            let _ = hal.hold_secondary_core_in_reset();
-        }
+        run_gen4_boot_action(Gen4BootAction::HoldSecondaryCore);
     }
 
     fn configure_brownout_gen4(&mut self) {
@@ -762,10 +1054,7 @@ impl WdtMmio for Gen4WdtMmio {
         {
             return;
         }
-        if let Ok(mut hal) = Gen4P4Hal::new(Gen4VolatileBus, ACTIVE_SOC) {
-            // Best-effort brownout configuration on Gen4P4 early boot.
-            let _ = hal.configure_brownout();
-        }
+        run_gen4_boot_action(Gen4BootAction::ConfigureBrownout);
     }
 
     fn trigger_sw_reset_gen4(&mut self) {
@@ -774,10 +1063,7 @@ impl WdtMmio for Gen4WdtMmio {
         {
             return;
         }
-        if let Ok(mut hal) = Gen4P4Hal::new(Gen4VolatileBus, ACTIVE_SOC) {
-            // Best-effort digital system software reset on Gen4P4.
-            let _ = hal.trigger_sw_reset();
-        }
+        run_gen4_boot_action(Gen4BootAction::TriggerSwReset);
     }
 }
 
@@ -821,7 +1107,7 @@ impl ClockMmio for Gen4ClockMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return 0;
         }
-        Gen4VolatileBus.read_u32(addr)
+        gen4_bus_read(addr)
     }
 
     fn write_u32(&mut self, reg: ClockWriteReg, val: u32) {
@@ -831,7 +1117,7 @@ impl ClockMmio for Gen4ClockMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return;
         }
-        Gen4VolatileBus.write_u32(addr, val);
+        gen4_bus_write(addr, val);
     }
 }
 
@@ -875,7 +1161,7 @@ impl GpioMmio for Gen4GpioMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return 0;
         }
-        Gen4VolatileBus.read_u32(addr)
+        gen4_bus_read(addr)
     }
 
     fn write_u32(&mut self, reg: Gpio16WriteReg, val: u32) {
@@ -885,7 +1171,7 @@ impl GpioMmio for Gen4GpioMmio {
         if ensure(addr != 0, ()).is_err() || ensure(addr.trailing_zeros() >= 2, ()).is_err() {
             return;
         }
-        Gen4VolatileBus.write_u32(addr, val);
+        gen4_bus_write(addr, val);
     }
 
     fn set_gpio16_out_high(&mut self) {
@@ -894,7 +1180,7 @@ impl GpioMmio for Gen4GpioMmio {
         {
             return;
         }
-        Gen4VolatileBus.write_u32(ACTIVE_SOC.gpio_base + 0x0008, 1 << 16);
+        gen4_bus_write(ACTIVE_SOC.gpio_base + 0x0008, 1 << 16);
     }
 
     fn set_gpio16_output_enable(&mut self) {
@@ -903,7 +1189,7 @@ impl GpioMmio for Gen4GpioMmio {
         {
             return;
         }
-        Gen4VolatileBus.write_u32(ACTIVE_SOC.gpio_base + 0x0024, 1 << 16);
+        gen4_bus_write(ACTIVE_SOC.gpio_base + 0x0024, 1 << 16);
     }
 
     fn read_gpio_level(&mut self, pin: u8) -> Option<bool> {
@@ -924,8 +1210,8 @@ impl GpioMmio for Gen4GpioMmio {
                 1u32 << (pin - 32),
             )
         };
-        Gen4VolatileBus.write_u32(en_clr, bit);
-        Some((Gen4VolatileBus.read_u32(in_reg) & bit) != 0)
+        gen4_bus_write(en_clr, bit);
+        Some((gen4_bus_read(in_reg) & bit) != 0)
     }
 
     fn configure_strap_input(&mut self, pin: u8, pull: StrapPullMode) -> Result<(), StrapError> {
@@ -945,8 +1231,8 @@ impl GpioMmio for Gen4GpioMmio {
         } else {
             (ACTIVE_SOC.gpio_base + 0x0034, 1u32 << (pin - 32))
         };
-        Gen4VolatileBus.write_u32(en_clr, bit);
-        Gen4VolatileBus.write_u32(mux_addr, cfg);
+        gen4_bus_write(en_clr, bit);
+        gen4_bus_write(mux_addr, cfg);
         Ok(())
     }
 
@@ -957,8 +1243,8 @@ impl GpioMmio for Gen4GpioMmio {
         if ensure(io_mux != 0, ()).is_err() || ensure(func_out != 0, ()).is_err() {
             return;
         }
-        Gen4VolatileBus.write_u32(io_mux, (1u32 << 12) | (1u32 << 9));
-        Gen4VolatileBus.write_u32(func_out, 0x0100);
+        gen4_bus_write(io_mux, (1u32 << 12) | (1u32 << 9));
+        gen4_bus_write(func_out, 0x0100);
     }
 }
 
@@ -1059,14 +1345,14 @@ impl CacheMaskControl for Gen4CacheMask {
         {
             return;
         }
-        let pwr = Gen4VolatileBus.read_u32(pwr_reg);
-        Gen4VolatileBus.write_u32(pwr_reg, (pwr & !(1 << 1)) | (1 << 0) | (1 << 2));
-        let ic = Gen4VolatileBus.read_u32(icache_ctrl);
-        Gen4VolatileBus.write_u32(icache_ctrl, ic & !0x03);
-        let dc = Gen4VolatileBus.read_u32(dcache_ctrl);
-        Gen4VolatileBus.write_u32(dcache_ctrl, dc & !0x03);
-        let l2 = Gen4VolatileBus.read_u32(l2_ctrl);
-        Gen4VolatileBus.write_u32(l2_ctrl, l2 & !P4_L2_CACHE_SHUT_DMA);
+        let pwr = gen4_bus_read(pwr_reg);
+        gen4_bus_write(pwr_reg, (pwr & !(1 << 1)) | (1 << 0) | (1 << 2));
+        let ic = gen4_bus_read(icache_ctrl);
+        gen4_bus_write(icache_ctrl, ic & !0x03);
+        let dc = gen4_bus_read(dcache_ctrl);
+        gen4_bus_write(dcache_ctrl, dc & !0x03);
+        let l2 = gen4_bus_read(l2_ctrl);
+        gen4_bus_write(l2_ctrl, l2 & !P4_L2_CACHE_SHUT_DMA);
     }
 }
 
@@ -1356,5 +1642,168 @@ mod tests {
         overflow_spi.spi0_base = u32::MAX - 0x100;
         let mut ovf_hal = Gen4P4Hal::new(MockGen4Bus::new(), overflow_spi).expect("gen4");
         assert!(ovf_hal.map_cache_window(0x4000_0000, 0, 1).is_err());
+    }
+
+    #[test]
+    fn gen4_mmio_allowlist_enforces_p4_ranges_alignment_and_direction() {
+        for reg in WdtReg::ALL {
+            if let Some(addr) = wdt_reg_addr_for_soc(&ESP32P4_PROFILE, reg) {
+                assert!(
+                    validate_gen4_mmio_addr_for_soc(&ESP32P4_PROFILE, addr, Gen4MmioAccess::Write)
+                        .is_ok(),
+                    "expected WdtReg {reg:?} ({addr:#010X}) writable"
+                );
+                let expect_read = reg != WdtReg::RtcCntlWdtFeed;
+                assert_eq!(
+                    validate_gen4_mmio_addr_for_soc(&ESP32P4_PROFILE, addr, Gen4MmioAccess::Read)
+                        .is_ok(),
+                    expect_read
+                );
+            }
+        }
+        for reg in ClockReadReg::ALL {
+            if let Some(addr) = clock_read_addr_for_soc(&ESP32P4_PROFILE, reg) {
+                assert!(
+                    validate_gen4_mmio_addr_for_soc(&ESP32P4_PROFILE, addr, Gen4MmioAccess::Read)
+                        .is_ok(),
+                    "expected ClockReadReg {reg:?} ({addr:#010X}) readable"
+                );
+            }
+        }
+        for reg in ClockWriteReg::ALL {
+            if let Some(addr) = clock_write_addr_for_soc(&ESP32P4_PROFILE, reg) {
+                assert!(
+                    validate_gen4_mmio_addr_for_soc(&ESP32P4_PROFILE, addr, Gen4MmioAccess::Write)
+                        .is_ok(),
+                    "expected ClockWriteReg {reg:?} ({addr:#010X}) writable"
+                );
+            }
+        }
+        for reg in Gpio16ReadReg::ALL {
+            if let Some(addr) = gpio_read_addr_for_soc(&ESP32P4_PROFILE, reg) {
+                assert!(validate_gen4_mmio_addr_for_soc(
+                    &ESP32P4_PROFILE,
+                    addr,
+                    Gen4MmioAccess::Read
+                )
+                .is_ok());
+            }
+        }
+        for reg in Gpio16WriteReg::ALL {
+            if let Some(addr) = gpio_write_addr_for_soc(&ESP32P4_PROFILE, reg) {
+                assert!(validate_gen4_mmio_addr_for_soc(
+                    &ESP32P4_PROFILE,
+                    addr,
+                    Gen4MmioAccess::Write
+                )
+                .is_ok());
+            }
+        }
+        for pin in [0u8, 16, P4_MAX_GPIO] {
+            let (io_mux, func_out) = gpio_wp_addrs_for_soc(&ESP32P4_PROFILE, pin).expect("wp");
+            assert!(validate_gen4_mmio_addr_for_soc(
+                &ESP32P4_PROFILE,
+                io_mux,
+                Gen4MmioAccess::Write
+            )
+            .is_ok());
+            assert!(validate_gen4_mmio_addr_for_soc(
+                &ESP32P4_PROFILE,
+                func_out,
+                Gen4MmioAccess::Write
+            )
+            .is_ok());
+        }
+        let (pwr, ic, dc, l2) = gen4_unmask_ops(&ESP32P4_PROFILE).expect("unmask");
+        for addr in [
+            pwr,
+            ic,
+            dc,
+            l2,
+            P4_HP_CORE1_RESET_REG,
+            P4_LP_AON_STORE0_ADDR,
+            P4_LP_SYS_CTRL_ADDR,
+            P4_LP_ANA_BOD_MODE0_ADDR,
+            P4_LP_ANA_FIB_ENABLE_ADDR,
+            ESP32P4_PROFILE.spi0_base + P4_SPI0_MMU_CONTENT_OFF,
+            ESP32P4_PROFILE.spi0_base + P4_SPI0_MMU_INDEX_OFF,
+            ESP32P4_PROFILE.spi0_base + 0x0034,
+        ] {
+            assert!(
+                validate_gen4_mmio_addr_for_soc(&ESP32P4_PROFILE, addr, Gen4MmioAccess::Read)
+                    .is_ok()
+            );
+            assert!(
+                validate_gen4_mmio_addr_for_soc(&ESP32P4_PROFILE, addr, Gen4MmioAccess::Write)
+                    .is_ok()
+            );
+        }
+
+        // Reject null, unaligned, read-only cache IRQ, arbitrary SRAM/XIP,
+        // and wrong access directions.
+        for bad_addr in [
+            0,
+            P4_HP_CORE1_RESET_REG + 1,
+            P4_HP_CORE1_RESET_REG + 2,
+            0x3FF1_0160,
+            0x3FF0_0000,
+            0x4000_0000,
+            0x4FF0_0000,
+            ESP32P4_PROFILE.io_mux_base + 0x0004 + (u32::from(P4_MAX_GPIO) + 1) * 4,
+            ESP32P4_PROFILE.gpio_base + P4_GPIO_FUNC0_OUT_OFF + (u32::from(P4_MAX_GPIO) + 1) * 4,
+        ] {
+            assert!(
+                validate_gen4_mmio_addr_for_soc(&ESP32P4_PROFILE, bad_addr, Gen4MmioAccess::Read)
+                    .is_err(),
+                "expected bad read addr {bad_addr:#010X} to fail"
+            );
+            assert!(
+                validate_gen4_mmio_addr_for_soc(&ESP32P4_PROFILE, bad_addr, Gen4MmioAccess::Write)
+                    .is_err(),
+                "expected bad write addr {bad_addr:#010X} to fail"
+            );
+        }
+        assert!(validate_gen4_mmio_addr_for_soc(
+            &ESP32P4_PROFILE,
+            ESP32P4_PROFILE.efuse_base + 0x0038,
+            Gen4MmioAccess::Write
+        )
+        .is_err());
+        assert!(validate_gen4_mmio_addr_for_soc(
+            &ESP32P4_PROFILE,
+            ESP32P4_PROFILE.uart0_base + 0x0014,
+            Gen4MmioAccess::Read
+        )
+        .is_err());
+        assert!(validate_gen4_mmio_addr_for_soc(
+            &ESP32P4_PROFILE,
+            ESP32P4_PROFILE.gpio_base + 0x0008,
+            Gen4MmioAccess::Read
+        )
+        .is_err());
+        assert!(validate_gen4_mmio_addr_for_soc(
+            &ESP32P4_PROFILE,
+            ESP32P4_PROFILE.gpio_base + 0x003C,
+            Gen4MmioAccess::Write
+        )
+        .is_err());
+        assert!(validate_gen4_mmio_addr_for_soc(
+            &crate::soc::ESP32_PROFILE,
+            P4_HP_CORE1_RESET_REG,
+            Gen4MmioAccess::Read
+        )
+        .is_err());
+
+        if ACTIVE_SOC.hal_gen == HalGeneration::Gen4P4 {
+            assert_eq!(
+                validate_gen4_mmio_addr(P4_HP_CORE1_RESET_REG, Gen4MmioAccess::Read)
+                    .expect("active p4")
+                    .0,
+                P4_HP_CORE1_RESET_REG
+            );
+            assert!(validate_gen4_mmio_addr(0x4FF0_0000, Gen4MmioAccess::Write).is_err());
+        } else {
+            assert!(validate_gen4_mmio_addr(P4_HP_CORE1_RESET_REG, Gen4MmioAccess::Read).is_err());
+        }
     }
 }

@@ -435,10 +435,12 @@ pub fn read_sfdp_params<K: ClockMmio>(clk: &mut K) -> Result<SfdpParams, FlashVe
 
     let mut bfpt_ptr: Option<u32> = None;
     let mut supports_octal_opi = matches!(access_proto, 0xFC..=0xFE);
+    let mut headers_scanned = 0usize;
     for idx in 0..MAX_SFDP_HEADERS {
         if idx > usize::from(nph) {
             break;
         }
+        headers_scanned += 1;
         let idx_u32 = u32::try_from(idx).map_err(|_| FlashVendorError::InvalidSfdp)?;
         let ph_addr = 0x08u32 + idx_u32 * 8;
         let ph0 = spi1_read_sfdp_u32(clk, ph_addr)?;
@@ -454,8 +456,17 @@ pub fn read_sfdp_params<K: ClockMmio>(clk: &mut K) -> Result<SfdpParams, FlashVe
             supports_octal_opi = true;
         }
     }
+    ensure(
+        headers_scanned == usize::from(nph) + 1,
+        FlashVendorError::InvalidSfdp,
+    )?;
 
     let ptr = bfpt_ptr.ok_or(FlashVendorError::InvalidSfdp)?;
+    let min_bfpt_ptr = 0x08u32 + (u32::from(nph) + 1) * 8;
+    ensure(
+        ptr >= min_bfpt_ptr && ptr <= 0x00FF_FFF8,
+        FlashVendorError::InvalidSfdp,
+    )?;
     let bfpt_dw1 = spi1_read_sfdp_u32(clk, ptr)?;
     let bfpt_dw2 = spi1_read_sfdp_u32(clk, ptr + 4)?;
     let addr_bytes = decode_sfdp_addr_bytes(bfpt_dw1)?;
@@ -466,6 +477,10 @@ pub fn read_sfdp_params<K: ClockMmio>(clk: &mut K) -> Result<SfdpParams, FlashVe
     let density_bytes = (bfpt_dw2 >> 3) + 1;
     ensure(
         (MIN_FLASH_BYTES..=MAX_FLASH_BYTES).contains(&density_bytes),
+        FlashVendorError::UnsupportedCapacity,
+    )?;
+    ensure(
+        density_bytes.is_power_of_two(),
         FlashVendorError::UnsupportedCapacity,
     )?;
     Ok(SfdpParams {
@@ -1073,5 +1088,34 @@ mod tests {
         );
         assert_eq!(timeout_mock.spi1_ctrl, preserved_bits);
         assert_ne!(timeout_mock.spi1_user, 0x1234_5678);
+    }
+
+    #[test]
+    fn test_sfdp_rejects_non_power_of_two_density_and_invalid_bfpt_ptr() {
+        // Non-power-of-two density (1_048_577 bytes) is rejected.
+        let mut unaligned = VendorFlashMock::new(0x00FF_40EF, 0);
+        unaligned.install_sfdp((1 << 17) | 0xE5, 0x0080_0007, false);
+        assert_eq!(
+            read_sfdp_params(&mut unaligned),
+            Err(FlashVendorError::UnsupportedCapacity)
+        );
+
+        // BFPT pointer overlapping SFDP header table (ptr = 0x08 < 0x10 for nph = 0) is rejected.
+        let mut overlap = VendorFlashMock::new(0x00FF_40EF, 0);
+        overlap.install_sfdp((1 << 17) | 0xE5, 0x007F_FFFF, false);
+        overlap.sfdp_table[3] = (0xFFu32 << 24) | 0x08;
+        assert_eq!(
+            read_sfdp_params(&mut overlap),
+            Err(FlashVendorError::InvalidSfdp)
+        );
+
+        // BFPT pointer without room for DWORD 2 (ptr = 0x00FF_FFFC > 0x00FF_FFF8) is rejected.
+        let mut oob = VendorFlashMock::new(0x00FF_40EF, 0);
+        oob.install_sfdp((1 << 17) | 0xE5, 0x007F_FFFF, false);
+        oob.sfdp_table[3] = (0xFFu32 << 24) | 0x00FF_FFFC;
+        assert_eq!(
+            read_sfdp_params(&mut oob),
+            Err(FlashVendorError::InvalidSfdp)
+        );
     }
 }

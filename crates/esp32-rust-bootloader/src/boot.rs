@@ -861,10 +861,16 @@ where
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct UnarmedCandidate {
+    entry_addr: u32,
+    image_sha256: [u8; 32],
+}
+
 enum CandidateStep {
     Boot(u32),
     Next(u32),
-    UnarmedNew(u32),
+    UnarmedNew(UnarmedCandidate),
 }
 
 #[inline(never)]
@@ -899,7 +905,10 @@ where
                 if commit_res.is_err() {
                     state.flags |= BOOT_FLAG_OTADATA_WRITE_ERROR;
                     emit_boot_log_cstr(log, BootLogLevel::Warn, b"W: boot: ota commit\0");
-                    return Ok(CandidateStep::UnarmedNew(verified.entry_addr()));
+                    return Ok(CandidateStep::UnarmedNew(UnarmedCandidate {
+                        entry_addr: verified.entry_addr(),
+                        image_sha256: *verified.image_sha256(),
+                    }));
                 }
             }
             record_boot_stage(hw.wdt, BOOT_STAGE_IMAGE_LOADED | state.flags);
@@ -1152,6 +1161,149 @@ where
     Ok(step)
 }
 
+#[derive(Clone, Copy)]
+enum UnarmedReloadMode {
+    AlreadyLoaded,
+    ReloadFromFlash,
+}
+
+#[derive(Clone, Copy)]
+struct UnarmedSlot<'a> {
+    cand: &'a BootCandidate,
+    index: usize,
+    first_pass: UnarmedCandidate,
+    reload: UnarmedReloadMode,
+}
+
+impl<'a> UnarmedSlot<'a> {
+    const fn new(cand: &'a BootCandidate, index: usize, first_pass: UnarmedCandidate) -> Self {
+        Self {
+            cand,
+            index,
+            first_pass,
+            reload: UnarmedReloadMode::AlreadyLoaded,
+        }
+    }
+}
+
+fn resolve_sec_mode<E: EfuseControl, const PROFILE_MASK: u8>(
+    efuse: &mut E,
+    sec_cfg: &BootSecureConfig,
+) -> SecureBootMode {
+    if target_secboot_enabled()
+        && (PROFILE_MASK & (PROFILE_SECBOOT_V1_BIT | PROFILE_SECBOOT_V2_BIT)) != 0
+        && sec_cfg.enabled
+    {
+        efuse.read_secure_boot_mode()
+    } else {
+        SecureBootMode::Disabled
+    }
+}
+
+#[inline(never)]
+fn verify_unarmed_reload<W, F, E, L, RSA, V, RT, const PROFILE_MASK: u8>(
+    flash: &mut F,
+    wdt: &mut W,
+    sec: &mut BootSecurityCtx<'_, E, RSA, V>,
+    log: &mut L,
+    wake: &BootWakeCtx<'_, RT>,
+    saved: &UnarmedSlot<'_>,
+    state: &CandidateExecState<'_>,
+) -> Result<crate::image_verify::VerifiedImage, BootError>
+where
+    W: WdtMmio,
+    F: FlashIo,
+    E: EfuseControl,
+    L: BootLogSink,
+    RSA: RsaModExp,
+    V: EcdsaP256Verifier,
+    RT: RtcRetainIo,
+{
+    rtc_wdt_feed(wdt);
+    let Ok(verified) =
+        verify_candidate_image::<_, _, _, PROFILE_MASK>(flash, log, wake, &sec.config, saved.cand)
+    else {
+        record_boot_stage(wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | state.flags);
+        emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: no img\0");
+        return Err(BootError::NoBootableImage);
+    };
+    if target_secboot_enabled()
+        && (PROFILE_MASK & (PROFILE_SECBOOT_V1_BIT | PROFILE_SECBOOT_V2_BIT)) != 0
+        && verify_candidate_security::<_, _, _, _, PROFILE_MASK>(
+            flash, sec, saved.cand, &verified, state,
+        )
+        .is_err()
+    {
+        record_boot_stage(
+            wdt,
+            candidate_breadcrumb(BOOT_FAIL_SECURE_BOOT, saved.index) | state.flags,
+        );
+        emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: sec\0");
+        return Err(BootError::SecureBootFailed);
+    }
+    if verified.image_sha256() != &saved.first_pass.image_sha256
+        || verified.entry_addr() != saved.first_pass.entry_addr
+    {
+        record_boot_stage(
+            wdt,
+            candidate_breadcrumb(BOOT_FAIL_VERIFY, saved.index) | state.flags,
+        );
+        emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: verify\0");
+        return Err(BootError::IntegrityFault);
+    }
+    Ok(verified)
+}
+
+#[inline(never)]
+fn finish_unarmed_candidate<G, W, K, F, C, R, D, E, L, RSA, V, RT, const PROFILE_MASK: u8>(
+    hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
+    sec: &mut BootSecurityCtx<'_, E, RSA, V>,
+    log: &mut L,
+    wake: &BootWakeCtx<'_, RT>,
+    saved: &UnarmedSlot<'_>,
+    state: &CandidateExecState<'_>,
+) -> Result<u32, BootError>
+where
+    W: WdtMmio,
+    F: FlashIo,
+    C: CacheControl,
+    R: RamSink,
+    D: CacheMaskControl,
+    E: EfuseControl,
+    L: BootLogSink,
+    RSA: RsaModExp,
+    V: EcdsaP256Verifier,
+    RT: RtcRetainIo,
+{
+    let entry_addr = match saved.reload {
+        UnarmedReloadMode::AlreadyLoaded => saved.first_pass.entry_addr,
+        UnarmedReloadMode::ReloadFromFlash => {
+            let verified = verify_unarmed_reload::<_, _, _, _, _, _, _, PROFILE_MASK>(
+                hw.flash, hw.wdt, sec, log, wake, saved, state,
+            )?;
+            match load_ram_and_map_mmu(hw.flash, hw.cache, hw.ram, hw.dport, &verified) {
+                Ok(()) => verified.entry_addr(),
+                Err(BootJumpError::IntegrityMismatch) => {
+                    record_boot_stage(
+                        hw.wdt,
+                        candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, saved.index) | state.flags,
+                    );
+                    emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: load\0");
+                    return Err(BootError::IntegrityFault);
+                }
+                Err(_) => {
+                    record_boot_stage(hw.wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | state.flags);
+                    emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: no img\0");
+                    return Err(BootError::NoBootableImage);
+                }
+            }
+        }
+    };
+    record_boot_stage(hw.wdt, BOOT_STAGE_IMAGE_LOADED | state.flags);
+    emit_boot_log_cstr(log, BootLogLevel::Info, b"I: boot: img ok\0");
+    Ok(entry_addr)
+}
+
 fn boot_candidates<G, W, K, F, C, R, D, E, L, RSA, V, RT, const PROFILE_MASK: u8>(
     hw: &mut BootHw<'_, G, W, K, F, C, R, D>,
     sec: &mut BootSecurityCtx<'_, E, RSA, V>,
@@ -1172,22 +1324,14 @@ where
     V: EcdsaP256Verifier,
     RT: RtcRetainIo,
 {
-    state.sec_mode = if target_secboot_enabled()
-        && (PROFILE_MASK & (PROFILE_SECBOOT_V1_BIT | PROFILE_SECBOOT_V2_BIT)) != 0
-        && sec.config.enabled
-    {
-        sec.efuse.read_secure_boot_mode()
-    } else {
-        SecureBootMode::Disabled
-    };
-    let mut unarmed: Option<(&BootCandidate, u32)> = None;
-    let mut tried_after_unarmed = false;
+    state.sec_mode = resolve_sec_mode::<_, PROFILE_MASK>(sec.efuse, &sec.config);
+    let mut unarmed: Option<UnarmedSlot<'_>> = None;
     for (index, slot) in candidates.iter().enumerate() {
         let Some(cand) = slot else {
             continue;
         };
-        if unarmed.is_some() {
-            tried_after_unarmed = true;
+        if let Some(prev) = unarmed.as_mut() {
+            prev.reload = UnarmedReloadMode::ReloadFromFlash;
         }
         match try_boot_single_candidate::<_, _, _, _, _, _, _, _, _, _, _, _, PROFILE_MASK>(
             hw, sec, log, wake, cand, state, index,
@@ -1196,39 +1340,21 @@ where
             CandidateStep::Next(failure) => {
                 record_boot_stage(hw.wdt, candidate_breadcrumb(failure, index) | state.flags);
             }
-            CandidateStep::UnarmedNew(entry_addr) => {
+            CandidateStep::UnarmedNew(first_pass) => {
                 record_boot_stage(
                     hw.wdt,
                     candidate_breadcrumb(BOOT_FAIL_ROLLBACK_ARM, index) | state.flags,
                 );
                 if unarmed.is_none() {
-                    unarmed = Some((cand, entry_addr));
+                    unarmed = Some(UnarmedSlot::new(cand, index, first_pass));
                 }
             }
         }
     }
-    if let Some((cand, entry_addr)) = unarmed {
-        if tried_after_unarmed {
-            let Ok(verified) = verify_candidate_image::<_, _, _, PROFILE_MASK>(
-                hw.flash,
-                log,
-                wake,
-                &sec.config,
-                cand,
-            ) else {
-                record_boot_stage(hw.wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | state.flags);
-                emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: no img\0");
-                return Err(BootError::NoBootableImage);
-            };
-            if load_ram_and_map_mmu(hw.flash, hw.cache, hw.ram, hw.dport, &verified).is_err() {
-                record_boot_stage(hw.wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | state.flags);
-                emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: no img\0");
-                return Err(BootError::NoBootableImage);
-            }
-        }
-        record_boot_stage(hw.wdt, BOOT_STAGE_IMAGE_LOADED | state.flags);
-        emit_boot_log_cstr(log, BootLogLevel::Info, b"I: boot: img ok\0");
-        return Ok(entry_addr);
+    if let Some(saved) = unarmed {
+        return finish_unarmed_candidate::<_, _, _, _, _, _, _, _, _, _, _, _, PROFILE_MASK>(
+            hw, sec, log, wake, &saved, state,
+        );
     }
     record_boot_stage(hw.wdt, BOOT_FAIL_NO_BOOTABLE_IMAGE | state.flags);
     emit_boot_log_cstr(log, BootLogLevel::Error, b"E: boot: no img\0");
@@ -6122,5 +6248,385 @@ mod tests {
         assert!(wdt
             .stages()
             .contains(&candidate_breadcrumb(BOOT_FAIL_SECURE_BOOT, 0)));
+    }
+
+    struct CountingEcdsaV1 {
+        calls: usize,
+        accept_marker: u8,
+    }
+
+    impl EcdsaP256Verifier for CountingEcdsaV1 {
+        fn verify_p256(
+            &mut self,
+            _pubkey: &[u8; ECDSA_P256_PUBKEY_BYTES],
+            _digest: &[u8; 32],
+            signature: &[u8; crate::secure_boot::ECDSA_P256_SIG_BYTES],
+        ) -> Result<(), crate::secure_boot::SecureBootError> {
+            self.calls += 1;
+            if signature[0] == self.accept_marker {
+                Ok(())
+            } else {
+                Err(crate::secure_boot::SecureBootError::SignatureInvalid)
+            }
+        }
+    }
+
+    fn write_v1_sig_block(flash: &mut SparseFlash<8>, image_end_offset: u32, marker: u8) {
+        let sig_offset = crate::secure_boot::align_to_sig_sector(image_end_offset)
+            .expect("aligned v1 signature sector");
+        let mut block = [0u8; 68];
+        block[4] = marker;
+        flash.write_raw(sig_offset, &block);
+    }
+
+    #[test]
+    fn unarmed_new_reload_feeds_wdt_and_rechecks_secure_boot() {
+        extern crate alloc;
+        use alloc::rc::Rc;
+        use alloc::vec::Vec;
+        use core::cell::RefCell;
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum Ev {
+            Feed,
+            SlotRead(usize),
+        }
+
+        struct TraceWdt {
+            inner: MockWdt,
+            events: Rc<RefCell<Vec<Ev>>>,
+        }
+        impl WdtMmio for TraceWdt {
+            fn read_u32(&self, reg: WdtReg) -> u32 {
+                self.inner.read_u32(reg)
+            }
+            fn write_u32(&mut self, reg: WdtReg, val: u32) {
+                if matches!(reg, WdtReg::RtcCntlWdtFeed) && (val & (1 << 31)) != 0 {
+                    self.events.borrow_mut().push(Ev::Feed);
+                }
+                self.inner.write_u32(reg, val);
+            }
+        }
+
+        struct TraceFlash<'a> {
+            inner: &'a mut SparseFlash<8>,
+            events: Rc<RefCell<Vec<Ev>>>,
+        }
+        impl FlashIo for TraceFlash<'_> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                if (OTA0_OFFSET..OTA0_OFFSET + OTA0_SIZE).contains(&offset) {
+                    self.events.borrow_mut().push(Ev::SlotRead(0));
+                } else if (OTA1_OFFSET..OTA1_OFFSET + OTA1_SIZE).contains(&offset) {
+                    self.events.borrow_mut().push(Ev::SlotRead(1));
+                }
+                self.inner.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write_encrypted(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+        }
+
+        let mut raw_flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut raw_flash);
+        raw_flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img0, len0) = build_app_image_with_app_desc(0x4008_1000, 0xA1, Some(3));
+        raw_flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        write_v1_sig_block(&mut raw_flash, OTA0_OFFSET + len0 as u32, 0x5A);
+        // ota_1 is left erased/invalid so boot_candidates tries it and reloads ota_0.
+        raw_flash.fail_writes = true;
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let mut gpio = MockGpio::new();
+        let mut wdt = TraceWdt {
+            inner: MockWdt::new(),
+            events: Rc::clone(&events),
+        };
+        let mut clk = MockClock::new();
+        let mut flash = TraceFlash {
+            inner: &mut raw_flash,
+            events: Rc::clone(&events),
+        };
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut efuse = crate::rom_boundary::MockEfuse::new();
+        efuse.secure_boot_mode = SecureBootMode::V1;
+        efuse.burn_secure_version(2).expect("burn v2");
+        let mut rsa = SoftwareRsa;
+        let mut ecdsa = CountingEcdsaV1 {
+            calls: 0,
+            accept_marker: 0x5A,
+        };
+        let mut log = CaptureBootLog::new();
+        let mut hooks = NoopBoardHooks;
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let mut sec = BootSecurityCtx {
+            efuse: &mut efuse,
+            rsa: &mut rsa,
+            ecdsa: &mut ecdsa,
+            config: BootSecureConfig {
+                v1_pubkey: Some([0x11; ECDSA_P256_PUBKEY_BYTES]),
+                ..BootSecureConfig::FROM_EFUSE
+            },
+        };
+
+        let entry = prepare_boot_image_with_security(
+            &mut hw,
+            &mut sec,
+            &mut log,
+            BootStrapConfig::NONE,
+            BootEncryptionPolicy::Disabled,
+            &mut hooks,
+        )
+        .expect("unarmed ota_0 reloads and boots after ota_1 fails");
+        assert_eq!(entry, 0x4008_1000);
+        assert_eq!(ecdsa.calls, 2);
+        // Unarmed New candidate must not burn SECURE_VERSION prematurely.
+        assert_eq!(efuse.read_secure_version(), 2);
+
+        let log_events = events.borrow();
+        let slot1_pos = log_events
+            .iter()
+            .position(|e| *e == Ev::SlotRead(1))
+            .expect("slot 1 attempted after unarmed ota_0");
+        let reload_read_0 = log_events[slot1_pos + 1..]
+            .iter()
+            .position(|e| *e == Ev::SlotRead(0))
+            .map(|p| slot1_pos + 1 + p)
+            .expect("slot 0 reloaded after slot 1 failure");
+        assert_eq!(log_events[reload_read_0 - 1], Ev::Feed);
+    }
+
+    #[test]
+    fn unarmed_new_reload_rejects_swapped_downgraded_image_under_secure_boot() {
+        struct SwapAfterSlot1Flash<'a> {
+            inner: &'a mut SparseFlash<8>,
+            replacement: &'a [u8],
+            swapped: bool,
+        }
+        impl FlashIo for SwapAfterSlot1Flash<'_> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                if !self.swapped && (OTA1_OFFSET..OTA1_OFFSET + OTA1_SIZE).contains(&offset) {
+                    self.swapped = true;
+                    self.inner.write_raw(OTA0_OFFSET, self.replacement);
+                }
+                self.inner.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write_encrypted(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+        }
+
+        let mut raw_flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut raw_flash);
+        raw_flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img_good, len_good) = build_app_image_with_app_desc(0x4008_1000, 0xA1, Some(2));
+        let (img_downgraded, len_downgraded) =
+            build_app_image_with_app_desc(0x4008_1400, 0xC3, Some(1));
+        raw_flash.write_raw(OTA0_OFFSET, &img_good.bytes[..len_good]);
+        write_v1_sig_block(&mut raw_flash, OTA0_OFFSET + len_good as u32, 0x5A);
+        raw_flash.fail_writes = true;
+
+        let mut flash = SwapAfterSlot1Flash {
+            inner: &mut raw_flash,
+            replacement: &img_downgraded.bytes[..len_downgraded],
+            swapped: false,
+        };
+        let mut gpio = MockGpio::new();
+        let mut wdt = MockWdt::new();
+        let mut clk = MockClock::new();
+        let mut cache = MockCache::new();
+        let mut ram = MockRamSink::new();
+        let mut dport = MockDportMask::new();
+        let mut efuse = crate::rom_boundary::MockEfuse::new();
+        efuse.secure_boot_mode = SecureBootMode::V1;
+        efuse.burn_secure_version(2).expect("burn v2");
+        let mut rsa = SoftwareRsa;
+        let mut ecdsa = CountingEcdsaV1 {
+            calls: 0,
+            accept_marker: 0x5A,
+        };
+        let mut log = CaptureBootLog::new();
+        let mut hooks = NoopBoardHooks;
+        let mut hw = BootHw {
+            gpio: &mut gpio,
+            wdt: &mut wdt,
+            clk: &mut clk,
+            flash: &mut flash,
+            cache: &mut cache,
+            ram: &mut ram,
+            dport: &mut dport,
+        };
+        let mut sec = BootSecurityCtx {
+            efuse: &mut efuse,
+            rsa: &mut rsa,
+            ecdsa: &mut ecdsa,
+            config: BootSecureConfig {
+                v1_pubkey: Some([0x22; ECDSA_P256_PUBKEY_BYTES]),
+                ..BootSecureConfig::FROM_EFUSE
+            },
+        };
+
+        let res = prepare_boot_image_with_security(
+            &mut hw,
+            &mut sec,
+            &mut log,
+            BootStrapConfig::NONE,
+            BootEncryptionPolicy::Disabled,
+            &mut hooks,
+        );
+        assert_eq!(res, Err(BootError::SecureBootFailed));
+        assert_eq!(ecdsa.calls, 2);
+        assert_eq!(
+            wdt.last_stage,
+            candidate_breadcrumb(BOOT_FAIL_SECURE_BOOT, 0) | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+    }
+
+    #[test]
+    fn unarmed_new_reload_rejects_swapped_image_with_integrity_fault() {
+        struct SwapAfterSlot1Flash<'a> {
+            inner: &'a mut SparseFlash<8>,
+            replacement: &'a [u8],
+            swapped: bool,
+        }
+        impl FlashIo for SwapAfterSlot1Flash<'_> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                if !self.swapped && (OTA1_OFFSET..OTA1_OFFSET + OTA1_SIZE).contains(&offset) {
+                    self.swapped = true;
+                    self.inner.write_raw(OTA0_OFFSET, self.replacement);
+                }
+                self.inner.read(offset, buf)
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write_encrypted(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+        }
+
+        let mut raw_flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut raw_flash);
+        raw_flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img_first, len_first) = build_app_image(0x4008_1000, 0xA1);
+        let (img_swapped, len_swapped) = build_app_image(0x4008_1400, 0xD4);
+        raw_flash.write_raw(OTA0_OFFSET, &img_first.bytes[..len_first]);
+        raw_flash.fail_writes = true;
+
+        let mut flash = SwapAfterSlot1Flash {
+            inner: &mut raw_flash,
+            replacement: &img_swapped.bytes[..len_swapped],
+            swapped: false,
+        };
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Err(BootError::IntegrityFault));
+        assert_eq!(
+            m.wdt.last_stage,
+            candidate_breadcrumb(BOOT_FAIL_VERIFY, 0) | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
+    }
+
+    #[test]
+    fn unarmed_new_reload_propagates_integrity_mismatch_on_ram_load() {
+        struct TamperReloadLoadFlash<'a> {
+            inner: &'a mut SparseFlash<8>,
+            target_offset: u32,
+            saw_slot1: bool,
+            reload_hits: usize,
+        }
+        impl FlashIo for TamperReloadLoadFlash<'_> {
+            fn capacity_bytes(&self) -> u32 {
+                self.inner.capacity_bytes()
+            }
+            fn read(&mut self, offset: u32, buf: &mut [u8]) -> Result<(), FlashError> {
+                if (OTA1_OFFSET..OTA1_OFFSET + OTA1_SIZE).contains(&offset) {
+                    self.saw_slot1 = true;
+                }
+                self.inner.read(offset, buf)?;
+                let end = offset.saturating_add(buf.len() as u32);
+                if self.saw_slot1 && self.target_offset >= offset && self.target_offset < end {
+                    self.reload_hits += 1;
+                    if self.reload_hits >= 2 {
+                        let idx = (self.target_offset - offset) as usize;
+                        buf[idx] ^= 0xFF;
+                    }
+                }
+                Ok(())
+            }
+            fn write(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write(offset, data)
+            }
+            fn write_encrypted(&mut self, offset: u32, data: &[u8]) -> Result<(), FlashError> {
+                self.inner.write_encrypted(offset, data)
+            }
+            fn erase_sector(&mut self, sector: u32) -> Result<(), FlashError> {
+                self.inner.erase_sector(sector)
+            }
+        }
+
+        let mut raw_flash = SparseFlash::<8>::new();
+        write_standard_partitions(&mut raw_flash);
+        raw_flash.write_raw(
+            OTADATA_OFFSET,
+            &OtaSelectEntry::new(1, OtaImgState::New).to_bytes(),
+        );
+        let (img0, len0) = build_app_image(0x4008_1000, 0xA1);
+        raw_flash.write_raw(OTA0_OFFSET, &img0.bytes[..len0]);
+        raw_flash.fail_writes = true;
+
+        let mut flash = TamperReloadLoadFlash {
+            inner: &mut raw_flash,
+            target_offset: OTA0_OFFSET + 72,
+            saw_slot1: false,
+            reload_hits: 0,
+        };
+        let mut m = Mocks::new();
+        assert_eq!(m.boot(&mut flash), Err(BootError::IntegrityFault));
+        assert_eq!(
+            m.wdt.last_stage,
+            candidate_breadcrumb(BOOT_FAIL_LOAD_MAP, 0) | BOOT_FLAG_OTADATA_WRITE_ERROR
+        );
     }
 }

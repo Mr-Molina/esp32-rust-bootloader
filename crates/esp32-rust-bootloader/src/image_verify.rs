@@ -1129,10 +1129,13 @@ fn entry_in_verified_executable_segment_for_soc(
     for seg in segments.iter().flatten() {
         let is_exec_seg = match seg.kind {
             SegmentKind::IromMap => true,
+            SegmentKind::DromMap => {
+                seg.load_addr >= soc.irom0_start && seg.load_addr < soc.irom0_end
+            }
             SegmentKind::RamLoad => {
                 seg.load_addr >= soc.app_iram.0 && seg.load_addr < soc.app_iram.1
             }
-            SegmentKind::DromMap | SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
+            SegmentKind::RtcSkip | SegmentKind::RtcLoad => false,
         };
         if !is_exec_seg || seg.data_len == 0 {
             continue;
@@ -3268,5 +3271,93 @@ mod tests {
             crate::hw_crypto::CryptoHwError::UnsupportedOnSoc
                 | crate::hw_crypto::CryptoHwError::BusyTimeout
         ));
+    }
+
+    #[test]
+    fn test_unified_xip_entry_points_accepted_on_c5_c6_h2_p4_and_drom_rejected_on_split_bus() {
+        use crate::partitions::PartitionSpan;
+        use crate::soc::{
+            ESP32C3_PROFILE, ESP32C5_PROFILE, ESP32C6_PROFILE, ESP32H2_PROFILE, ESP32P4_PROFILE,
+            ESP32S3_PROFILE, ESP32_PROFILE,
+        };
+
+        let xip_payload = [0x11u8; 64];
+        for prof in [
+            &ESP32C5_PROFILE,
+            &ESP32C6_PROFILE,
+            &ESP32H2_PROFILE,
+            &ESP32P4_PROFILE,
+        ] {
+            let chip_bytes = prof.chip_id.to_le_bytes();
+            let xip_addr = prof.irom0_start + 0x20;
+            let (img, len) = build_test_image_hdr(
+                xip_addr,
+                true,
+                &[(xip_addr, &xip_payload)],
+                &[(12, chip_bytes[0]), (13, chip_bytes[1])],
+            );
+            let mut flash = MockFlash::<3>::new();
+            flash.write_raw(0, &img[..len]).expect("write");
+            let verified = verify_app_image_for_soc(
+                &mut flash,
+                PartitionSpan {
+                    offset: 0,
+                    size: 8192,
+                },
+                prof,
+            )
+            .expect("unified XIP entry point must be accepted");
+            assert_eq!(verified.entry_addr(), xip_addr);
+            assert_eq!(
+                verified.segments()[0].expect("xip segment").kind(),
+                SegmentKind::DromMap
+            );
+
+            // Entry point 1 byte before segment end is rejected on RISC-V (min 2 bytes).
+            let (bad_img, bad_len) = build_test_image_hdr(
+                xip_addr + xip_payload.len() as u32 - 1,
+                true,
+                &[(xip_addr, &xip_payload)],
+                &[(12, chip_bytes[0]), (13, chip_bytes[1])],
+            );
+            let mut bad_flash = MockFlash::<3>::new();
+            bad_flash.write_raw(0, &bad_img[..bad_len]).expect("write");
+            assert_eq!(
+                verify_app_image_for_soc(
+                    &mut bad_flash,
+                    PartitionSpan {
+                        offset: 0,
+                        size: 8192,
+                    },
+                    prof,
+                ),
+                Err(ImageVerifyError::InvalidEntryAddress)
+            );
+        }
+
+        // Split-bus SoCs must still reject entry points in DROM.
+        for prof in [&ESP32_PROFILE, &ESP32S3_PROFILE, &ESP32C3_PROFILE] {
+            let chip_bytes = prof.chip_id.to_le_bytes();
+            let drom_addr = prof.drom0_start + 0x20;
+            let (img, len) = build_test_image_hdr(
+                drom_addr,
+                true,
+                &[(drom_addr, &xip_payload)],
+                &[(12, chip_bytes[0]), (13, chip_bytes[1])],
+            );
+            let mut flash = MockFlash::<3>::new();
+            flash.write_raw(0, &img[..len]).expect("write");
+            assert_eq!(
+                verify_app_image_for_soc(
+                    &mut flash,
+                    PartitionSpan {
+                        offset: 0,
+                        size: 8192,
+                    },
+                    prof,
+                ),
+                Err(ImageVerifyError::InvalidEntryAddress)
+            );
+        }
     }
 }
