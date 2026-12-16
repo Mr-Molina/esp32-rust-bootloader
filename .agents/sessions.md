@@ -2,6 +2,13 @@
 
 > **CRITICAL RULE:** All new entries MUST be prepended directly below this block using the `## YYYY-MM-DD HH:MM | Antigravity | [project-tag] Session Title` header format (`[project-tag]` matches `[a-zA-Z0-9_-]+` so `wakeup_bootstrap.py` extracts `recent_project_tags`). When an agent wakes up, it reads the top entry. When it sleeps (`/goodbye`), it prepends the top entry.
 
+## 2026-12-15 20:08 | Antigravity (IDE) | [esp32-rust-bootloader] Sync upstream Waves 1-3B audit remediations and verify branch alignment
+**Scope**: Fast-forwarded local main from 0931f76 to origin/main ae7db68 (integrating ca160cc deferred rollback arming and Waves 1-3B audit remediations), verified zero open PRs, and finalized session handoff.
+- **Key Outcomes**:
+  - Fast-forwarded main cleanly to ae7db68 (8 upstream commits including ca160cc and Waves 1-3B remediations); verified 0 secrets, 0 scratch artifacts, and 0 open PRs.
+  - **Repo & Hygiene Telemetry**: branch `main` (github_synced) | hygiene `0 secrets, 0 scratch`
+- **Next-Session Handoff Notes**: Branch main is clean and synced with origin/main. Ready for multi-SoC silicon or QEMU boot verification.
+
 ## 2026-12-15 13:38 | Antigravity (IDE) | [esp32-rust-bootloader] Deep code audit Phase 0-2 and Phase 3 Waves 1-3B (83/421 findings)
 **Scope**: Full-stack git sync plus /swarm /deep-code-audit across 43 files (56,029 LOC); remediated Waves 1-2 and Wave 3 Batches 3A-3B
 - **Key Outcomes**:
